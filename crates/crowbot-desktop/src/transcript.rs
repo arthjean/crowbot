@@ -3,9 +3,10 @@ use std::collections::HashSet;
 use chrono::{Local, NaiveDate, TimeZone};
 use crowbot_protocol::{
     ApprovalClosure, ApprovalDecision, ApprovalReason, CheckpointCause, CheckpointMoment,
-    ConversationSnapshot, Event, FailureCause, Interruption, LeftFile, MemoryAuthor, MemoryChange,
-    RoutineChangeKind, RoutinePause, SkillAuthor, SkillChange, TimedEvent, ToolEffect, ToolKind,
-    ToolStatus, TurnEnd, TurnOrigin, TurnRefusal, UserMessage,
+    ConversationSnapshot, Event, FailureCause, GoalCheckOutcome, GoalEnd, GoalPause, Interruption,
+    LeftFile, MemoryAuthor, MemoryChange, RoutineChangeKind, RoutinePause, SkillAuthor,
+    SkillChange, TimedEvent, ToolEffect, ToolKind, ToolStatus, TurnEnd, TurnOrigin, TurnRefusal,
+    UserMessage,
 };
 
 pub const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -151,6 +152,29 @@ pub enum Notice {
         removed: Vec<String>,
         left: Vec<LeftFile>,
     },
+    /// A person set the goal of the conversation.
+    GoalSet {
+        text: String,
+        checks: Vec<String>,
+    },
+    /// Crow Bot ran a check of the goal after a turn.
+    GoalChecked {
+        command: String,
+        outcome: GoalCheckOutcome,
+        exit_code: Option<i32>,
+    },
+    /// The goal was met, or taken away.
+    GoalEnded {
+        end: GoalEnd,
+        turns: u32,
+    },
+    /// Crow Bot paused the goal.
+    GoalPaused {
+        cause: GoalPause,
+        turns: u32,
+    },
+    /// A person resumed the paused goal.
+    GoalResumed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,10 +393,14 @@ impl Transcript {
             _ => {}
         }
         let ends = event.event.ends_turn();
+        if ends {
+            // The daemon closed the turn's requests before its end: none of
+            // them waits past it.
+            self.waiting.clear();
+        }
         let first = self.push(event, true);
         if ends {
             self.turn_active = false;
-            self.waiting.clear();
         }
         Change {
             first: first.min(before),
@@ -408,10 +436,11 @@ impl Transcript {
         self.rows.len().saturating_sub(before)
     }
 
+    /// A request the daemon still waits on stays, with no turn running too:
+    /// the check of a goal asks once its turn ended.
     fn settle(&mut self, turn_active: bool) {
         self.turn_active = turn_active;
         if !turn_active {
-            self.waiting.clear();
             self.close_turn(None);
         }
         let waiting = &self.waiting;
@@ -823,6 +852,29 @@ impl Transcript {
                     goal,
                 },
             ),
+            Event::GoalSet { text, checks } => {
+                self.notice(seq, at_ms, Notice::GoalSet { text, checks })
+            }
+            Event::GoalChecked {
+                command,
+                outcome,
+                exit_code,
+            } => self.notice(
+                seq,
+                at_ms,
+                Notice::GoalChecked {
+                    command,
+                    outcome,
+                    exit_code,
+                },
+            ),
+            Event::GoalEnded { end, turns } => {
+                self.notice(seq, at_ms, Notice::GoalEnded { end, turns })
+            }
+            Event::GoalPaused { cause, turns } => {
+                self.notice(seq, at_ms, Notice::GoalPaused { cause, turns })
+            }
+            Event::GoalResumed => self.notice(seq, at_ms, Notice::GoalResumed),
             Event::CheckpointRestored {
                 turn_event_id,
                 restored,
@@ -997,9 +1049,11 @@ impl Transcript {
 
     fn close_turn(&mut self, ended: Option<(i64, i64)>) -> usize {
         let mut first = self.rows.len();
+        let waiting = &self.waiting;
         for (index, row) in self.rows.iter_mut().enumerate() {
             if let RowKind::Approval(approval) = &mut row.kind
                 && approval.state == ApprovalState::Waiting
+                && !approval.id.as_ref().is_some_and(|id| waiting.contains(id))
             {
                 approval.state = ApprovalState::Expired;
                 first = first.min(index);
@@ -1109,6 +1163,7 @@ pub mod tests {
             queue: QueueState::default(),
             turn_model: None,
             usage: None,
+            goal: None,
         }
     }
 
@@ -1701,10 +1756,16 @@ pub mod tests {
         assert_eq!(approval(&transcript, 2).state, ApprovalState::Expired);
         assert_eq!(approval(&transcript, 3).state, ApprovalState::Waiting);
 
-        let idle = Transcript::from_snapshot(snapshot(events, false, &[]));
+        let idle = Transcript::from_snapshot(snapshot(events.clone(), false, &[]));
         assert!(!idle.turn_active());
         assert_eq!(approval(&idle, 2).state, ApprovalState::Expired);
         assert_eq!(approval(&idle, 3).state, ApprovalState::Expired);
+
+        // A request may wait with no turn running: the check of a goal.
+        let checking = Transcript::from_snapshot(snapshot(events, false, &["a2"]));
+        assert_eq!(approval(&checking, 2).state, ApprovalState::Expired);
+        assert_eq!(approval(&checking, 3).state, ApprovalState::Waiting);
+        assert!(checking.has_waiting_approval());
     }
 
     #[test]

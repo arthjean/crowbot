@@ -3,6 +3,7 @@ mod checkpoint;
 mod endpoint;
 mod event;
 mod folders;
+mod goal;
 mod harness;
 mod memory;
 mod message;
@@ -34,6 +35,7 @@ pub use event::{
     ToolStatus, TurnEnd, TurnOrigin, TurnUsage, UserMessage, cut_text,
 };
 pub use folders::Folders;
+pub use goal::{Goal, GoalCheckOutcome, GoalEnd, GoalPause, GoalState};
 pub use harness::{
     BotSkillFigures, Consumption, DAILY_TOKEN_LIMIT_MAX, DAILY_TURN_LIMIT_MAX, Figure,
     HarnessSettings, OriginConsumption, SkillFigures, SkillVersionFigures, TurnRefusal,

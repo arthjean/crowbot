@@ -92,7 +92,11 @@
 //! task. A message that asks a delegated conversation for another value,
 //! which opens with `DELEGATION_CORRECTION`, runs the command that the file
 //! `FAKE_AGENT_CORRECTION` names holds, and answers `No fix.` when there is
-//! no such file.
+//! no such file. A message of a goal, which opens with `GOAL_OPENING`, runs
+//! the goal, the text after its last line `GOAL_TEXT`. A reminder to verify
+//! an edit, which opens with `VERIFICATION_REMINDER`, runs the command that
+//! the file `FAKE_AGENT_VERIFY` names holds, and answers `Nothing to run.`
+//! when there is no such file.
 //!
 //! The agent offers the models `fast` and `smart` through a session config
 //! option, and starts each process on `fast`.
@@ -163,6 +167,13 @@ const DELEGATION_OPENING: &str =
 const DELEGATION_TASK: &str = "The task:";
 const DELEGATION_CORRECTION: &str = "The value you gave delegation_result does not fit the schema of the conversation that delegated to you.";
 const CORRECTION: &str = "FAKE_AGENT_CORRECTION";
+/// How a message of a goal and a reminder to verify open, and the line a
+/// goal follows (`crates/crowbotd/src/goals/limits.rs`).
+const GOAL_OPENING: &str =
+    "Crow Bot sends this message on its own, for the goal a person set on this conversation.";
+const GOAL_TEXT: &str = "The goal:";
+const VERIFICATION_REMINDER: &str = "Crow Bot sends this message on its own, once: your last turn edited files and ran nothing after its last edit.";
+const VERIFY: &str = "FAKE_AGENT_VERIFY";
 const SIGNED_IN: &str = "authenticated";
 /// The page a Grok-like agent names for its sign-in.
 /// The page a `terminal` sign-in in the modes `xdg-open` and `browser` opens.
@@ -517,6 +528,27 @@ fn delegated_task(text: &str) -> Option<String> {
     })
 }
 
+/// The command of a message of a goal: the goal; and the command of a
+/// reminder to verify, the one the test wrote for it.
+fn goal_task(text: &str) -> Option<String> {
+    if text.starts_with(VERIFICATION_REMINDER) {
+        let script = std::env::var_os(VERIFY)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|command| command.trim().to_owned());
+        return Some(script.unwrap_or_else(|| "say Nothing to run.".to_owned()));
+    }
+    if !text.starts_with(GOAL_OPENING) {
+        return None;
+    }
+    let marker = format!("\n{GOAL_TEXT}\n");
+    Some(
+        text.rsplit_once(&marker)
+            .map_or("", |(_, goal)| goal)
+            .trim()
+            .to_owned(),
+    )
+}
+
 /// The command a review runs: the one the test wrote for it.
 fn reviewing(text: &str) -> Option<String> {
     if !text.starts_with(REVIEW_OPENING) {
@@ -807,6 +839,7 @@ impl Agent {
         let text = reviewing(&text).unwrap_or(text);
         let text = routine_task(&text).unwrap_or(text);
         let text = delegated_task(&text).unwrap_or(text);
+        let text = goal_task(&text).unwrap_or(text);
         let limited = text.starts_with("limitfirst ");
         let counted = text.replacen("limitfirst ", "failfirst ", usize::from(limited));
         let text = match failing_first(&counted) {

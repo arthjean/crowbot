@@ -6,6 +6,7 @@ mod curator;
 mod daemon;
 mod delegation;
 mod digest;
+mod goals;
 mod guard;
 mod handoff;
 mod history;

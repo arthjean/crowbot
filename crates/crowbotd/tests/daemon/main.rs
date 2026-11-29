@@ -10,6 +10,7 @@ mod claude;
 mod conversation;
 mod delegation;
 mod endpoint;
+mod goals;
 #[cfg(target_os = "linux")]
 mod guard;
 mod learning;

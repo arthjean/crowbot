@@ -386,6 +386,7 @@ impl Registry {
         crate::skills::add_tools(&mut registry, skills);
         crate::routines::add_tools(&mut registry, store);
         crate::delegation::add_tools(&mut registry, store);
+        crate::goals::add_tools(&mut registry);
         #[cfg(debug_assertions)]
         if let Some(folder) = crate::test_harness::folder() {
             crate::test_harness::add_tools(&mut registry, &folder);

@@ -282,6 +282,7 @@ impl Store {
             "provider_sessions",
             "checkpoints",
             "delegations",
+            "goals",
         ] {
             transaction.execute(
                 &format!(
@@ -339,6 +340,7 @@ impl Store {
             "provider_sessions",
             "checkpoints",
             "delegations",
+            "goals",
         ] {
             transaction.execute(
                 &format!(

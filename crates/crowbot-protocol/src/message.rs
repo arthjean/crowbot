@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::bot::{BotDraft, BotPatch, BotSummary, present};
 use crate::checkpoint::{RestoreRefusal, TurnChanges};
 use crate::event::{ApprovalDecision, Event, TurnOrigin, TurnUsage};
+use crate::goal::Goal;
 use crate::harness::{BotSkillFigures, Consumption, HarnessSettings, SkillFigures};
 use crate::memory::{MemoryEntry, MemoryOperation};
 use crate::preferences::{Preferences, PreferencesPatch};
@@ -12,7 +13,7 @@ use crate::rules::{ApprovalRule, RuleDraft};
 use crate::search::SearchResults;
 use crate::skill::{SkillFinding, SkillStateChange, SkillSummary, SkillVersion};
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 pub const MESSAGE_LENGTH: usize = 100_000;
 
@@ -76,6 +77,25 @@ pub enum ClientMessage {
     /// it delegated to, and pauses its queue, so that what the delegated
     /// conversations return starts no turn of it.
     StopTree {
+        conversation_id: i64,
+    },
+    /// Sets the goal of a conversation, as a person, in place of the one it
+    /// had, and starts working toward it. Refused while the bot has no daily
+    /// limit of turns; once set, the bot's `goal` switch is on.
+    SetGoal {
+        conversation_id: i64,
+        text: String,
+        /// Commands that must pass in the bot's folder, in order, each run as
+        /// an approval request of the conversation after a turn of the goal.
+        #[serde(default)]
+        checks: Vec<String>,
+    },
+    /// Resumes a paused goal, with its count of turns at zero.
+    ResumeGoal {
+        conversation_id: i64,
+    },
+    /// Takes the goal of a conversation away.
+    ClearGoal {
         conversation_id: i64,
     },
     EditQueuedMessage {
@@ -487,6 +507,17 @@ pub enum ServerMessage {
         #[serde(default)]
         conflicts: Vec<String>,
     },
+    /// The goal of a conversation changed: every client attached to the
+    /// conversation receives it. `None` once it was taken away.
+    GoalChanged {
+        conversation_id: i64,
+        goal: Option<Goal>,
+    },
+    /// Answers a `SetGoal`, `ResumeGoal`, or `ClearGoal` that was not applied.
+    GoalRefused {
+        conversation_id: i64,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,6 +562,9 @@ pub struct ConversationSnapshot {
     /// when it reported nothing, or when no turn ended yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
+    /// The goal of the conversation, active, paused, or met.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Goal>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,6 +607,7 @@ mod tests {
             queue: QueueState::default(),
             turn_model,
             usage: None,
+            goal: None,
         }
     }
 

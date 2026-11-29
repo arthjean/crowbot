@@ -479,6 +479,28 @@ impl ClientState {
                     });
                 })
                 .map_err(failed),
+            ClientMessage::SetGoal {
+                conversation_id,
+                text,
+                checks,
+            } => daemon
+                .conversation(conversation_id)
+                .map(|handle| {
+                    handle.send(Command::SetGoal {
+                        text,
+                        checks,
+                        sink: sink.clone(),
+                    });
+                })
+                .map_err(failed),
+            ClientMessage::ResumeGoal { conversation_id } => daemon
+                .conversation(conversation_id)
+                .map(|handle| handle.send(Command::ResumeGoal { sink: sink.clone() }))
+                .map_err(failed),
+            ClientMessage::ClearGoal { conversation_id } => daemon
+                .conversation(conversation_id)
+                .map(|handle| handle.send(Command::ClearGoal { sink: sink.clone() }))
+                .map_err(failed),
             ClientMessage::ResumeQueue { conversation_id } => daemon
                 .conversation(conversation_id)
                 .map(|handle| {

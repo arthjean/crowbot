@@ -5,9 +5,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crowbot_protocol::{
     ApprovalClosure, ApprovalDecision, ApprovalReason, Bot, CheckpointMoment, ConversationSnapshot,
-    Event, FailureCause, Interruption, MESSAGE_LENGTH, MemoryAuthor, MemoryChange, MemoryOperation,
-    QueueState, RestoreRefusal, RoutineIncident, RoutinePause, RoutineState, RunOutcome,
-    ServerMessage, SkillAuthor, SkillChange, TurnEnd, TurnOrigin, TurnRefusal, UserMessage,
+    Event, FailureCause, GoalCheckOutcome, GoalEnd, GoalPause, GoalState, Interruption,
+    MESSAGE_LENGTH, MemoryAuthor, MemoryChange, MemoryOperation, QueueState, RestoreRefusal,
+    RoutineIncident, RoutinePause, RoutineState, RunOutcome, ServerMessage, SkillAuthor,
+    SkillChange, TurnEnd, TurnOrigin, TurnRefusal, UserMessage,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -18,6 +19,7 @@ use crate::checkpoints::{self, Moment, RestoreRequest};
 use crate::daemon::Daemon;
 use crate::delegation::schema::Schema;
 use crate::delegation::{self, CORRECTIONS, Outcome, REPLY_CHARACTERS};
+use crate::goals::{self, CheckEnd, Edits, GOAL_TURN_LIMIT};
 use crate::guard::{self, BUDGET_SUMMARY, INACTIVITY_LIMIT, Progress, RETRY_DELAYS};
 use crate::handoff::{self, HANDOFF_CHARACTERS};
 use crate::mcp::{SessionEndpoint, ToolSignal};
@@ -27,9 +29,9 @@ use crate::provider::acp::{
 };
 use crate::routines::RUN_RETRY_DELAYS;
 use crate::store::{
-    BotRow, Conversation, DelegationRow, EventsPage, MemoryWriter, ProviderSession, Recorder,
-    Reported, ReviewRow, RunEnd, SharedStore, SkillPlan, SkillWriter, StoreError, Tokens,
-    TurnEndKind, session_fingerprint,
+    BotRow, Conversation, DelegationRow, EventsPage, GoalRow, MemoryWriter, ProviderSession,
+    Recorder, Reported, ReviewRow, RunEnd, SharedStore, SkillPlan, SkillWriter, StoreError, Tokens,
+    TurnEndKind, Verdict, session_fingerprint,
 };
 use crate::tools::{Outputs, SessionKind, SkillUses, ToolContext, TurnGate};
 
@@ -147,6 +149,21 @@ pub enum Command {
     /// A person stops this conversation with what it delegated: the turn
     /// stops, and the queue holds what arrives next for a person.
     StopTree,
+    /// A person sets the goal of this conversation, in place of the one it
+    /// had, and the bot starts working toward it.
+    SetGoal {
+        text: String,
+        checks: Vec<String>,
+        sink: Sink,
+    },
+    /// A person resumes the paused goal of this conversation.
+    ResumeGoal {
+        sink: Sink,
+    },
+    /// A person takes the goal of this conversation away.
+    ClearGoal {
+        sink: Sink,
+    },
     /// The daemon starts the review this conversation holds, with its prompt.
     Review {
         text: String,
@@ -182,6 +199,36 @@ enum Input {
         generation: u64,
         signal: ToolSignal,
     },
+    /// A check of the goal ended, or was not allowed to run.
+    Check {
+        run: u64,
+        result: CheckResult,
+    },
+}
+
+/// What came of one check of a goal.
+enum CheckResult {
+    Ended(CheckEnd),
+    /// A person declined it, or a rule or a floor refused it.
+    Declined,
+    /// It was stopped, or its request was cancelled.
+    Cancelled,
+}
+
+/// The checks of a goal that run after one of its turns completed, one at
+/// a time, each once its request is allowed.
+struct Checking {
+    goal_id: i64,
+    text: String,
+    checks: Vec<String>,
+    /// The check that runs, or waits for its approval.
+    next: usize,
+    /// The turns of the goal so far, the one just ended included.
+    turns: u32,
+    /// The run of the check that runs: a result of an earlier one is not read.
+    run: u64,
+    /// Dropped to end the check that runs.
+    _cancel: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -255,6 +302,8 @@ pub fn spawn(daemon: Arc<Daemon>, conversation: &Conversation) -> ConversationHa
         next_after_stop: false,
         running: RunningTurn::default(),
         retry: None,
+        checking: None,
+        check_runs: 0,
     };
     tokio::spawn(actor.run(receiver));
     ConversationHandle { inputs }
@@ -324,6 +373,11 @@ struct RunningTurn {
     /// when the daemon recorded it before the turn: the record after the
     /// turn is then taken too.
     checkpoint: Option<(i64, String)>,
+    /// The goal that was active when the turn began: its end is read for
+    /// that goal.
+    goal: Option<i64>,
+    /// The agent's tool calls, for the reminder to verify an edit.
+    edits: Edits,
 }
 
 impl Default for RunningTurn {
@@ -342,6 +396,8 @@ impl Default for RunningTurn {
             run: None,
             heard: false,
             checkpoint: None,
+            goal: None,
+            edits: Edits::default(),
         }
     }
 }
@@ -492,6 +548,10 @@ struct Actor {
     running: RunningTurn,
     /// A failed turn waits to be sent again.
     retry: Option<Retry>,
+    /// The checks of the goal run: no turn starts until they end.
+    checking: Option<Checking>,
+    /// The runs of checks so far, which number each one.
+    check_runs: u64,
 }
 
 impl Actor {
@@ -524,6 +584,7 @@ impl Actor {
                     }
                     self.tool_signal(generation, signal);
                 }
+                Some(Input::Check { run, result }) => self.check_ended(run, result),
                 None => break,
             }
             if self.finished {
@@ -694,6 +755,9 @@ impl Actor {
                 self.hold_queue();
                 self.stop(STOP_TIMEOUT);
             }
+            Command::SetGoal { text, checks, sink } => self.set_goal(&text, &checks, &sink),
+            Command::ResumeGoal { sink } => self.resume_goal(&sink),
+            Command::ClearGoal { sink } => self.clear_goal(&sink),
             Command::Review { text } => self.start_review(text),
             Command::RecordReview {
                 review_conversation_id,
@@ -799,7 +863,7 @@ impl Actor {
         self.daemon.report_activity(
             self.id,
             self.bot_id,
-            self.turn_active,
+            self.turn_active || self.checking.is_some(),
             !self.approvals.is_empty(),
         );
     }
@@ -965,7 +1029,7 @@ impl Actor {
 
     fn snapshot(&mut self) -> Result<ConversationSnapshot, String> {
         self.recorder.save().map_err(|error| error.to_string())?;
-        let (conversation, page, draft, queue, usage) = self
+        let (conversation, page, draft, queue, usage, goal) = self
             .store
             .with(|store| {
                 Ok((
@@ -974,6 +1038,7 @@ impl Actor {
                     store.draft(self.id)?,
                     store.queue(self.id)?,
                     store.last_usage(self.id)?,
+                    store.goal(self.id)?,
                 ))
             })
             .map_err(|error: StoreError| error.to_string())?;
@@ -997,6 +1062,7 @@ impl Actor {
                 .filter(|_| self.turn_active)
                 .map(|session| session.bot.model.clone()),
             usage,
+            goal: goal.map(|row| row.goal),
         })
     }
 
@@ -1059,8 +1125,9 @@ impl Actor {
             Ok(queue) => queue,
             Err(error) => return self.refuse_message(sink, error.to_string()),
         };
-        // A message never overtakes the ones that already wait.
-        if self.turn_active || !queue.messages.is_empty() {
+        // A message never overtakes the ones that already wait, nor the
+        // checks of a goal.
+        if self.turn_active || self.checking.is_some() || !queue.messages.is_empty() {
             match self.store.with(|store| store.enqueue(self.id, &text)) {
                 Ok(()) => {
                     // The person wrote again: the failed turn is not sent again.
@@ -1180,7 +1247,7 @@ impl Actor {
             })
             .ok();
         };
-        if self.turn_active || self.closing.is_some() {
+        if self.turn_active || self.checking.is_some() || self.closing.is_some() {
             return refuse(
                 RestoreRefusal::TurnRunning,
                 "A turn runs in this conversation. Stop it, or wait for its end, then restore."
@@ -1291,11 +1358,21 @@ impl Actor {
         self.turn += 1;
         self.gate.open(self.turn);
         self.retry = None;
+        let goal = self.active_goal().map(|row| row.id);
+        if let Some(goal_id) = goal {
+            // A verdict speaks of the turn that gives it: one a turn gave
+            // before this one began, under no goal of its own, is not read.
+            let cleared = self
+                .store
+                .with(|store| store.take_goal_verdict(goal_id).map(|_| ()));
+            self.report_store(cleared);
+        }
         self.running = RunningTurn {
             origin,
             text: text.to_owned(),
             indexed: self.indexed_skills(),
             run: self.next_run.take(),
+            goal,
             ..RunningTurn::default()
         };
     }
@@ -1428,6 +1505,7 @@ impl Actor {
         if !self.turn_active {
             return;
         }
+        self.running.edits.observe(event);
         let seen = self.running.progress.observe(event);
         if seen.no_progress {
             return self.guard_stop(Interruption::NoProgress);
@@ -2229,6 +2307,7 @@ impl Actor {
     /// Stops the running turn. An agent that has not ended it after
     /// `patience` is closed, and the turn is recorded as interrupted.
     fn stop(&mut self, patience: Duration) {
+        self.stop_checks();
         if !self.turn_active {
             return;
         }
@@ -2293,6 +2372,7 @@ impl Actor {
     fn consider_review(&self) {
         if self.review.is_none()
             && !self.turn_active
+            && self.checking.is_none()
             && self.retry.is_none()
             && self.closing.is_none()
         {
@@ -2325,6 +2405,9 @@ impl Actor {
             (None, None) => end,
         };
         let completed = matches!(end, Event::TurnEnded(_));
+        // A stop was asked: an agent that completed the turn before the
+        // cancel reached it still ends a turn a person stopped.
+        let stop_asked = self.stop_due.is_some();
         let retry = self.retry_after(&end);
         let summary_due = matches!(
             end,
@@ -2422,6 +2505,20 @@ impl Actor {
         if self.closing.is_some() {
             return;
         }
+        // A turn of a goal is read for its goal: the checks that run now
+        // hold the queue until they end. Another turn may be reminded to
+        // verify its edits.
+        match self.running.goal.take() {
+            Some(goal_id) => {
+                if self.end_goal_turn(goal_id, &last_end, stop_asked) {
+                    return;
+                }
+            }
+            None if !stop_asked && matches!(last_end, Event::TurnEnded(TurnEnd::Completed)) => {
+                self.remind();
+            }
+            None => {}
+        }
         // A turn that used its tool calls asks, once, for a summary of the
         // work done, ahead of the queue, when the person allowed it.
         if summary_due {
@@ -2470,10 +2567,12 @@ impl Actor {
         // run of a routine has its own retries, by the clock of routines.
         // A delegated task returns how it ended: the conversation that
         // delegated decides what follows.
+        // A turn of a goal pauses it: a person decides what follows.
         if self.running.said
             || self.review.is_some()
             || self.running.run.is_some()
             || self.delegation_turn()
+            || self.running.origin == TurnOrigin::Goal
         {
             return None;
         }
@@ -2575,7 +2674,7 @@ impl Actor {
     }
 
     fn start_next_queued(&mut self) {
-        if self.turn_active {
+        if self.turn_active || self.checking.is_some() {
             return;
         }
         let Some(next) = self
@@ -2632,6 +2731,11 @@ impl Actor {
     /// A message the daemon queued did not start: the queue pauses, so that
     /// a person decides, and a delegated goal returns that end.
     fn queued_not_started(&mut self, origin: TurnOrigin, cause: TurnRefusal) {
+        // A goal's message that cannot start pauses the goal, whose
+        // messages leave the queue: the person's own may still run.
+        if origin == TurnOrigin::Goal {
+            return self.goal_not_started();
+        }
         let paused = self
             .store
             .with(|store| store.set_queue_paused(self.id, true));
@@ -2771,6 +2875,511 @@ impl Actor {
         Some(Outcome::Invalid { value, errors })
     }
 
+    /// The goal of this conversation, when it is active.
+    fn active_goal(&mut self) -> Option<GoalRow> {
+        match self.store.with(|store| store.goal(self.id)) {
+            Ok(row) => row.filter(|row| row.goal.state == GoalState::Active),
+            Err(error) => {
+                self.report_store(Err::<(), _>(error));
+                None
+            }
+        }
+    }
+
+    /// Tells the clients of this conversation where its goal stands.
+    fn broadcast_goal(&mut self) {
+        match self.store.with(|store| store.goal(self.id)) {
+            Ok(row) => self.broadcast(ServerMessage::GoalChanged {
+                conversation_id: self.id,
+                goal: row.map(|row| row.goal),
+            }),
+            Err(error) => self.report_store(Err::<(), _>(error)),
+        }
+    }
+
+    fn refuse_goal(&self, sink: &Sink, message: impl Into<String>) {
+        sink.send(ServerMessage::GoalRefused {
+            conversation_id: self.id,
+            message: message.into(),
+        })
+        .ok();
+    }
+
+    /// Why a person may not set or resume a goal here, when they may not:
+    /// a review, a routine's conversation, and a delegated one each have
+    /// their own work, and every turn that continues a goal needs the daily
+    /// limit of turns.
+    fn goal_refusal(&mut self) -> Option<String> {
+        if self.closing.is_some() {
+            return Some("This bot is being deleted.".to_owned());
+        }
+        if self.review.is_some() {
+            return Some(
+                "A review takes no goal. Set it in another conversation of the bot.".to_owned(),
+            );
+        }
+        if self.routine.is_some() {
+            return Some("A routine's conversation runs its routine. Set the goal in another conversation of the bot.".to_owned());
+        }
+        if self.delegated {
+            return Some("A delegated conversation works on the task it was given, and returns it. Set the goal in another conversation of the bot.".to_owned());
+        }
+        match self.store.with(|store| store.harness_settings(self.bot_id)) {
+            Ok(settings) if settings.daily_turn_limit.is_none() => Some(
+                "Set how many turns Crow Bot may start on its own each day before you set a goal: each turn that continues it is one.".to_owned(),
+            ),
+            Ok(_) => None,
+            Err(error) => Some(error.to_string()),
+        }
+    }
+
+    /// Sets the goal a person gave, in place of the one this conversation
+    /// had, turns the bot's `goal` switch on, and queues the message that
+    /// starts the work on it.
+    fn set_goal(&mut self, text: &str, checks: &[String], sink: &Sink) {
+        if let Some(refused) = self.goal_refusal() {
+            return self.refuse_goal(sink, refused);
+        }
+        let (text, checks) = match goals::read_draft(text, checks) {
+            Ok(read) => read,
+            Err(message) => return self.refuse_goal(sink, message),
+        };
+        // The checks of the goal this one replaces end, with nothing read.
+        self.drop_checks();
+        let bot_id = self.bot_id;
+        let switched = match self
+            .store
+            .with(|store| store.set_goal(self.id, bot_id, &text, &checks))
+        {
+            Ok(switched) => switched,
+            Err(error) => return self.refuse_goal(sink, error.to_string()),
+        };
+        self.held = false;
+        let closed = self.recorder.close();
+        self.report_store(closed);
+        self.emit(Event::GoalSet {
+            text: text.clone(),
+            checks: checks.clone(),
+        });
+        self.broadcast_goal();
+        if switched {
+            self.daemon.publish_harness_settings(self.bot_id);
+        }
+        self.queue_goal_message(&goals::opening_text(&text, &checks, false));
+        self.after_checks();
+    }
+
+    /// Makes the paused goal active again, with its count of turns at zero,
+    /// and queues the message that starts the work on it again.
+    fn resume_goal(&mut self, sink: &Sink) {
+        if let Some(refused) = self.goal_refusal() {
+            return self.refuse_goal(sink, refused);
+        }
+        let bot_id = self.bot_id;
+        let resumed = self.store.with(|store| {
+            if !store.resume_goal(self.id)? {
+                return Ok(None);
+            }
+            let switched = store.turn_goal_switch_on(bot_id)?;
+            Ok::<_, StoreError>(store.goal(self.id)?.map(|row| (row, switched)))
+        });
+        let (row, switched) = match resumed {
+            Ok(Some(resumed)) => resumed,
+            Ok(None) => return self.refuse_goal(sink, "This conversation has no paused goal."),
+            Err(error) => return self.refuse_goal(sink, error.to_string()),
+        };
+        self.held = false;
+        let closed = self.recorder.close();
+        self.report_store(closed);
+        self.emit(Event::GoalResumed);
+        self.broadcast_goal();
+        if switched {
+            self.daemon.publish_harness_settings(self.bot_id);
+        }
+        self.queue_goal_message(&goals::opening_text(&row.goal.text, &row.goal.checks, true));
+        self.after_checks();
+    }
+
+    /// Takes the goal away, with its checks and what the daemon queued for
+    /// it. A turn that runs ends as any other.
+    fn clear_goal(&mut self, sink: &Sink) {
+        let turns = match self.store.with(|store| store.goal(self.id)) {
+            Ok(Some(row)) => row.goal.turns,
+            Ok(None) => return self.refuse_goal(sink, "This conversation has no goal."),
+            Err(error) => return self.refuse_goal(sink, error.to_string()),
+        };
+        let checked = self.drop_checks();
+        match self.store.with(|store| store.delete_goal(self.id)) {
+            Ok(_) => {}
+            Err(error) => return self.refuse_goal(sink, error.to_string()),
+        }
+        let closed = self.recorder.close();
+        self.report_store(closed);
+        self.emit(Event::GoalEnded {
+            end: GoalEnd::Cleared,
+            turns,
+        });
+        self.broadcast_goal();
+        self.broadcast_queue();
+        if checked {
+            self.after_checks();
+        }
+    }
+
+    /// Queues a message of the goal, last.
+    fn queue_goal_message(&mut self, text: &str) {
+        let queued = self
+            .store
+            .with(|store| store.enqueue_from(self.id, text, TurnOrigin::Goal, None));
+        self.report_store(queued);
+        self.broadcast_queue();
+    }
+
+    /// The turn that began under the goal `goal_id` ended. A turn that did
+    /// not complete pauses the goal; one that completed starts its checks,
+    /// or, with none, lets the bot's verdict decide. `true` while checks
+    /// run: they hold the queue.
+    fn end_goal_turn(&mut self, goal_id: i64, end: &Event, stop_asked: bool) -> bool {
+        let Some(row) = self.active_goal().filter(|row| row.id == goal_id) else {
+            return false;
+        };
+        let turns = match self.store.with(|store| store.count_goal_turn(goal_id)) {
+            Ok(turns) => turns,
+            Err(error) => {
+                self.report_store(Err::<(), _>(error));
+                row.goal.turns.saturating_add(1)
+            }
+        };
+        let paused = match end {
+            Event::TurnEnded(TurnEnd::Cancelled) => Some(GoalPause::Stopped),
+            Event::TurnEnded(TurnEnd::Completed) if stop_asked => Some(GoalPause::Stopped),
+            Event::TurnEnded(TurnEnd::Completed) => None,
+            Event::TurnInterrupted { .. } => Some(GoalPause::TurnInterrupted),
+            _ => Some(GoalPause::TurnFailed),
+        };
+        if let Some(cause) = paused {
+            self.pause_goal(goal_id, cause, turns);
+            return false;
+        }
+        let GoalRow { goal, .. } = row;
+        if goal.checks.is_empty() {
+            self.decide_goal(goal_id, &goal.text, false, turns);
+            return false;
+        }
+        self.checking = Some(Checking {
+            goal_id,
+            text: goal.text,
+            checks: goal.checks,
+            next: 0,
+            turns,
+            run: 0,
+            _cancel: None,
+        });
+        self.sync();
+        self.next_check();
+        self.checking.is_some()
+    }
+
+    /// Every check passed, or the goal has none: the bot's verdict for the
+    /// turn decides.
+    fn decide_goal(&mut self, goal_id: i64, text: &str, checked: bool, turns: u32) {
+        let verdict = match self.store.with(|store| store.take_goal_verdict(goal_id)) {
+            Ok(verdict) => verdict,
+            Err(error) => return self.report_store(Err::<(), _>(error)),
+        };
+        match verdict {
+            Some(Verdict::Met) => {
+                let met = self
+                    .store
+                    .with(|store| store.set_goal_state(goal_id, GoalState::Met));
+                self.report_store(met);
+                self.emit(Event::GoalEnded {
+                    end: GoalEnd::Met,
+                    turns,
+                });
+                self.broadcast_goal();
+                self.broadcast_queue();
+            }
+            Some(Verdict::NotMet(reason)) => {
+                self.continue_goal(
+                    goal_id,
+                    turns,
+                    &goals::not_met_text(text, &reason, checked, turns),
+                );
+            }
+            None => self.pause_goal(goal_id, GoalPause::NoVerdict, turns),
+        }
+    }
+
+    /// Queues the message that continues the goal, unless it worked
+    /// through its turns: it pauses then.
+    fn continue_goal(&mut self, goal_id: i64, turns: u32, text: &str) {
+        if turns >= GOAL_TURN_LIMIT {
+            return self.pause_goal(goal_id, GoalPause::TurnLimit, turns);
+        }
+        self.queue_goal_message(text);
+    }
+
+    fn pause_goal(&mut self, goal_id: i64, cause: GoalPause, turns: u32) {
+        let paused = self
+            .store
+            .with(|store| store.set_goal_state(goal_id, GoalState::Paused));
+        self.report_store(paused);
+        self.emit(Event::GoalPaused { cause, turns });
+        self.broadcast_goal();
+        self.broadcast_queue();
+    }
+
+    /// Asks to run the next check of the goal in the bot's folder, as an
+    /// approval request of this conversation; once every check passed, the
+    /// bot's verdict decides.
+    fn next_check(&mut self) {
+        let Some(checking) = &self.checking else {
+            return;
+        };
+        let Some(command) = checking.checks.get(checking.next).cloned() else {
+            let Some(done) = self.checking.take() else {
+                return;
+            };
+            self.sync();
+            self.decide_goal(done.goal_id, &done.text, true, done.turns);
+            return self.after_checks();
+        };
+        let workspace = match self.store.with(|store| store.bot(self.bot_id)) {
+            Ok(Some(row)) => PathBuf::from(row.bot.workspace),
+            Ok(None) | Err(_) => return self.drop_checks_quietly(),
+        };
+        self.check_runs += 1;
+        let run = self.check_runs;
+        let (reply, answer) = oneshot::channel();
+        let (cancel, cancelled) = oneshot::channel();
+        if let Some(checking) = &mut self.checking {
+            checking.run = run;
+            checking._cancel = Some(cancel);
+        }
+        let inputs = self.inputs.clone();
+        let folder = workspace.clone();
+        let shown = command.clone();
+        tokio::spawn(async move {
+            let result = match answer.await {
+                Ok(ApprovalAnswer::Allow) => {
+                    match goals::run_check(&shown, &folder, cancelled).await {
+                        Some(end) => CheckResult::Ended(end),
+                        None => CheckResult::Cancelled,
+                    }
+                }
+                Ok(ApprovalAnswer::Decline) => CheckResult::Declined,
+                Ok(ApprovalAnswer::Cancel) | Err(_) => CheckResult::Cancelled,
+            };
+            inputs.send(Input::Check { run, result }).ok();
+        });
+        let request = Request {
+            target: Some(command.clone()),
+            cut: false,
+            command: true,
+            folder: Some(workspace),
+            person: false,
+        };
+        self.ask_approval(
+            format!("goal-check-{run}"),
+            Some(format!("Check of the goal: {command}")),
+            request,
+            reply,
+        );
+    }
+
+    /// A check ended: one that passed leads to the next, one that failed
+    /// continues the goal with its output, and one that was declined pauses
+    /// the goal.
+    fn check_ended(&mut self, run: u64, result: CheckResult) {
+        let Some(checking) = self
+            .checking
+            .as_mut()
+            .filter(|checking| checking.run == run)
+        else {
+            return;
+        };
+        let command = checking
+            .checks
+            .get(checking.next)
+            .cloned()
+            .unwrap_or_default();
+        let end = match result {
+            CheckResult::Ended(end) => end,
+            CheckResult::Declined => {
+                let Some(done) = self.checking.take() else {
+                    return;
+                };
+                self.sync();
+                self.emit(Event::GoalChecked {
+                    command,
+                    outcome: GoalCheckOutcome::Declined,
+                    exit_code: None,
+                });
+                self.pause_goal(done.goal_id, GoalPause::CheckDeclined, done.turns);
+                return self.after_checks();
+            }
+            // A stop takes the checks first, so a cancel of the check that
+            // runs comes from nowhere else: the goal pauses rather than
+            // hold the queue.
+            CheckResult::Cancelled => {
+                let Some(done) = self.checking.take() else {
+                    return;
+                };
+                self.sync();
+                self.pause_goal(done.goal_id, GoalPause::Stopped, done.turns);
+                return self.after_checks();
+            }
+        };
+        let (outcome, exit_code) = match &end {
+            CheckEnd::Passed { .. } => (GoalCheckOutcome::Passed, Some(0)),
+            CheckEnd::Failed { exit_code, .. } => (GoalCheckOutcome::Failed, *exit_code),
+            CheckEnd::TimedOut { .. } => (GoalCheckOutcome::TimedOut, None),
+            CheckEnd::NotRun { .. } => (GoalCheckOutcome::NotRun, None),
+        };
+        self.emit(Event::GoalChecked {
+            command: command.clone(),
+            outcome,
+            exit_code,
+        });
+        if outcome == GoalCheckOutcome::Passed {
+            if let Some(checking) = &mut self.checking {
+                checking.next += 1;
+                checking._cancel = None;
+            }
+            return self.next_check();
+        }
+        let Some(done) = self.checking.take() else {
+            return;
+        };
+        self.sync();
+        // What the bot said of a turn whose check failed is not read.
+        let cleared = self
+            .store
+            .with(|store| store.take_goal_verdict(done.goal_id));
+        self.report_store(cleared);
+        self.continue_goal(
+            done.goal_id,
+            done.turns,
+            &goals::failed_check_text(&done.text, &command, &end, done.turns),
+        );
+        self.after_checks();
+    }
+
+    /// Ends the checks that run, with their waiting request, and reads
+    /// nothing of them. `true` when checks ran.
+    fn drop_checks(&mut self) -> bool {
+        if self.checking.take().is_none() {
+            return false;
+        }
+        for reply in self.close_approvals() {
+            reply.send(ApprovalAnswer::Cancel).ok();
+        }
+        self.sync();
+        true
+    }
+
+    /// The checks cannot go on (the bot is gone): they end, and so does the
+    /// wait they held.
+    fn drop_checks_quietly(&mut self) {
+        if self.drop_checks() {
+            self.after_checks();
+        }
+    }
+
+    /// A person stopped the conversation while the goal's checks ran: they
+    /// end, the goal pauses, and the queue waits for the person. A daemon
+    /// that stops pauses every goal when it starts again.
+    fn stop_checks(&mut self) {
+        if self.end_checks() {
+            self.hold_queue();
+            self.consider_review();
+        }
+    }
+
+    /// Ends the checks that run, and pauses their goal as stopped by a
+    /// person. `true` when checks ran and the bot is not being deleted.
+    fn end_checks(&mut self) -> bool {
+        let Some((goal_id, turns)) = self
+            .checking
+            .as_ref()
+            .map(|checking| (checking.goal_id, checking.turns))
+        else {
+            return false;
+        };
+        self.drop_checks();
+        if self.closing.is_some() {
+            return false;
+        }
+        self.pause_goal(goal_id, GoalPause::Stopped, turns);
+        true
+    }
+
+    /// The checks ended, or a goal's message was queued with no turn
+    /// running: the queue starts its next message, unless it is paused.
+    fn after_checks(&mut self) {
+        if self.closing.is_some() || self.turn_active || self.checking.is_some() {
+            return;
+        }
+        if self.held {
+            self.hold_queue();
+            return;
+        }
+        match self.queue() {
+            Ok(queue) if !queue.messages.is_empty() && !queue.paused && self.retry.is_none() => {
+                self.start_next_queued();
+            }
+            Ok(_) => {}
+            Err(error) => self.report_store(Err::<(), _>(error)),
+        }
+        self.consider_review();
+    }
+
+    /// The goal's message at the head of the queue cannot start: the goal
+    /// pauses, its messages leave the queue, and what a person queued
+    /// after them starts.
+    fn goal_not_started(&mut self) {
+        match self.active_goal() {
+            Some(row) => self.pause_goal(row.id, GoalPause::NotStarted, row.goal.turns),
+            None => {
+                let dropped = self.store.with(|store| store.drop_goal_messages(self.id));
+                self.report_store(dropped);
+                self.broadcast_queue();
+            }
+        }
+        match self.queue() {
+            Ok(queue) if !queue.messages.is_empty() && !queue.paused => self.start_next_queued(),
+            Ok(_) => {}
+            Err(error) => self.report_store(Err::<(), _>(error)),
+        }
+    }
+
+    /// A person's turn that completed after it edited a file other than
+    /// prose, and ran no command after its last edit, is reminded once to
+    /// verify its work, when the bot's settings ask for it and its `goal`
+    /// switch is on (US-042). The reminder's own turn, of origin `Goal`, is
+    /// never reminded.
+    fn remind(&mut self) {
+        if !matches!(self.running.origin, TurnOrigin::User | TurnOrigin::Retry)
+            || self.review.is_some()
+            || !self.running.edits.unverified()
+        {
+            return;
+        }
+        let settings = match self.store.with(|store| store.harness_settings(self.bot_id)) {
+            Ok(settings) => settings,
+            Err(error) => return self.report_store(Err::<(), _>(error)),
+        };
+        if !settings.verification_reminder || !settings.switches.goal {
+            return;
+        }
+        // A goal under way sends its own messages.
+        if self.active_goal().is_some() {
+            return;
+        }
+        self.queue_goal_message(&goals::reminder_text());
+    }
+
     fn edit_queued(&mut self, queue_id: i64, text: &str, sink: &Sink) {
         if text.trim().is_empty() {
             return report(sink, "A message needs some text.");
@@ -2804,6 +3413,9 @@ impl Actor {
             self.next_after_stop = true;
             self.stop(STOP_TIMEOUT);
         } else {
+            // A message sent now does not wait for the checks of a goal:
+            // they end, and the goal pauses as if the person stopped them.
+            self.end_checks();
             self.start_next_queued();
         }
     }

@@ -2,6 +2,7 @@ mod bots;
 mod checkpoints;
 mod delegations;
 mod figures;
+mod goals;
 mod harness;
 mod memory;
 mod preferences;
@@ -17,6 +18,7 @@ pub use bots::{BotRow, NewBot};
 pub use checkpoints::{CheckpointRow, NewCheckpoint};
 pub use delegations::{DelegationRow, NewDelegation};
 pub use figures::SkillUse;
+pub use goals::{GoalRow, Verdict};
 pub use harness::TurnEndKind;
 pub use memory::{MemoryWriter, OperationResult};
 pub use reviews::ReviewRow;
@@ -37,7 +39,7 @@ use crowbot_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 const TITLE_LENGTH: usize = 80;
 
 /// Streamed text waits at most this long in memory before it reaches the database.
@@ -510,6 +512,23 @@ ALTER TABLE queue ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';
 ALTER TABLE queue ADD COLUMN child_conversation_id INTEGER;
 ";
 
+/// Goals (EP-010): one per conversation at most, with its checks as a JSON
+/// list of commands, the turns that worked on it, and the verdict the bot
+/// gave in the turn that runs.
+const SCHEMA_V18: &str = "
+CREATE TABLE goals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL UNIQUE REFERENCES conversations(id),
+    text TEXT NOT NULL,
+    checks TEXT NOT NULL,
+    state TEXT NOT NULL,
+    turns INTEGER NOT NULL DEFAULT 0,
+    verdict TEXT,
+    reason TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+";
+
 const UNFINISHED_TURNS: &str = "
 SELECT turn.conversation_id, turn.started
 FROM (
@@ -691,6 +710,9 @@ impl Store {
         if version < 17 {
             transaction.execute_batch(SCHEMA_V17)?;
         }
+        if version < 18 {
+            transaction.execute_batch(SCHEMA_V18)?;
+        }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
         Ok(())
@@ -731,6 +753,8 @@ impl Store {
         // A delegated conversation that ran tells its parent how it ended,
         // in a queue that pauses as every other one does.
         self.return_interrupted()?;
+        // No goal continues on its own after a restart: a person resumes it.
+        self.pause_active_goals()?;
         transaction.execute(
             "UPDATE conversations SET queue_paused = 1 WHERE id IN (SELECT conversation_id FROM queue)",
             [],
@@ -1235,6 +1259,11 @@ fn kind(event: &Event) -> &'static str {
         Event::CheckpointSkipped { .. } => "checkpoint_skipped",
         Event::CheckpointRestored { .. } => "checkpoint_restored",
         Event::DelegationStarted { .. } => "delegation_started",
+        Event::GoalSet { .. } => "goal_set",
+        Event::GoalChecked { .. } => "goal_checked",
+        Event::GoalEnded { .. } => "goal_ended",
+        Event::GoalPaused { .. } => "goal_paused",
+        Event::GoalResumed => "goal_resumed",
     }
 }
 

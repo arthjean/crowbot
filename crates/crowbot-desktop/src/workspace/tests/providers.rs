@@ -724,6 +724,98 @@ fn a_delegation_opens_as_a_notice_and_its_result_as_a_delegated_turn(cx: &mut Te
     )));
 }
 
+/// A conversation with a goal opens with each of its records as a notice,
+/// the turns that continued it as turns of origin `Goal`, and the request
+/// of a check that waits after the turn ended (EP-010 of the harness PRD).
+#[gpui::test]
+fn a_goal_opens_as_notices_its_turns_and_a_waiting_check(cx: &mut TestAppContext) {
+    use crowbot_protocol::{GoalCheckOutcome, GoalEnd, GoalPause, TurnOrigin, UserMessage};
+
+    let (workspace, daemon, cx) = open(cx);
+    daemon_connected(&daemon, cx);
+    click(cx, "bot-1");
+    let goal_turn =
+        |text: &str| Event::UserText(UserMessage::new(text).with_origin(TurnOrigin::Goal));
+    let mut opened = snapshot(
+        10,
+        1,
+        vec![
+            Event::GoalSet {
+                text: "Make the tests pass".to_owned(),
+                checks: vec!["cargo test".to_owned()],
+            },
+            goal_turn("Crow Bot sends this message on its own, for the goal."),
+            Event::TurnEnded(TurnEnd::Completed),
+            Event::GoalChecked {
+                command: "cargo test".to_owned(),
+                outcome: GoalCheckOutcome::Failed,
+                exit_code: Some(101),
+            },
+            Event::GoalPaused {
+                cause: GoalPause::NoVerdict,
+                turns: 1,
+            },
+            Event::GoalResumed,
+            Event::GoalEnded {
+                end: GoalEnd::Met,
+                turns: 2,
+            },
+            goal_turn("Crow Bot sends this message on its own, for the goal."),
+            Event::TurnEnded(TurnEnd::Completed),
+            Event::ApprovalRequested {
+                id: "approval-7".to_owned(),
+                tool_call_id: "goal-check-3".to_owned(),
+                title: Some("Check of the goal: cargo test".to_owned()),
+                target: Some("cargo test".to_owned()),
+                folder: Some("/work".to_owned()),
+                cut: false,
+            },
+        ],
+    );
+    opened.pending_approvals = vec!["approval-7".to_owned()];
+    daemon.tell(ServerMessage::ConversationOpened(opened), cx);
+    let notices = notice_keys(&workspace, cx);
+    assert_eq!(notices.len(), 5);
+    // The end of the conversation is on screen: its last notice shows.
+    assert!(shown(cx, notices[4]), "{}", notices[4]);
+    let rows = workspace.read_with(cx, |this, _| {
+        this.open.as_ref().unwrap().transcript.rows().to_vec()
+    });
+    let goal_notices: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| match &row.kind {
+            RowKind::Notice(crate::transcript::Notice::GoalSet { .. }) => Some("set"),
+            RowKind::Notice(crate::transcript::Notice::GoalChecked { .. }) => Some("checked"),
+            RowKind::Notice(crate::transcript::Notice::GoalPaused { .. }) => Some("paused"),
+            RowKind::Notice(crate::transcript::Notice::GoalResumed) => Some("resumed"),
+            RowKind::Notice(crate::transcript::Notice::GoalEnded { .. }) => Some("ended"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        goal_notices,
+        ["set", "checked", "paused", "resumed", "ended"]
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| matches!(
+                &row.kind,
+                RowKind::User {
+                    origin: TurnOrigin::Goal,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    assert!(rows.iter().any(|row| matches!(
+        &row.kind,
+        RowKind::Approval(approval)
+            if approval.target.as_deref() == Some("cargo test")
+                && approval.state == crate::transcript::ApprovalState::Waiting
+    )));
+}
+
 /// A conversation that holds the records of checkpoints opens, and each one
 /// shows as a notice: a record of the folder that failed, and a restore
 /// (EP-008 of the harness PRD).

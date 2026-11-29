@@ -3,9 +3,10 @@ use std::time::Instant;
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use crowbot_protocol::{
-    ApprovalDecision, ApprovalReason, CheckpointMoment, FailureCause, LeftCause, LeftFile,
-    MemoryAuthor, MemoryChange, MemoryChangeKind, ProviderState, RoutineChangeKind, RoutinePause,
-    SkillAuthor, SkillChange, SkillChangeKind, TurnOrigin, TurnRefusal,
+    ApprovalDecision, ApprovalReason, CheckpointMoment, FailureCause, GoalCheckOutcome, GoalEnd,
+    GoalPause, LeftCause, LeftFile, MemoryAuthor, MemoryChange, MemoryChangeKind, ProviderState,
+    RoutineChangeKind, RoutinePause, SkillAuthor, SkillChange, SkillChangeKind, TurnOrigin,
+    TurnRefusal,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Hsla, Role, SharedString,
@@ -213,7 +214,91 @@ pub(super) fn notice_text(notice: &Notice) -> String {
             ..
         } => checkpoint_restored_text(restored, removed, left),
         Notice::DelegationStarted { bot_name, goal, .. } => delegation_text(bot_name, goal),
+        Notice::GoalSet { text, checks } => goal_set_text(text, checks),
+        Notice::GoalChecked {
+            command,
+            outcome,
+            exit_code,
+        } => goal_checked_text(command, *outcome, *exit_code),
+        Notice::GoalEnded { end, turns } => goal_ended_text(*end, *turns),
+        Notice::GoalPaused { cause, turns } => goal_paused_text(*cause, *turns),
+        Notice::GoalResumed => {
+            "You resumed the goal. The bot works toward it again, with its count of turns at zero."
+                .to_owned()
+        }
     }
+}
+
+/// The first line of a text that holds one, for a sentence.
+fn first_line(text: &str) -> &str {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+}
+
+fn turns_text(turns: u32) -> String {
+    if turns == 1 {
+        "1 turn".to_owned()
+    } else {
+        format!("{turns} turns")
+    }
+}
+
+/// The goal a person set, and what must pass before it is met.
+fn goal_set_text(text: &str, checks: &[String]) -> String {
+    let checked = match checks.len() {
+        0 => "The bot says when it is met.".to_owned(),
+        1 => "It is met once the bot says so and its check passes.".to_owned(),
+        count => format!("It is met once the bot says so and its {count} checks pass."),
+    };
+    format!(
+        "You set a goal: \u{201c}{}\u{201d}. {checked}",
+        first_line(text)
+    )
+}
+
+/// How a check of the goal ended.
+fn goal_checked_text(command: &str, outcome: GoalCheckOutcome, exit_code: Option<i32>) -> String {
+    let how = match (outcome, exit_code) {
+        (GoalCheckOutcome::Passed, _) => "passed".to_owned(),
+        (GoalCheckOutcome::Failed, Some(code)) => {
+            format!("failed with exit code {code}. Its output went back to the bot")
+        }
+        (GoalCheckOutcome::Failed, None) => "failed. Its output went back to the bot".to_owned(),
+        (GoalCheckOutcome::TimedOut, _) => {
+            "ran too long, so Crow Bot ended it. The bot was told".to_owned()
+        }
+        (GoalCheckOutcome::NotRun, _) => "could not run. The bot was told why".to_owned(),
+        (GoalCheckOutcome::Declined, _) => "was not allowed to run".to_owned(),
+        (GoalCheckOutcome::Other, _) => "ended".to_owned(),
+    };
+    format!("The check {command} {how}.")
+}
+
+/// How the goal ended.
+fn goal_ended_text(end: GoalEnd, turns: u32) -> String {
+    match end {
+        GoalEnd::Met => format!("The goal is met, after {}.", turns_text(turns)),
+        GoalEnd::Cleared => "You took the goal away.".to_owned(),
+        GoalEnd::Other => "The goal ended.".to_owned(),
+    }
+}
+
+/// Why Crow Bot paused the goal, and what a person may do.
+fn goal_paused_text(cause: GoalPause, turns: u32) -> String {
+    let why = match cause {
+        GoalPause::TurnLimit => format!("it worked through its {}", turns_text(turns)),
+        GoalPause::TurnFailed => "a turn of it failed".to_owned(),
+        GoalPause::Stopped => "you stopped it".to_owned(),
+        GoalPause::TurnInterrupted => "a turn of it was interrupted".to_owned(),
+        GoalPause::NoVerdict => "the bot ended a turn without saying whether it is met".to_owned(),
+        GoalPause::CheckDeclined => "a check was not allowed to run".to_owned(),
+        GoalPause::NotStarted => "the turn that would continue it did not start".to_owned(),
+        GoalPause::DaemonRestarted => "Crow Bot restarted".to_owned(),
+        GoalPause::Other => "this version of Crow Bot does not know the reason".to_owned(),
+    };
+    format!("Crow Bot paused the goal: {why}. Resume it to go on.")
 }
 
 /// What a person allowed: another conversation works on a goal, and its
@@ -1255,6 +1340,39 @@ mod tests {
                 }],
             }),
             "You put the folder back as it was before an earlier turn: restored a.txt, b.txt; removed c.txt. Left as they are: big.bin (too large to keep a copy)."
+        );
+        assert_eq!(
+            notice_text(&Notice::GoalSet {
+                text: "Make the tests pass\nthen stop".to_owned(),
+                checks: vec!["cargo test".to_owned()],
+            }),
+            "You set a goal: \u{201c}Make the tests pass\u{201d}. It is met once the bot says so and its check passes."
+        );
+        assert_eq!(
+            notice_text(&Notice::GoalChecked {
+                command: "cargo test".to_owned(),
+                outcome: GoalCheckOutcome::Failed,
+                exit_code: Some(101),
+            }),
+            "The check cargo test failed with exit code 101. Its output went back to the bot."
+        );
+        assert_eq!(
+            notice_text(&Notice::GoalEnded {
+                end: GoalEnd::Met,
+                turns: 2,
+            }),
+            "The goal is met, after 2 turns."
+        );
+        assert_eq!(
+            notice_text(&Notice::GoalPaused {
+                cause: GoalPause::TurnLimit,
+                turns: 20,
+            }),
+            "Crow Bot paused the goal: it worked through its 20 turns. Resume it to go on."
+        );
+        assert_eq!(
+            notice_text(&Notice::GoalResumed),
+            "You resumed the goal. The bot works toward it again, with its count of turns at zero."
         );
         assert_eq!(
             notice_text(&Notice::DelegationStarted {

@@ -92,6 +92,7 @@ fn timed_snapshot(id: i64, bot_id: i64, events: Vec<TimedEvent>) -> Conversation
         queue: QueueState::default(),
         turn_model: None,
         usage: None,
+        goal: None,
     }
 }
 

@@ -69,6 +69,17 @@ impl Daemon {
         Ok(())
     }
 
+    /// Tells every attached client what the daemon may start for a bot,
+    /// after a person's act turned a switch on.
+    pub fn publish_harness_settings(&self, bot_id: i64) {
+        match self.store.with(|store| store.harness_settings(bot_id)) {
+            Ok(settings) => self
+                .state()
+                .broadcast(&ServerMessage::HarnessSettings { bot_id, settings }),
+            Err(error) => eprintln!("[crowbotd] bot {bot_id}: cannot read its settings: {error}"),
+        }
+    }
+
     pub fn consumption(&self, bot_id: i64) -> Result<ServerMessage, Refusal> {
         let consumption = self.store.with(|store| {
             store

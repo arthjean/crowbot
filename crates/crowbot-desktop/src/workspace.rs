@@ -827,7 +827,9 @@ impl Workspace {
             | ServerMessage::RoutineDeleted { .. }
             | ServerMessage::TurnChanges(_)
             | ServerMessage::RestoreApplied { .. }
-            | ServerMessage::RestoreRefused { .. } => {}
+            | ServerMessage::RestoreRefused { .. }
+            | ServerMessage::GoalChanged { .. }
+            | ServerMessage::GoalRefused { .. } => {}
             ServerMessage::SearchResults(results) => self.palette_results(results),
             ServerMessage::BotDeleted { bot_id } => {
                 self.deleting.remove(&bot_id);

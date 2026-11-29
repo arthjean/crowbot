@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{CheckpointCause, CheckpointMoment, LeftFile};
+use crate::goal::{GoalCheckOutcome, GoalEnd, GoalPause};
 use crate::harness::TurnRefusal;
 use crate::memory::{MemoryAuthor, MemoryChange};
 use crate::routine::{RoutineChangeKind, RoutinePause};
@@ -163,6 +164,36 @@ pub enum Event {
         bot_name: String,
         goal: String,
     },
+    /// A person set the goal of this conversation, which replaces the one it
+    /// had: the bot works toward it until it is met or paused.
+    GoalSet {
+        text: String,
+        #[serde(default)]
+        checks: Vec<String>,
+    },
+    /// The daemon ran a check of the goal, in the bot's folder, after a
+    /// turn that worked on it.
+    GoalChecked {
+        command: String,
+        outcome: GoalCheckOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    /// The goal ended: met, after `turns` turns, or taken away.
+    GoalEnded {
+        end: GoalEnd,
+        #[serde(default)]
+        turns: u32,
+    },
+    /// The daemon paused the goal, after `turns` turns: nothing continues
+    /// until a person resumes it.
+    GoalPaused {
+        cause: GoalPause,
+        #[serde(default)]
+        turns: u32,
+    },
+    /// A person resumed the paused goal, with its count of turns at zero.
+    GoalResumed,
     /// A person put files of the bot's folder back as they were before the
     /// turn that `turn_event_id` started.
     CheckpointRestored {
