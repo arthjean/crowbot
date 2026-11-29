@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bot::{BotDraft, BotPatch, BotSummary, present};
 use crate::checkpoint::{RestoreRefusal, TurnChanges};
-use crate::event::{ApprovalDecision, Event, TurnUsage};
+use crate::event::{ApprovalDecision, Event, TurnOrigin, TurnUsage};
 use crate::harness::{BotSkillFigures, Consumption, HarnessSettings, SkillFigures};
 use crate::memory::{MemoryEntry, MemoryOperation};
 use crate::preferences::{Preferences, PreferencesPatch};
@@ -12,7 +12,7 @@ use crate::rules::{ApprovalRule, RuleDraft};
 use crate::search::SearchResults;
 use crate::skill::{SkillFinding, SkillStateChange, SkillSummary, SkillVersion};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 pub const MESSAGE_LENGTH: usize = 100_000;
 
@@ -70,6 +70,12 @@ pub enum ClientMessage {
         decision: ApprovalDecision,
     },
     StopTurn {
+        conversation_id: i64,
+    },
+    /// Stops the running turn of the conversation and of every conversation
+    /// it delegated to, and pauses its queue, so that what the delegated
+    /// conversations return starts no turn of it.
+    StopTree {
         conversation_id: i64,
     },
     EditQueuedMessage {
@@ -490,6 +496,9 @@ pub struct ConversationSummary {
     pub title: Option<String>,
     pub created_at_ms: i64,
     pub last_activity_ms: i64,
+    /// The conversation that delegated to this one, while it exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_conversation_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,10 +539,16 @@ pub struct QueueState {
     pub paused: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedMessage {
     pub id: i64,
     pub text: String,
+    /// Who wrote the message: a person, or the daemon on its own.
+    #[serde(default)]
+    pub origin: TurnOrigin,
+    /// The delegated conversation whose end this message tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_conversation_id: Option<i64>,
 }
 
 #[cfg(test)]
@@ -548,6 +563,7 @@ mod tests {
                 title: None,
                 created_at_ms: 0,
                 last_activity_ms: 0,
+                parent_conversation_id: None,
             },
             events: Vec::new(),
             older: None,

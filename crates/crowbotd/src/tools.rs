@@ -33,8 +33,7 @@ pub enum SessionKind {
     /// A session of a routine's conversation.
     Routine,
     Review,
-    // Delegations start with EP-009; a tool lists the kind already.
-    #[allow(dead_code)]
+    /// A session of a conversation another one delegated to (EP-009).
     Delegated,
 }
 
@@ -386,6 +385,7 @@ impl Registry {
         registry.add(crate::history::SessionSearch(store.clone()));
         crate::skills::add_tools(&mut registry, skills);
         crate::routines::add_tools(&mut registry, store);
+        crate::delegation::add_tools(&mut registry, store);
         #[cfg(debug_assertions)]
         if let Some(folder) = crate::test_harness::folder() {
             crate::test_harness::add_tools(&mut registry, &folder);

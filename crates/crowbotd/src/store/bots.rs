@@ -281,6 +281,7 @@ impl Store {
             "events",
             "provider_sessions",
             "checkpoints",
+            "delegations",
         ] {
             transaction.execute(
                 &format!(
@@ -337,6 +338,7 @@ impl Store {
             "events",
             "provider_sessions",
             "checkpoints",
+            "delegations",
         ] {
             transaction.execute(
                 &format!(
@@ -578,7 +580,19 @@ impl Store {
                 END",
             params![bot_id, provider, workspace],
         )?;
-        let current = self.summaries(bot_id)?.first().map(|summary| summary.id);
+        // The query of this step alone: `summaries` reads tables that later
+        // steps create.
+        let current: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT c.id FROM conversations c WHERE c.bot_id = ?1
+                 ORDER BY COALESCE((SELECT MAX(created_at_ms) FROM events
+                    WHERE conversation_id = c.id), c.created_at_ms) DESC, c.id DESC
+                 LIMIT 1",
+                params![bot_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         self.connection.execute(
             "UPDATE bots SET current_conversation_id = ?2 WHERE id = ?1",
             params![bot_id, current],

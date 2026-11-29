@@ -16,6 +16,8 @@ use tokio::task::AbortHandle;
 use crate::approval::{self, Answer, Request, Standing};
 use crate::checkpoints::{self, Moment, RestoreRequest};
 use crate::daemon::Daemon;
+use crate::delegation::schema::Schema;
+use crate::delegation::{self, CORRECTIONS, Outcome, REPLY_CHARACTERS};
 use crate::guard::{self, BUDGET_SUMMARY, INACTIVITY_LIMIT, Progress, RETRY_DELAYS};
 use crate::handoff::{self, HANDOFF_CHARACTERS};
 use crate::mcp::{SessionEndpoint, ToolSignal};
@@ -25,9 +27,9 @@ use crate::provider::acp::{
 };
 use crate::routines::RUN_RETRY_DELAYS;
 use crate::store::{
-    BotRow, Conversation, EventsPage, MemoryWriter, ProviderSession, Recorder, Reported, ReviewRow,
-    RunEnd, SharedStore, SkillPlan, SkillWriter, StoreError, Tokens, TurnEndKind,
-    session_fingerprint,
+    BotRow, Conversation, DelegationRow, EventsPage, MemoryWriter, ProviderSession, Recorder,
+    Reported, ReviewRow, RunEnd, SharedStore, SkillPlan, SkillWriter, StoreError, Tokens,
+    TurnEndKind, session_fingerprint,
 };
 use crate::tools::{Outputs, SessionKind, SkillUses, ToolContext, TurnGate};
 
@@ -139,6 +141,12 @@ pub enum Command {
         confirm: bool,
         sink: Sink,
     },
+    /// A message the daemon wrote arrived in the queue: a delegated goal,
+    /// or the result of a delegation. It starts when it can.
+    QueueArrived,
+    /// A person stops this conversation with what it delegated: the turn
+    /// stops, and the queue holds what arrives next for a person.
+    StopTree,
     /// The daemon starts the review this conversation holds, with its prompt.
     Review {
         text: String,
@@ -208,11 +216,23 @@ pub fn spawn(daemon: Arc<Daemon>, conversation: &Conversation) -> ConversationHa
             );
             None
         });
+    let delegated = store
+        .with(|store| store.delegation(conversation.id))
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "[crowbotd] conversation {}: cannot read whether it is delegated: {error}",
+                conversation.id
+            );
+            None
+        })
+        .is_some();
     let actor = Actor {
         id: conversation.id,
         bot_id: conversation.bot_id,
         review,
         routine,
+        delegated,
+        held: false,
         next_run: None,
         uses: SkillUses::default(),
         titled: conversation.title.is_some(),
@@ -433,6 +453,12 @@ struct Actor {
     /// The routine this conversation belongs to, when it is one's: its
     /// sessions are of kind `Routine`.
     routine: Option<i64>,
+    /// Another conversation delegated to this one: its sessions are of kind
+    /// `Delegated`, and its turns of origin `Delegation` return a result.
+    delegated: bool,
+    /// A person stopped this conversation with what it delegated: what the
+    /// daemon queues next waits for a person.
+    held: bool,
     /// The run of the routine the next turn is, taken when it begins.
     next_run: Option<i64>,
     /// The skill versions `skill_view` loaded, per turn.
@@ -661,6 +687,13 @@ impl Actor {
                 confirm,
                 sink,
             } => self.restore(event_id, paths.as_deref(), confirm, &sink),
+            Command::QueueArrived => self.queue_arrived(),
+            Command::StopTree => {
+                self.held = true;
+                self.retry = None;
+                self.hold_queue();
+                self.stop(STOP_TIMEOUT);
+            }
             Command::Review { text } => self.start_review(text),
             Command::RecordReview {
                 review_conversation_id,
@@ -1015,6 +1048,7 @@ impl Actor {
         if text.len() > MESSAGE_LENGTH && text.chars().count() > MESSAGE_LENGTH {
             return self.refuse_message(sink, "A message can hold 100,000 characters at most.");
         }
+        self.held = false;
         // The conversation a person writes in is the one the bot opens on.
         match self.store.with(|store| store.make_current(self.id)) {
             Ok(true) => self.daemon.publish_bot(self.bot_id),
@@ -1763,6 +1797,8 @@ impl Actor {
                 SessionKind::Review
             } else if self.routine.is_some() {
                 SessionKind::Routine
+            } else if self.delegated {
+                SessionKind::Delegated
             } else {
                 SessionKind::Conversation
             },
@@ -1847,6 +1883,13 @@ impl Actor {
                             };
                             let skills = matches!(event, Event::SkillChanged { .. });
                             let routines = matches!(event, Event::RoutineChanged { .. });
+                            let delegated = match &event {
+                                Event::DelegationStarted {
+                                    child_conversation_id,
+                                    ..
+                                } => Some(*child_conversation_id),
+                                _ => None,
+                            };
                             self.broadcast(ServerMessage::ConversationEvent {
                                 conversation_id: self.id,
                                 event,
@@ -1860,6 +1903,9 @@ impl Actor {
                             }
                             if routines {
                                 self.daemon.routines_changed(self.bot_id);
+                            }
+                            if let Some(child) = delegated {
+                                self.daemon.delegation_started(self.bot_id, child);
                             }
                         }
                         reply.send(Ok(applied.output)).ok();
@@ -2370,6 +2416,9 @@ impl Actor {
         if let Some(run) = self.running.run.take() {
             self.end_run(run, &last_end);
         }
+        if self.delegation_turn() {
+            self.end_delegation(&last_end);
+        }
         if self.closing.is_some() {
             return;
         }
@@ -2419,7 +2468,13 @@ impl Actor {
         };
         // A review is not sent again: the next one reads the same work. A
         // run of a routine has its own retries, by the clock of routines.
-        if self.running.said || self.review.is_some() || self.running.run.is_some() {
+        // A delegated task returns how it ended: the conversation that
+        // delegated decides what follows.
+        if self.running.said
+            || self.review.is_some()
+            || self.running.run.is_some()
+            || self.delegation_turn()
+        {
             return None;
         }
         RETRY_DELAYS.get(self.running.retries).copied()
@@ -2530,24 +2585,40 @@ impl Actor {
         else {
             return;
         };
+        // A message the daemon queued starts a turn of its own origin, which
+        // needs the bot's switch and room under its limits, held from the
+        // check to the record of its start.
+        let daemon = self.daemon.clone();
+        let _admission = (next.origin != TurnOrigin::User).then(|| daemon.admission());
+        if next.origin != TurnOrigin::User
+            && let Err(cause) = self.admit_cause(next.origin)
+        {
+            return self.queued_not_started(next.origin, cause);
+        }
         let delivery = self.prepare(&next.text);
         let note = delivery.as_ref().ok().and_then(Delivery::note);
         match self
             .store
             .with(|store| store.start_queued(self.id, note.clone()))
         {
-            Ok(Some((text, started))) => {
-                self.begin_turn(&text, TurnOrigin::User);
+            Ok(Some((text, started, origin))) => {
+                self.begin_turn(&text, origin);
                 self.broadcast(ServerMessage::ConversationEvent {
                     conversation_id: self.id,
-                    event: Event::UserText(UserMessage::new(text.clone()).with_note(note)),
+                    event: Event::UserText(
+                        UserMessage::new(text.clone())
+                            .with_note(note)
+                            .with_origin(origin),
+                    ),
                     at_ms: at_ms(),
                 });
                 self.broadcast_queue();
                 self.give_title(&text);
                 self.sync();
-                // A person's turn works: a review of the bot's work gives way.
-                self.daemon.person_wrote(self.bot_id);
+                if origin == TurnOrigin::User {
+                    // A person's turn works: a review of the bot's work gives way.
+                    self.daemon.person_wrote(self.bot_id);
+                }
                 if delivery.is_ok() {
                     self.record_before(Some(started));
                 }
@@ -2556,6 +2627,148 @@ impl Actor {
             Ok(None) => {}
             Err(error) => self.report_store(Err::<(), _>(error)),
         }
+    }
+
+    /// A message the daemon queued did not start: the queue pauses, so that
+    /// a person decides, and a delegated goal returns that end.
+    fn queued_not_started(&mut self, origin: TurnOrigin, cause: TurnRefusal) {
+        let paused = self
+            .store
+            .with(|store| store.set_queue_paused(self.id, true));
+        self.report_store(paused);
+        self.broadcast_queue();
+        if self.delegated && origin == TurnOrigin::Delegation {
+            self.daemon
+                .return_delegation(self.id, &Outcome::NotStarted(cause));
+        }
+    }
+
+    /// A message the daemon wrote arrived in the queue. It starts when no
+    /// turn runs or waits to be sent again, and the queue is not paused;
+    /// after a person stopped the conversation with what it delegated, the
+    /// queue pauses for them instead.
+    fn queue_arrived(&mut self) {
+        if self.held {
+            return self.hold_queue();
+        }
+        let queue = match self.queue() {
+            Ok(queue) => queue,
+            Err(error) => return self.report_store(Err::<(), _>(error)),
+        };
+        self.broadcast_queue();
+        if !queue.paused && self.retry.is_none() && self.closing.is_none() {
+            self.start_next_queued();
+        }
+    }
+
+    /// Pauses a queue that holds messages, for a person to resume.
+    fn hold_queue(&mut self) {
+        let held = self.store.with(|store| {
+            if store.queue(self.id)?.messages.is_empty() {
+                return Ok(false);
+            }
+            store.set_queue_paused(self.id, true)?;
+            Ok(true)
+        });
+        match held {
+            Ok(true) => self.broadcast_queue(),
+            Ok(false) => {}
+            Err(error) => self.report_store(Err::<(), _>(error)),
+        }
+    }
+
+    /// The turn that runs, or that ran last, is this delegated
+    /// conversation's work on its goal.
+    fn delegation_turn(&self) -> bool {
+        self.delegated && self.running.origin == TurnOrigin::Delegation
+    }
+
+    /// The turn of a delegated goal ended: the delegation returns how, or,
+    /// when its value does not fit the schema of the call, the child is told
+    /// why once and may give another (US-039).
+    fn end_delegation(&mut self, end: &Event) {
+        let row = match self.store.with(|store| store.delegation(self.id)) {
+            Ok(Some(row)) if row.running => row,
+            Ok(_) => return,
+            Err(error) => return self.report_store(Err::<(), _>(error)),
+        };
+        // A turn this conversation's close ended is no stop a person asked
+        // for: a daemon told to stop tells its parent of a restart, and a
+        // bot or a history being removed tells it once its delegations are
+        // read (`Daemon::return_removed`).
+        if self.closing.is_some() {
+            if !self.daemon.stopping() {
+                return;
+            }
+            return self.daemon.return_delegation(
+                self.id,
+                &Outcome::Interrupted(Interruption::DaemonRestarted),
+            );
+        }
+        let outcome = match end {
+            Event::TurnEnded(TurnEnd::Cancelled) => Outcome::Stopped,
+            Event::TurnEnded(_) => match self.delegated_value(&row) {
+                Some(outcome) => outcome,
+                None => return,
+            },
+            Event::TurnFailed { message, cause, .. } => Outcome::Failed {
+                message: message.clone(),
+                cause: *cause,
+            },
+            Event::TurnInterrupted { cause } => Outcome::Interrupted(*cause),
+            _ => Outcome::Stopped,
+        };
+        self.daemon.return_delegation(self.id, &outcome);
+    }
+
+    /// What a delegated turn that completed gives back: its value, checked
+    /// against the schema, or its last message. `None` when the child was
+    /// told its value does not fit, and works on another.
+    fn delegated_value(&mut self, row: &DelegationRow) -> Option<Outcome> {
+        let Some(value) = row.value.clone() else {
+            let mut reply = self
+                .store
+                .with(|store| store.turn_reply(self.id))
+                .unwrap_or_default();
+            if reply.chars().count() > REPLY_CHARACTERS {
+                reply = reply.chars().take(REPLY_CHARACTERS).collect();
+                reply.push_str("\n[Cut: the message was longer.]");
+            }
+            return Some(Outcome::Unstructured(reply));
+        };
+        let Some(schema) = row.schema.as_deref() else {
+            return Some(Outcome::Value(value));
+        };
+        // The schema was read when the call was made: one this daemon can no
+        // longer read fails the value rather than pass it.
+        let schema = match serde_json::from_str(schema)
+            .map_err(|error| error.to_string())
+            .and_then(Schema::parse)
+        {
+            Ok(schema) => schema,
+            Err(error) => {
+                return Some(Outcome::Invalid {
+                    value,
+                    errors: vec![format!("Crow Bot can no longer read the schema: {error}")],
+                });
+            }
+        };
+        let errors = match serde_json::from_str(&value) {
+            Ok(parsed) => schema.errors(&parsed),
+            Err(error) => vec![format!("`/`: the value is not JSON: {error}.")],
+        };
+        if errors.is_empty() {
+            return Some(Outcome::Value(value));
+        }
+        if row.corrections < CORRECTIONS && self.closing.is_none() && !self.held {
+            let counted = self.store.with(|store| store.count_correction(self.id));
+            self.report_store(counted);
+            let text = delegation::correction_text(&errors, &schema);
+            if self.start_admitted(text, TurnOrigin::Delegation, 0) {
+                return None;
+            }
+        }
+        Some(Outcome::Invalid { value, errors })
     }
 
     fn edit_queued(&mut self, queue_id: i64, text: &str, sink: &Sink) {
@@ -2576,6 +2789,7 @@ impl Actor {
     }
 
     fn send_queued_now(&mut self, queue_id: i64, sink: &Sink) {
+        self.held = false;
         let moved = self.store.with(|store| {
             let moved = store.move_queued_first(self.id, queue_id)?;
             if moved {
@@ -2595,6 +2809,7 @@ impl Actor {
     }
 
     fn resume_queue(&mut self, sink: &Sink) {
+        self.held = false;
         match self
             .store
             .with(|store| store.set_queue_paused(self.id, false))

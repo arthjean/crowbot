@@ -438,6 +438,9 @@ impl ClientState {
                 .conversation(conversation_id)
                 .map(|handle| handle.send(Command::Stop))
                 .map_err(failed),
+            ClientMessage::StopTree { conversation_id } => {
+                daemon.stop_tree(conversation_id).map_err(failed)
+            }
             ClientMessage::EditQueuedMessage {
                 conversation_id,
                 queue_id,

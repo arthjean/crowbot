@@ -1,5 +1,6 @@
 mod bots;
 mod checkpoints;
+mod delegations;
 mod figures;
 mod harness;
 mod memory;
@@ -14,6 +15,7 @@ mod usage;
 
 pub use bots::{BotRow, NewBot};
 pub use checkpoints::{CheckpointRow, NewCheckpoint};
+pub use delegations::{DelegationRow, NewDelegation};
 pub use figures::SkillUse;
 pub use harness::TurnEndKind;
 pub use memory::{MemoryWriter, OperationResult};
@@ -31,11 +33,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crowbot_protocol::{
     ApprovalClosure, ConversationSummary, Event, Interruption, QueueState, QueuedMessage,
-    TimedEvent, UserMessage,
+    TimedEvent, TurnOrigin, UserMessage,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 const TITLE_LENGTH: usize = 80;
 
 /// Streamed text waits at most this long in memory before it reaches the database.
@@ -486,6 +488,28 @@ CREATE TABLE checkpoint_trees (
 ) WITHOUT ROWID;
 ";
 
+/// Delegations (EP-009): the child conversation, the parent that delegated
+/// to it (null once the parent is deleted), and what the child gave back;
+/// and the origin of each queued message, which the daemon may now write.
+const SCHEMA_V17: &str = "
+CREATE TABLE delegations (
+    conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id),
+    parent_conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+    parent_bot_id INTEGER NOT NULL,
+    goal TEXT NOT NULL,
+    schema TEXT,
+    state TEXT NOT NULL,
+    value TEXT,
+    corrections INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT,
+    created_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER
+);
+CREATE INDEX delegations_by_parent ON delegations(parent_conversation_id, state);
+ALTER TABLE queue ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE queue ADD COLUMN child_conversation_id INTEGER;
+";
+
 const UNFINISHED_TURNS: &str = "
 SELECT turn.conversation_id, turn.started
 FROM (
@@ -508,7 +532,8 @@ SELECT
     c.bot_id,
     c.title,
     c.created_at_ms,
-    COALESCE((SELECT MAX(created_at_ms) FROM events WHERE conversation_id = c.id), c.created_at_ms)
+    COALESCE((SELECT MAX(created_at_ms) FROM events WHERE conversation_id = c.id), c.created_at_ms),
+    (SELECT parent_conversation_id FROM delegations WHERE conversation_id = c.id)
 FROM conversations c
 WHERE (?1 IS NULL OR c.bot_id = ?1) AND (?2 IS NULL OR c.id = ?2)
 ORDER BY 5 DESC, c.id DESC
@@ -663,6 +688,9 @@ impl Store {
         if version < 16 {
             transaction.execute_batch(SCHEMA_V16)?;
         }
+        if version < 17 {
+            transaction.execute_batch(SCHEMA_V17)?;
+        }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
         Ok(())
@@ -670,7 +698,9 @@ impl Store {
 
     /// Closes what a daemon that stopped without warning left open: each turn that
     /// was running ends as interrupted, each approval that waited expires, and each
-    /// queue that still holds messages pauses until a person resumes it.
+    /// queue that still holds messages pauses until a person resumes it. A
+    /// delegated conversation whose turn was running returns to its parent
+    /// as interrupted.
     pub fn recover(&self) -> Result<usize, StoreError> {
         let transaction = self.connection.unchecked_transaction()?;
         let unfinished = {
@@ -698,6 +728,9 @@ impl Store {
                 },
             )?;
         }
+        // A delegated conversation that ran tells its parent how it ended,
+        // in a queue that pauses as every other one does.
+        self.return_interrupted()?;
         transaction.execute(
             "UPDATE conversations SET queue_paused = 1 WHERE id IN (SELECT conversation_id FROM queue)",
             [],
@@ -787,6 +820,7 @@ impl Store {
                     title: row.get(2)?,
                     created_at_ms: row.get(3)?,
                     last_activity_ms: row.get(4)?,
+                    parent_conversation_id: row.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -845,13 +879,16 @@ impl Store {
 
     pub fn queue(&self, conversation_id: i64) -> Result<QueueState, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, text FROM queue WHERE conversation_id = ?1 ORDER BY position, id",
+            "SELECT id, text, origin, child_conversation_id FROM queue WHERE conversation_id = ?1
+             ORDER BY position, id",
         )?;
         let messages = statement
             .query_map(params![conversation_id], |row| {
                 Ok(QueuedMessage {
                     id: row.get(0)?,
                     text: row.get(1)?,
+                    origin: origin_of(&row.get::<_, String>(2)?),
+                    child_conversation_id: row.get(3)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -871,10 +908,30 @@ impl Store {
     }
 
     pub fn enqueue(&self, conversation_id: i64, text: &str) -> Result<(), StoreError> {
+        self.enqueue_from(conversation_id, text, TurnOrigin::User, None)
+    }
+
+    /// Queues a message of `origin`, last. `child` names the delegated
+    /// conversation whose end it tells.
+    pub fn enqueue_from(
+        &self,
+        conversation_id: i64,
+        text: &str,
+        origin: TurnOrigin,
+        child: Option<i64>,
+    ) -> Result<(), StoreError> {
         self.connection.execute(
-            "INSERT INTO queue (conversation_id, position, text, created_at_ms)
-             VALUES (?1, COALESCE((SELECT MAX(position) FROM queue WHERE conversation_id = ?1), 0), ?2, ?3)",
-            params![conversation_id, text, now_ms()],
+            "INSERT INTO queue (conversation_id, position, text, origin, child_conversation_id,
+                created_at_ms)
+             VALUES (?1, COALESCE((SELECT MAX(position) FROM queue WHERE conversation_id = ?1), 0),
+                ?2, ?3, ?4, ?5)",
+            params![
+                conversation_id,
+                text,
+                harness::origin_name(origin),
+                child,
+                now_ms()
+            ],
         )?;
         Ok(())
     }
@@ -933,24 +990,34 @@ impl Store {
         &self,
         conversation_id: i64,
         note: Option<String>,
-    ) -> Result<Option<(String, i64)>, StoreError> {
+    ) -> Result<Option<(String, i64, TurnOrigin)>, StoreError> {
         let transaction = self.connection.unchecked_transaction()?;
         let first = transaction
             .query_row(
-                "SELECT id, text FROM queue WHERE conversation_id = ?1 ORDER BY position, id LIMIT 1",
+                "SELECT id, text, origin FROM queue WHERE conversation_id = ?1
+                 ORDER BY position, id LIMIT 1",
                 params![conversation_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((queue_id, text)) = first else {
+        let Some((queue_id, text, origin)) = first else {
             return Ok(None);
         };
+        let origin = origin_of(&origin);
         transaction.execute("DELETE FROM queue WHERE id = ?1", params![queue_id])?;
-        let message = UserMessage::new(text.clone()).with_note(note);
+        let message = UserMessage::new(text.clone())
+            .with_note(note)
+            .with_origin(origin);
         let event_id = self.append(conversation_id, &Event::UserText(message))?;
         self.unpause_when_empty(conversation_id)?;
         transaction.commit()?;
-        Ok(Some((text, event_id)))
+        Ok(Some((text, event_id, origin)))
     }
 
     fn unpause_when_empty(&self, conversation_id: i64) -> Result<(), StoreError> {
@@ -1167,7 +1234,14 @@ fn kind(event: &Event) -> &'static str {
         Event::RoutinePaused { .. } => "routine_paused",
         Event::CheckpointSkipped { .. } => "checkpoint_skipped",
         Event::CheckpointRestored { .. } => "checkpoint_restored",
+        Event::DelegationStarted { .. } => "delegation_started",
     }
+}
+
+/// The origin a queued message was stored with; a name no daemon wrote is
+/// a person's.
+fn origin_of(name: &str) -> TurnOrigin {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).unwrap_or_default()
 }
 
 /// The title a conversation takes from its first message: the first line that
@@ -1772,7 +1846,7 @@ mod tests {
             store
                 .start_queued(id, None)
                 .unwrap()
-                .map(|(text, _)| text)
+                .map(|(text, ..)| text)
                 .as_deref(),
             Some("one")
         );
@@ -1780,7 +1854,7 @@ mod tests {
             store
                 .start_queued(id, None)
                 .unwrap()
-                .map(|(text, _)| text)
+                .map(|(text, ..)| text)
                 .as_deref(),
             Some("two")
         );

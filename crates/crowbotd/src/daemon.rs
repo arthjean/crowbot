@@ -2,6 +2,7 @@
 //! clients, the running conversations, and what each bot is doing.
 
 mod checkpoints;
+mod delegations;
 mod harness;
 mod providers;
 mod routines;
@@ -944,8 +945,9 @@ impl Daemon {
 
     /// Stops the running turns of a bot, then removes it and its conversations.
     /// The folder of the bot stays: it holds the user's files.
-    pub async fn delete_bot(&self, bot_id: i64) -> Result<(), String> {
+    pub async fn delete_bot(self: &Arc<Self>, bot_id: i64) -> Result<(), String> {
         self.shut_down_conversations(bot_id).await?;
+        self.return_removed(bot_id, "its bot was deleted.");
         let deleted = self.store.with(|store| store.delete_bot(bot_id));
         if matches!(deleted, Ok(true)) {
             self.skills.forget(bot_id);
@@ -966,8 +968,9 @@ impl Daemon {
 
     /// Stops the running turns of a bot, then removes every conversation it
     /// has and gives it a new, empty one. The bot and its folder stay.
-    pub async fn delete_history(&self, bot_id: i64) -> Result<(), String> {
+    pub async fn delete_history(self: &Arc<Self>, bot_id: i64) -> Result<(), String> {
         self.shut_down_conversations(bot_id).await?;
+        self.return_removed(bot_id, "its bot's history was deleted.");
         let current = self.store.with(|store| store.delete_history(bot_id));
         {
             let mut state = self.state();

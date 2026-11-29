@@ -1574,10 +1574,12 @@ fn queued_messages_are_listed_in_order_above_the_composer_with_three_actions_eac
             QueuedMessage {
                 id: 1,
                 text: "first".to_owned(),
+                ..QueuedMessage::default()
             },
             QueuedMessage {
                 id: 2,
                 text: "second".to_owned(),
+                ..QueuedMessage::default()
             },
         ],
         paused: false,

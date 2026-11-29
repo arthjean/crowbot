@@ -4,6 +4,7 @@ mod clock;
 mod conversation;
 mod curator;
 mod daemon;
+mod delegation;
 mod digest;
 mod guard;
 mod handoff;

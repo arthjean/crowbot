@@ -670,6 +670,60 @@ fn a_routine_s_records_open_as_notices(cx: &mut TestAppContext) {
     )));
 }
 
+/// A conversation that delegated opens with the delegation a person allowed
+/// as a notice, and the result that came back as a turn of origin
+/// `Delegation` (EP-009 of the harness PRD).
+#[gpui::test]
+fn a_delegation_opens_as_a_notice_and_its_result_as_a_delegated_turn(cx: &mut TestAppContext) {
+    use crowbot_protocol::{TurnOrigin, UserMessage};
+
+    let (workspace, daemon, cx) = open(cx);
+    daemon_connected(&daemon, cx);
+    click(cx, "bot-1");
+    daemon.tell(
+        ServerMessage::ConversationOpened(snapshot(
+            10,
+            1,
+            vec![
+                Event::DelegationStarted {
+                    child_conversation_id: 11,
+                    bot_id: 1,
+                    bot_name: "Ada".to_owned(),
+                    goal: "Count the files".to_owned(),
+                },
+                Event::TurnEnded(TurnEnd::Completed),
+                Event::UserText(
+                    UserMessage::new("A conversation you delegated to has ended.")
+                        .with_origin(TurnOrigin::Delegation),
+                ),
+                Event::TurnEnded(TurnEnd::Completed),
+            ],
+        )),
+        cx,
+    );
+    let notices = notice_keys(&workspace, cx);
+    assert_eq!(notices.len(), 1);
+    assert!(shown(cx, notices[0]), "{}", notices[0]);
+    let rows = workspace.read_with(cx, |this, _| {
+        this.open.as_ref().unwrap().transcript.rows().to_vec()
+    });
+    assert!(rows.iter().any(|row| matches!(
+        &row.kind,
+        RowKind::Notice(crate::transcript::Notice::DelegationStarted {
+            child_conversation_id: 11,
+            bot_name,
+            ..
+        }) if bot_name == "Ada"
+    )));
+    assert!(rows.iter().any(|row| matches!(
+        &row.kind,
+        RowKind::User {
+            origin: TurnOrigin::Delegation,
+            ..
+        }
+    )));
+}
+
 /// A conversation that holds the records of checkpoints opens, and each one
 /// shows as a notice: a record of the folder that failed, and a restore
 /// (EP-008 of the harness PRD).

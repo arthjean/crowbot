@@ -139,6 +139,7 @@ fn daemon_command(dir: &Path, endpoint: &Endpoint, agent: Agent) -> Command {
                 "FAKE_AGENT_HEARTBEAT": heartbeat,
                 "FAKE_AGENT_AUTH": dir.join("auth"),
                 "FAKE_AGENT_REVIEW": dir.join("review"),
+                "FAKE_AGENT_CORRECTION": dir.join("correction"),
             });
             if system_prompt {
                 env["FAKE_AGENT_SYSTEM_PROMPT"] = "1".into();

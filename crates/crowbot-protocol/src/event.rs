@@ -154,6 +154,15 @@ pub enum Event {
         path: Option<String>,
         message: String,
     },
+    /// A person allowed a delegation: the conversation
+    /// `child_conversation_id`, of the bot `bot_id`, works on the goal, and
+    /// its result comes back to this conversation as a queued message.
+    DelegationStarted {
+        child_conversation_id: i64,
+        bot_id: i64,
+        bot_name: String,
+        goal: String,
+    },
     /// A person put files of the bot's folder back as they were before the
     /// turn that `turn_event_id` started.
     CheckpointRestored {

@@ -86,7 +86,13 @@
 //! `FAKE_AGENT_REVIEW` names holds, and answers `Nothing to keep.` when there
 //! is no such file. A prompt of a run of a routine, which opens with
 //! `ROUTINE_OPENING`, runs the routine's own prompt, the text after the line
-//! `ROUTINE_TASK`, and `routine` reports the whole prompt of the run.
+//! `ROUTINE_TASK`, and `routine` reports the whole prompt of the run. A
+//! delegated task, which opens with `DELEGATION_OPENING`, runs the text
+//! after the line `DELEGATION_TASK`, and `delegated` reports the whole
+//! task. A message that asks a delegated conversation for another value,
+//! which opens with `DELEGATION_CORRECTION`, runs the command that the file
+//! `FAKE_AGENT_CORRECTION` names holds, and answers `No fix.` when there is
+//! no such file.
 //!
 //! The agent offers the models `fast` and `smart` through a session config
 //! option, and starts each process on `fast`.
@@ -150,6 +156,13 @@ const REVIEW_OPENING: &str = "You are reviewing your recent work for Crow Bot.";
 /// (`crates/crowbotd/src/routines/limits.rs`).
 const ROUTINE_OPENING: &str = "This is a run of a routine of Crow Bot.";
 const ROUTINE_TASK: &str = "The task of the routine:";
+/// How a delegated task and a correction open, and the line the task
+/// follows (`crates/crowbotd/src/delegation/limits.rs`).
+const DELEGATION_OPENING: &str =
+    "This is a task another conversation of Crow Bot delegated to you.";
+const DELEGATION_TASK: &str = "The task:";
+const DELEGATION_CORRECTION: &str = "The value you gave delegation_result does not fit the schema of the conversation that delegated to you.";
+const CORRECTION: &str = "FAKE_AGENT_CORRECTION";
 const SIGNED_IN: &str = "authenticated";
 /// The page a Grok-like agent names for its sign-in.
 /// The page a `terminal` sign-in in the modes `xdg-open` and `browser` opens.
@@ -479,6 +492,31 @@ fn routine_task(text: &str) -> Option<String> {
     })
 }
 
+/// The command of a delegated task, or, for the task `delegated`, a
+/// command that reports the whole task; and the command of a correction,
+/// the one the test wrote for it.
+fn delegated_task(text: &str) -> Option<String> {
+    if text.starts_with(DELEGATION_CORRECTION) {
+        let script = std::env::var_os(CORRECTION)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|command| command.trim().to_owned());
+        return Some(script.unwrap_or_else(|| "say No fix.".to_owned()));
+    }
+    if !text.starts_with(DELEGATION_OPENING) {
+        return None;
+    }
+    let marker = format!("\n{DELEGATION_TASK}\n");
+    let task = text
+        .rsplit_once(&marker)
+        .map_or("", |(_, task)| task)
+        .trim();
+    Some(if task == "delegated" {
+        format!("say {}", text.replace('\n', " | "))
+    } else {
+        task.to_owned()
+    })
+}
+
 /// The command a review runs: the one the test wrote for it.
 fn reviewing(text: &str) -> Option<String> {
     if !text.starts_with(REVIEW_OPENING) {
@@ -768,6 +806,7 @@ impl Agent {
         let text = parts.pop().unwrap_or_default();
         let text = reviewing(&text).unwrap_or(text);
         let text = routine_task(&text).unwrap_or(text);
+        let text = delegated_task(&text).unwrap_or(text);
         let limited = text.starts_with("limitfirst ");
         let counted = text.replacen("limitfirst ", "failfirst ", usize::from(limited));
         let text = match failing_first(&counted) {

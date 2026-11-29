@@ -299,7 +299,10 @@ async fn call(session: &Session, id: Value, params: Value) -> Value {
         .get(name)
         .filter(|tool| tool.allows(session.context.kind));
     let Some(tool) = tool else {
-        return refuse(format!("This session has no tool named {name}."));
+        return refuse(
+            crate::delegation::closed_to(session.context.kind, name)
+                .unwrap_or_else(|| format!("This session has no tool named {name}.")),
+        );
     };
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
     let shown_arguments = arguments.to_string();

@@ -82,6 +82,7 @@ fn timed_snapshot(id: i64, bot_id: i64, events: Vec<TimedEvent>) -> Conversation
             title: None,
             created_at_ms: 0,
             last_activity_ms: 0,
+            parent_conversation_id: None,
         },
         events,
         older: None,

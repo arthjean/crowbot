@@ -138,6 +138,12 @@ pub enum Notice {
         path: Option<String>,
         message: String,
     },
+    /// A person allowed a delegation: another conversation works on the goal.
+    DelegationStarted {
+        child_conversation_id: i64,
+        bot_name: String,
+        goal: String,
+    },
     /// A person put files of the bot's folder back as they were before a turn.
     CheckpointRestored {
         turn_event_id: i64,
@@ -803,6 +809,20 @@ impl Transcript {
                     message,
                 },
             ),
+            Event::DelegationStarted {
+                child_conversation_id,
+                bot_name,
+                goal,
+                ..
+            } => self.notice(
+                seq,
+                at_ms,
+                Notice::DelegationStarted {
+                    child_conversation_id,
+                    bot_name,
+                    goal,
+                },
+            ),
             Event::CheckpointRestored {
                 turn_event_id,
                 restored,
@@ -1079,6 +1099,7 @@ pub mod tests {
                 title: None,
                 created_at_ms: 0,
                 last_activity_ms: 0,
+                parent_conversation_id: None,
             },
             events,
             older: None,

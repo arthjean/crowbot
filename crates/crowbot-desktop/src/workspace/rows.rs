@@ -212,7 +212,21 @@ pub(super) fn notice_text(notice: &Notice) -> String {
             left,
             ..
         } => checkpoint_restored_text(restored, removed, left),
+        Notice::DelegationStarted { bot_name, goal, .. } => delegation_text(bot_name, goal),
     }
+}
+
+/// What a person allowed: another conversation works on a goal, and its
+/// result comes back here.
+fn delegation_text(bot_name: &str, goal: &str) -> String {
+    let line = goal
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim();
+    format!(
+        "You allowed a delegation to \u{201c}{bot_name}\u{201d}: \u{201c}{line}\u{201d}. Its result comes back here once it ends."
+    )
 }
 
 /// Why Crow Bot could not record the bot's folder, and what it costs.
@@ -1241,6 +1255,14 @@ mod tests {
                 }],
             }),
             "You put the folder back as it was before an earlier turn: restored a.txt, b.txt; removed c.txt. Left as they are: big.bin (too large to keep a copy)."
+        );
+        assert_eq!(
+            notice_text(&Notice::DelegationStarted {
+                child_conversation_id: 9,
+                bot_name: "Ada".to_owned(),
+                goal: "Count the files\nthen stop".to_owned(),
+            }),
+            "You allowed a delegation to \u{201c}Ada\u{201d}: \u{201c}Count the files\u{201d}. Its result comes back here once it ends."
         );
         assert_eq!(
             notice_text(&Notice::ModelUnavailable {

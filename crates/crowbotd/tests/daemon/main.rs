@@ -8,6 +8,7 @@ mod bots;
 mod checkpoints;
 mod claude;
 mod conversation;
+mod delegation;
 mod endpoint;
 #[cfg(target_os = "linux")]
 mod guard;
