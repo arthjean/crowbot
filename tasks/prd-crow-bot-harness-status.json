@@ -73,10 +73,10 @@
     {
       "id": "EP-009",
       "title": "Delegation",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P2",
       "stories_total": 3,
-      "stories_done": 0
+      "stories_done": 3
     },
     {
       "id": "EP-010",
@@ -588,42 +588,42 @@
       "id": "US-038",
       "title": "Child conversations and the `delegate` tool",
       "epic": "EP-009",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P2",
       "blocked_by": [
         "US-004",
         "US-007",
         "US-026"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-11-29",
+      "completed_at": "2026-11-29",
+      "reviewed_at": "2026-11-29"
     },
     {
       "id": "US-039",
       "title": "The result of a delegation",
       "epic": "EP-009",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P2",
       "blocked_by": [
         "US-038"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-11-29",
+      "completed_at": "2026-11-29",
+      "reviewed_at": "2026-11-29"
     },
     {
       "id": "US-040",
       "title": "Stop and restart with children",
       "epic": "EP-009",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P2",
       "blocked_by": [
         "US-038"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-11-29",
+      "completed_at": "2026-11-29",
+      "reviewed_at": "2026-11-29"
     },
     {
       "id": "US-041",
