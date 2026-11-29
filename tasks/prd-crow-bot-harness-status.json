@@ -97,10 +97,10 @@
     {
       "id": "EP-012",
       "title": "Desktop surfaces for the harness",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "stories_total": 3,
-      "stories_done": 0
+      "stories_done": 3
     }
   ],
   "stories": [
@@ -672,37 +672,37 @@
       "id": "US-044",
       "title": "Memory and skills of a bot",
       "epic": "EP-012",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-019",
         "US-025",
         "US-043"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-11-29",
+      "completed_at": "2026-11-29",
+      "reviewed_at": "2026-11-29"
     },
     {
       "id": "US-045",
       "title": "Routines",
       "epic": "EP-012",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-011",
         "US-033",
         "US-043"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-11-29",
+      "completed_at": "2026-11-29",
+      "reviewed_at": "2026-11-29"
     },
     {
       "id": "US-046",
       "title": "Rules, switches, and consumption",
       "epic": "EP-012",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-014",
@@ -710,9 +710,9 @@
         "US-026",
         "US-043"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-11-29",
+      "completed_at": "2026-11-29",
+      "reviewed_at": "2026-11-29"
     }
   ]
 }
