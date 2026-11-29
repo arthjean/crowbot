@@ -340,9 +340,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let confirm = self.confirm?;
-        let (Confirm::DeleteHistory(bot_id) | Confirm::FullAccess(bot_id)) = confirm;
-        let name = self.bot(bot_id)?.bot.name.clone();
+        let name = self.bot(confirm.bot_id())?.bot.name.clone();
         let (title, description, action, kind) = match confirm {
+            Confirm::DeleteRoutine(_, routine_id) => {
+                let routine = self.routine_name(routine_id)?;
+                (
+                    format!("Delete the routine {routine}?"),
+                    format!(
+                        "{name} no longer runs it. Its conversation stays, with what its runs said. This cannot be undone."
+                    ),
+                    "Delete routine",
+                    ButtonKind::Danger,
+                )
+            }
             Confirm::DeleteHistory(_) => (
                 format!("Delete the history of {name}?"),
                 format!(

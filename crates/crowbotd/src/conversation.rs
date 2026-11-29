@@ -2191,6 +2191,8 @@ impl Actor {
             }
             Answer::Decline(reason) => self.decline(Some(id), tool_call_id, title, reply, reason),
             Answer::Wait => {
+                let command =
+                    approval::rule_command(&request, standing.as_ref(), self.daemon.floors());
                 let event = Event::ApprovalRequested {
                     id: id.clone(),
                     tool_call_id: tool_call_id.clone(),
@@ -2198,6 +2200,7 @@ impl Actor {
                     target: request.target.clone(),
                     folder: standing.map(|standing| standing.folder.display().to_string()),
                     cut: request.cut,
+                    command,
                 };
                 self.approvals.push(PendingApproval {
                     id,

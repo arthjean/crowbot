@@ -5,6 +5,7 @@ use crate::goal::{GoalCheckOutcome, GoalEnd, GoalPause};
 use crate::harness::TurnRefusal;
 use crate::memory::{MemoryAuthor, MemoryChange};
 use crate::routine::{RoutineChangeKind, RoutinePause};
+use crate::rules::RuleCommand;
 use crate::skill::{SkillAuthor, SkillChange};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +47,10 @@ pub enum Event {
         folder: Option<String>,
         #[serde(default)]
         cut: bool,
+        /// The command a person may make a rule of, when the daemon read
+        /// one simple command in the request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<RuleCommand>,
     },
     ApprovalResolved {
         #[serde(default)]
@@ -798,8 +803,26 @@ mod tests {
                 target: None,
                 folder: None,
                 cut: false,
+                command: None,
             }
         );
+        // A request that names a command a rule can be made of keeps it.
+        let named = Event::ApprovalRequested {
+            id: "a2".to_owned(),
+            tool_call_id: "t2".to_owned(),
+            title: None,
+            target: Some("cargo test".to_owned()),
+            folder: None,
+            cut: false,
+            command: Some(RuleCommand {
+                program: "cargo".to_owned(),
+                args: vec!["test".to_owned()],
+                allowable: true,
+            }),
+        };
+        let wire = serde_json::to_string(&named).unwrap();
+        assert!(wire.contains(r#""command":{"program":"cargo","args":["test"],"allowable":true}"#));
+        assert_eq!(serde_json::from_str::<Event>(&wire).unwrap(), named);
         let failed = r#"{"type":"turn_failed","data":{"message":"gone"}}"#;
         assert_eq!(
             serde_json::from_str::<Event>(failed).unwrap(),

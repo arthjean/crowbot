@@ -396,6 +396,7 @@ async fn a_version_4_database_migrates_and_its_older_events_still_load() {
                 target: None,
                 folder: None,
                 cut: false,
+                command: None,
             },
             Event::ApprovalResolved {
                 id: Some("a1".to_owned()),
@@ -686,6 +687,13 @@ async fn an_approval_request_carries_its_title_its_target_and_the_working_folder
             target: Some("cargo build --release".to_owned()),
             folder: Some(bot.bot.workspace.clone()),
             cut: false,
+            // A simple command a rule can be made of; with no folder named
+            // by the agent, only a refuse rule would answer it.
+            command: Some(crowbot_protocol::RuleCommand {
+                program: "cargo".to_owned(),
+                args: vec!["build".to_owned(), "--release".to_owned()],
+                allowable: false,
+            }),
         }
     );
     answer(&mut client, id, first, false).await;
@@ -707,6 +715,7 @@ async fn an_approval_request_carries_its_title_its_target_and_the_working_folder
             target: Some("src/main.rs".to_owned()),
             folder: Some(bot.bot.workspace.clone()),
             cut: false,
+            command: None,
         }
     );
     let waiting = client.open(id).await;

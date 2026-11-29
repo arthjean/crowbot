@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 mod chrome;
 mod conversation;
+mod harness;
 mod providers;
 mod setup;
 #[cfg(target_os = "windows")]

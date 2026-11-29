@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use crowbot_protocol::{
     APPROVAL_TARGET_BYTES, ApprovalDecision, ApprovalReason, ApprovalRule, BotDraft, BotPatch,
-    ClientMessage, Event, PermissionLevel, RuleDraft, RuleKind, ServerMessage, TurnEnd,
+    ClientMessage, Event, PermissionLevel, RuleCommand, RuleDraft, RuleKind, ServerMessage,
+    TurnEnd,
 };
 
 use crate::support::{self, Client, Daemon};
@@ -117,7 +118,9 @@ async fn answer(client: &mut Client, conversation_id: i64, approval: &str, allow
 async fn rules_of(client: &mut Client, bot_id: i64) -> Vec<ApprovalRule> {
     client
         .until(|message| match message {
-            ServerMessage::ApprovalRules { bot_id: of, rules } if of == bot_id => Some(rules),
+            ServerMessage::ApprovalRules {
+                bot_id: of, rules, ..
+            } if of == bot_id => Some(rules),
             _ => None,
         })
         .await
@@ -631,4 +634,164 @@ async fn an_answer_that_cannot_be_stored_declines_the_request_and_fails_the_turn
         panic!("the turn did not fail");
     };
     assert!(message.contains("store"), "{message}");
+}
+
+// US-046 of EP-012: a rule made from a request that waits, and the refusals
+// built into the daemon, which a client lists.
+
+/// The request that waits, with the command a person may make a rule of.
+async fn offered(client: &mut Client) -> (String, Option<RuleCommand>) {
+    match client
+        .until_event(|event| matches!(event, Event::ApprovalRequested { .. }))
+        .await
+    {
+        Event::ApprovalRequested { id, command, .. } => (id, command),
+        _ => unreachable!(),
+    }
+}
+
+/// Makes a rule of the command a request offered, as the client does, and
+/// returns the rule's id with the answer the rule gave the request.
+async fn rule_from(
+    client: &mut Client,
+    bot_id: i64,
+    kind: RuleKind,
+    command: &RuleCommand,
+) -> (i64, (ApprovalDecision, Option<ApprovalReason>)) {
+    client
+        .send(ClientMessage::AddApprovalRule {
+            bot_id,
+            rule: RuleDraft {
+                kind,
+                program: command.program.clone(),
+                args: command.args.clone(),
+            },
+        })
+        .await;
+    let (mut added, mut answer) = (None, None);
+    while added.is_none() || answer.is_none() {
+        match client.next().await {
+            ServerMessage::ApprovalRuleAdded {
+                bot_id: of,
+                rule_id,
+            } if of == bot_id => added = Some(rule_id),
+            ServerMessage::ConversationEvent {
+                event:
+                    Event::ApprovalResolved {
+                        decision, reason, ..
+                    },
+                ..
+            } => answer = Some((decision, reason)),
+            ServerMessage::Error { message } => panic!("refused: {message}"),
+            _ => {}
+        }
+    }
+    (added.unwrap(), answer.unwrap())
+}
+
+#[tokio::test]
+async fn a_rule_made_from_a_waiting_request_is_stored_and_answers_it() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, conversation, workspace) = bot(&mut client, PermissionLevel::AskFirst).await;
+
+    // A simple command run in the bot's folder: an allow rule of it answers it.
+    client
+        .say(conversation, &in_folder(&workspace, "cargo test --locked"))
+        .await;
+    let (_, command) = offered(&mut client).await;
+    let command = command.expect("a simple command is offered");
+    assert_eq!(
+        command,
+        RuleCommand {
+            program: "cargo".to_owned(),
+            args: vec!["test".to_owned(), "--locked".to_owned()],
+            allowable: true,
+        }
+    );
+    let (allow, given) = rule_from(&mut client, bot_id, RuleKind::Allow, &command).await;
+    assert_eq!(
+        given,
+        (
+            ApprovalDecision::Allowed,
+            Some(ApprovalReason::Rule { id: allow })
+        )
+    );
+    client.until_reply("outcome=allow").await;
+    client.until_turn_ends().await;
+    let rules = listed_rules(&mut client, bot_id).await;
+    assert!(rules.iter().any(|rule| rule.id == allow
+        && rule.kind == RuleKind::Allow
+        && rule.program == "cargo"
+        && rule.args == ["test", "--locked"]));
+    // The same command later runs with no request.
+    let events = turn(
+        &mut client,
+        conversation,
+        &in_folder(&workspace, "cargo test --locked"),
+    )
+    .await;
+    assert!(!asked(&events));
+
+    // With no folder an allow rule would not answer it: only a refuse rule
+    // is offered, and it declines the request.
+    client.say(conversation, "ask git push").await;
+    let (_, command) = offered(&mut client).await;
+    let command = command.expect("a simple command is offered");
+    assert!(!command.allowable);
+    let (refuse, given) = rule_from(&mut client, bot_id, RuleKind::Refuse, &command).await;
+    assert_eq!(
+        given,
+        (
+            ApprovalDecision::Declined,
+            Some(ApprovalReason::Rule { id: refuse })
+        )
+    );
+    client.until_reply("outcome=reject").await;
+    client.until_turn_ends().await;
+
+    // An opaque or a cut request offers no rule at all.
+    let long = format!("cargo test {}", "x".repeat(APPROVAL_TARGET_BYTES));
+    for command in [
+        in_folder(&workspace, "cargo test | tee log"),
+        in_folder(&workspace, &long),
+    ] {
+        client.say(conversation, &command).await;
+        let (approval, offer) = offered(&mut client).await;
+        assert_eq!(offer, None, "{command}");
+        answer(&mut client, conversation, &approval, false).await;
+        client.until_turn_ends().await;
+    }
+}
+
+#[tokio::test]
+async fn the_rules_of_a_bot_come_with_the_refusals_built_into_the_daemon() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, _, _) = bot(&mut client, PermissionLevel::AskFirst).await;
+    client
+        .send(ClientMessage::ListApprovalRules { bot_id })
+        .await;
+    let (rules, built_in) = client
+        .until(|message| match message {
+            ServerMessage::ApprovalRules {
+                bot_id: of,
+                rules,
+                built_in,
+            } if of == bot_id => Some((rules, built_in)),
+            _ => None,
+        })
+        .await;
+    assert!(rules.is_empty());
+    assert!(
+        built_in
+            .iter()
+            .any(|line| line == "Shut down or restart the computer"),
+        "{built_in:?}"
+    );
+    assert!(
+        built_in
+            .iter()
+            .any(|line| line.starts_with("Delete Crow Bot's data folder"))
+    );
 }

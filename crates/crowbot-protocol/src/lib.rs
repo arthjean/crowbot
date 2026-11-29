@@ -64,7 +64,8 @@ pub use routine::{
     RunOutcome, Schedule,
 };
 pub use rules::{
-    ApprovalRule, RULE_ARGUMENT_BYTES, RULE_ARGUMENTS, RULE_PROGRAM_BYTES, RuleDraft, RuleKind,
+    ApprovalRule, RULE_ARGUMENT_BYTES, RULE_ARGUMENTS, RULE_PROGRAM_BYTES, RuleCommand, RuleDraft,
+    RuleKind,
 };
 pub use search::{
     ConversationHit, MessageAuthor, MessageHit, SEARCH_MESSAGE_TERM_LENGTH, SEARCH_QUERY_LENGTH,

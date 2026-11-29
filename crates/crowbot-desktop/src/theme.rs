@@ -479,6 +479,9 @@ pub mod radius {
 
     pub const SM: Pixels = px(6.);
     pub const MD: Pixels = px(8.);
+    /// A row at an end of a card of radius `MD` with a hairline edge, which
+    /// keeps the curve of the card (4.3, rule 1).
+    pub const MD_INSET: Pixels = px(7.);
     pub const LG: Pixels = px(12.);
     pub const CARD: Pixels = px(14.);
     pub const XL: Pixels = px(20.);
@@ -788,6 +791,11 @@ pub mod size {
     /// A provider logo inside its ring on the rail.
     pub const PROVIDER_LOGO: Pixels = px(14.);
     pub const RAIL_SEPARATOR: Pixels = px(24.);
+    /// The track of a switch, and the knob that slides in it.
+    pub const SWITCH_WIDTH: Pixels = px(32.);
+    pub const SWITCH_HEIGHT: Pixels = px(18.);
+    pub const SWITCH_KNOB: Pixels = px(14.);
+    pub const SWITCH_INSET: Pixels = px(2.);
 }
 
 /// The window chrome the client draws on Linux (`chrome.rs`, `DESIGN.md` 5.13).
@@ -919,6 +927,8 @@ pub mod layout {
     pub const PANEL_PADDING_X: Pixels = px(15.);
     pub const PANEL_PADDING_BOTTOM: Pixels = px(28.);
     pub const PANEL_ROW: Pixels = px(40.);
+    /// The field of a number in a page of the bot panel.
+    pub const PANEL_NUMBER_FIELD: Pixels = px(96.);
     pub const INSTRUCTIONS_MIN_ROWS: f32 = 3.;
     pub const INSTRUCTIONS_MAX_ROWS: f32 = 12.;
 }
@@ -1081,7 +1091,7 @@ mod tests {
         assert_eq!(compared, 84);
     }
 
-    const VIEWS: [&str; 20] = [
+    const VIEWS: [&str; 21] = [
         "main.rs",
         "composer.rs",
         "ui.rs",
@@ -1099,6 +1109,7 @@ mod tests {
         "workspace/forms.rs",
         "workspace/creation.rs",
         "workspace/bot_panel.rs",
+        "workspace/bot_pages.rs",
         "workspace/settings.rs",
         "workspace/palette.rs",
         "workspace/rail.rs",

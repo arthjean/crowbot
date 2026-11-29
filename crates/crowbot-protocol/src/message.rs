@@ -13,7 +13,7 @@ use crate::rules::{ApprovalRule, RuleDraft};
 use crate::search::SearchResults;
 use crate::skill::{SkillFinding, SkillStateChange, SkillSummary, SkillVersion};
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 pub const MESSAGE_LENGTH: usize = 100_000;
 
@@ -426,6 +426,10 @@ pub enum ServerMessage {
     ApprovalRules {
         bot_id: i64,
         rules: Vec<ApprovalRule>,
+        /// The refusals built into the daemon, which apply to every bot on
+        /// every level before its rules, in the words a person reads.
+        #[serde(default)]
+        built_in: Vec<String>,
     },
     /// Answers the client that added a rule, after `ApprovalRules`.
     ApprovalRuleAdded {

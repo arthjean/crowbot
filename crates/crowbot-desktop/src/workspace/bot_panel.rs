@@ -6,6 +6,7 @@ use gpui::{
     prelude::*,
 };
 
+use super::bot_pages::{PageData, PanelPage};
 use super::forms::{self, AvatarOwner};
 use super::{Confirm, Workspace, grouped};
 use crate::assets::Icon;
@@ -111,6 +112,10 @@ pub(super) struct BotPanel {
     pub bot_id: Option<i64>,
     pub fields: [FieldSave; 4],
     pub avatar_open: bool,
+    /// The settings of the bot, or one of its pages.
+    pub page: PanelPage,
+    /// What the pages show, as the daemon last told it.
+    pub data: PageData,
 }
 
 impl Workspace {
@@ -796,13 +801,45 @@ impl Workspace {
                     ),
             );
 
+        let (knowledge, autonomy) = self.render_page_links(theme, cx);
+        let on_page = self.panel.page != PanelPage::Main;
+        let body: Vec<AnyElement> = if on_page {
+            self.render_page(theme, window, cx)
+        } else {
+            vec![
+                avatar.into_any_element(),
+                self.render_panel_field(PanelField::Name, theme, window, cx)
+                    .into_any_element(),
+                self.render_panel_field(PanelField::Title, theme, window, cx)
+                    .into_any_element(),
+                self.render_panel_field(PanelField::Instructions, theme, window, cx)
+                    .into_any_element(),
+                brain.into_any_element(),
+                knowledge.into_any_element(),
+                permissions.into_any_element(),
+                autonomy.into_any_element(),
+                folder.into_any_element(),
+                advanced.into_any_element(),
+            ]
+        };
+        let title = self.panel.page.title();
+        let label: SharedString = if on_page {
+            format!("Bot settings: {title}").into()
+        } else {
+            title.clone()
+        };
+        let lead = if on_page {
+            self.render_page_back(theme, cx)
+        } else {
+            div().flex_none().size(control::SM).into_any_element()
+        };
         Some(
             div()
                 .id("side-panel")
                 .debug_selector(|| "side-panel".into())
                 .occlude()
                 .role(Role::Group)
-                .aria_label("Bot settings")
+                .aria_label(label)
                 .map(|panel| {
                     if docked {
                         panel.flex_none().h_full()
@@ -826,15 +863,16 @@ impl Workspace {
                         .items_center()
                         .border_b_1()
                         .border_color(theme.border)
-                        .child(div().flex_none().size(control::SM))
+                        .child(lead)
                         .child(
                             div()
+                                .debug_selector(|| "side-panel-title".into())
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .text_center()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(crate::truncated::truncated("Bot settings")),
+                                .child(crate::truncated::truncated(title)),
                         )
                         .child(
                             ui::icon_button(
@@ -848,7 +886,13 @@ impl Workspace {
                 )
                 .child(
                     div()
-                        .id("side-panel-body")
+                        // An id per page: GPUI keeps the scroll position of
+                        // an id, so a page opens at its top, not where the
+                        // last one was left.
+                        .id(SharedString::from(format!(
+                            "side-panel-body-{:?}",
+                            self.panel.page
+                        )))
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
@@ -858,14 +902,13 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .gap(space::S4)
-                        .child(avatar)
-                        .child(self.render_panel_field(PanelField::Name, theme, window, cx))
-                        .child(self.render_panel_field(PanelField::Title, theme, window, cx))
-                        .child(self.render_panel_field(PanelField::Instructions, theme, window, cx))
-                        .child(brain)
-                        .child(permissions)
-                        .child(folder)
-                        .child(advanced),
+                        // A section keeps its height and the body scrolls:
+                        // a flex child would otherwise shrink to the panel
+                        // and clip what it holds.
+                        .children(
+                            body.into_iter()
+                                .map(|section| div().flex_none().child(section)),
+                        ),
                 )
                 .into_any_element(),
         )

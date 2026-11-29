@@ -39,6 +39,29 @@ const WINDOWS_FLOOR_PROGRAMS: [&str; 13] = [
     "restart-computer",
 ];
 
+/// The floors in the words a person reads, as the client lists them.
+pub fn descriptions() -> Vec<String> {
+    let lines: &[&str] = if cfg!(windows) {
+        &[
+            "Delete a drive, the Windows folder, the program folders, or your profile folder with everything in it",
+            "Delete Crow Bot's data folder, its database, or its program",
+            "Format or clear a disk (Format-Volume, Clear-Disk, diskpart)",
+            "Shut down or restart the computer",
+            "A command Crow Bot cannot read in full that names one of these programs waits for you, on every level",
+        ]
+    } else {
+        &[
+            "Delete a system folder (such as /usr, /etc, or /home) or your home folder with everything in it",
+            "Delete Crow Bot's data folder, its database, or its program",
+            "Format a disk or a partition (mkfs, mkswap, wipefs)",
+            "Write to a disk device with dd",
+            "Shut down or restart the computer",
+            "A command Crow Bot cannot read in full that names one of these programs waits for you, on every level",
+        ]
+    };
+    lines.iter().map(|line| (*line).to_owned()).collect()
+}
+
 /// What a floor says of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {

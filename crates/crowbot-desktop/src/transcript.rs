@@ -4,9 +4,9 @@ use chrono::{Local, NaiveDate, TimeZone};
 use crowbot_protocol::{
     ApprovalClosure, ApprovalDecision, ApprovalReason, CheckpointCause, CheckpointMoment,
     ConversationSnapshot, Event, FailureCause, GoalCheckOutcome, GoalEnd, GoalPause, Interruption,
-    LeftFile, MemoryAuthor, MemoryChange, RoutineChangeKind, RoutinePause, SkillAuthor,
-    SkillChange, TimedEvent, ToolEffect, ToolKind, ToolStatus, TurnEnd, TurnOrigin, TurnRefusal,
-    UnsupportedEvent, UserMessage,
+    LeftFile, MemoryAuthor, MemoryChange, RoutineChangeKind, RoutinePause, RuleCommand,
+    SkillAuthor, SkillChange, TimedEvent, ToolEffect, ToolKind, ToolStatus, TurnEnd, TurnOrigin,
+    TurnRefusal, UnsupportedEvent, UserMessage,
 };
 
 pub const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -188,6 +188,8 @@ pub struct Approval {
     pub target: Option<String>,
     pub folder: Option<String>,
     pub cut: bool,
+    /// The command a person may make a rule of, while the request waits.
+    pub command: Option<RuleCommand>,
     pub state: ApprovalState,
     pub automatic: Option<ApprovalReason>,
 }
@@ -645,6 +647,7 @@ impl Transcript {
                 target,
                 folder,
                 cut,
+                command,
                 ..
             } => {
                 self.day_row(seq, at_ms);
@@ -657,6 +660,7 @@ impl Transcript {
                         target,
                         folder,
                         cut,
+                        command,
                         state: ApprovalState::Waiting,
                         automatic: None,
                     }),
@@ -701,6 +705,7 @@ impl Transcript {
                         target: None,
                         folder: None,
                         cut: false,
+                        command: None,
                         state,
                         automatic: reason,
                     }),
@@ -728,6 +733,7 @@ impl Transcript {
                         target: None,
                         folder: None,
                         cut: false,
+                        command: None,
                         state,
                         automatic: None,
                     }),
@@ -1222,6 +1228,7 @@ pub mod tests {
             target: Some("notes.txt".to_owned()),
             folder: Some("/work".to_owned()),
             cut: false,
+            command: None,
         }
     }
 

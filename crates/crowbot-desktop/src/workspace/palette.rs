@@ -58,6 +58,21 @@ pub(super) struct RevealTarget {
     frames: usize,
 }
 
+impl RevealTarget {
+    /// An event to show with no words to select in it, such as the one that
+    /// grounds a memory entry.
+    pub(super) fn event(conversation_id: i64, event_id: i64) -> Self {
+        Self {
+            conversation_id,
+            event_id,
+            query: String::new(),
+            asked: false,
+            key: None,
+            frames: 0,
+        }
+    }
+}
+
 /// The ranges of `text` that hold a word of the query, whatever the case of
 /// its ASCII letters.
 pub(super) fn matches(text: &str, query: &str) -> Vec<Range<usize>> {

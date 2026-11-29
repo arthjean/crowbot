@@ -12,7 +12,10 @@ pub mod floors;
 
 use std::path::{Path, PathBuf};
 
-use crowbot_protocol::{ApprovalReason, ApprovalRule, PermissionLevel, RuleKind};
+use crowbot_protocol::{
+    ApprovalReason, ApprovalRule, PermissionLevel, RULE_ARGUMENT_BYTES, RULE_ARGUMENTS,
+    RULE_PROGRAM_BYTES, RuleCommand, RuleKind,
+};
 
 use self::command::{Parsed, Simple};
 use self::floors::{Floors, Layer, Verdict, holds, mentions, program_name};
@@ -84,6 +87,57 @@ pub fn refusal(
     floors: &Floors,
 ) -> Option<ApprovalReason> {
     Reading::of(request, standing).refusal(floors, standing)
+}
+
+/// The command a person may make a rule of, from a request that waits: the
+/// one simple command the daemon read in it, within what a rule holds. A
+/// request that is cut, opaque, or not a command offers none. An allow rule
+/// of it is offered only when it would answer the request.
+pub fn rule_command(
+    request: &Request,
+    standing: Option<&Standing>,
+    floors: &Floors,
+) -> Option<RuleCommand> {
+    if request.cut || request.person || !request.command {
+        return None;
+    }
+    let mut reading = Reading::of(request, standing);
+    let Parsed::Simple(simple) = &reading.parsed else {
+        return None;
+    };
+    if !storable(&simple.program, &simple.args) {
+        return None;
+    }
+    let simple = simple.clone();
+    let refused = reading.refusal(floors, standing).is_some();
+    let allowable = !refused
+        && !reading.held
+        && standing.is_some_and(|standing| {
+            request
+                .folder
+                .as_deref()
+                .is_some_and(|folder| inside(folder, &standing.folder))
+        });
+    Some(RuleCommand {
+        program: simple.program,
+        args: simple.args,
+        allowable,
+    })
+}
+
+/// Whether a rule of this program and these arguments is one the daemon
+/// stores (`checked_rule` in `daemon.rs`): one program with no space and no
+/// NUL, and arguments within the limits. A command offered as a rule that
+/// the daemon then refused would leave its request with no answer.
+fn storable(program: &str, args: &[String]) -> bool {
+    !program.is_empty()
+        && !program.contains(char::is_whitespace)
+        && !program.contains('\0')
+        && program.len() <= RULE_PROGRAM_BYTES
+        && args.len() <= RULE_ARGUMENTS
+        && args
+            .iter()
+            .all(|arg| arg.len() <= RULE_ARGUMENT_BYTES && !arg.contains('\0'))
 }
 
 /// A request's command, read once for every source.
@@ -232,6 +286,38 @@ mod tests {
             folder: folder.map(Path::to_path_buf),
             person: false,
         }
+    }
+
+    #[test]
+    fn a_rule_is_offered_only_for_a_command_the_daemon_would_store() {
+        let scratch = Scratch::new("approval-offer");
+        let bot = scratch.path().join("bot");
+        std::fs::create_dir_all(&bot).unwrap();
+        let standing = Standing {
+            level: PermissionLevel::AskFirst,
+            folder: bot.clone(),
+            rules: Vec::new(),
+        };
+        let offer =
+            |text: &str| rule_command(&command(text, Some(&bot)), Some(&standing), &floors());
+        assert_eq!(
+            offer("cargo test"),
+            Some(RuleCommand {
+                program: "cargo".to_owned(),
+                args: vec!["test".to_owned()],
+                allowable: true,
+            })
+        );
+        // A program with a space in it, or none at all, is not a rule the
+        // daemon stores, so none is offered.
+        assert_eq!(offer("'my tool' --check"), None);
+        assert_eq!(offer("'' --check"), None);
+        // An argument with a space is one argument of the rule.
+        assert_eq!(
+            offer("git commit -m 'a b'").map(|offer| offer.args),
+            Some(vec!["commit".to_owned(), "-m".to_owned(), "a b".to_owned()])
+        );
+        assert_eq!(offer("cargo test | tee log"), None);
     }
 
     #[test]

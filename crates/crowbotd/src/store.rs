@@ -1786,6 +1786,7 @@ mod tests {
             target: Some("notes.txt".to_owned()),
             folder: Some("/work".to_owned()),
             cut: false,
+            command: None,
         }
     }
 
@@ -2147,6 +2148,7 @@ mod tests {
                     target: None,
                     folder: None,
                     cut: false,
+                    command: None,
                 },
                 Event::TurnFailed {
                     message: "gone".to_owned(),

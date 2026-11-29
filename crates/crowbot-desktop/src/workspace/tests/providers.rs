@@ -769,6 +769,7 @@ fn a_goal_opens_as_notices_its_turns_and_a_waiting_check(cx: &mut TestAppContext
                 target: Some("cargo test".to_owned()),
                 folder: Some("/work".to_owned()),
                 cut: false,
+                command: None,
             },
         ],
     );

@@ -173,6 +173,9 @@ pub struct Routine {
     #[serde(default)]
     pub incident: Option<RoutineIncident>,
     pub created_at_ms: i64,
+    /// A request of the routine's conversation waits for a person.
+    #[serde(default)]
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

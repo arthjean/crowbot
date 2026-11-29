@@ -29,6 +29,21 @@ pub struct ApprovalRule {
     pub created_at_ms: i64,
 }
 
+/// The one simple command the daemon read in a request that waits, which a
+/// person may make a rule of for the bot. A request that is opaque or cut
+/// carries none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCommand {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Whether an allow rule of this command would answer the request: the
+    /// agent named the folder it runs in, and that folder is inside the
+    /// bot's. A refuse rule of it always would.
+    #[serde(default)]
+    pub allowable: bool,
+}
+
 /// What a client gives to create a rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleDraft {

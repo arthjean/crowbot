@@ -138,6 +138,20 @@ impl State {
         self.clients
             .retain(|_, sink| sink.send(message.clone()).is_ok());
     }
+
+    /// Whether a request of the conversation waits for a person.
+    fn waiting_in(&self, conversation_id: i64) -> bool {
+        self.activity
+            .get(&conversation_id)
+            .is_some_and(|activity| activity.waiting)
+    }
+
+    /// A routine as a client reads it: the store's record, and whether its
+    /// conversation waits for a person, which the store does not know.
+    fn shown(&self, mut routine: crowbot_protocol::Routine) -> crowbot_protocol::Routine {
+        routine.waiting = self.waiting_in(routine.conversation_id);
+        routine
+    }
 }
 
 pub struct Daemon {
@@ -431,8 +445,9 @@ impl Daemon {
 
     /// A conversation tells whether a turn runs and whether an approval waits.
     pub fn report_activity(&self, conversation_id: i64, bot_id: i64, working: bool, waiting: bool) {
-        {
+        let was_waiting = {
             let mut state = self.state();
+            let was_waiting = state.waiting_in(conversation_id);
             if working || waiting {
                 state.activity.insert(
                     conversation_id,
@@ -445,8 +460,22 @@ impl Daemon {
             } else {
                 state.activity.remove(&conversation_id);
             }
-        }
+            was_waiting
+        };
         self.publish_bot(bot_id);
+        if was_waiting != waiting {
+            // The list of routines shows the one whose run waits for a person.
+            match self
+                .store
+                .with(|store| store.routine_of_conversation(conversation_id))
+            {
+                Ok(Some(routine_id)) => self.publish_routine(routine_id),
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "[crowbotd] conversation {conversation_id}: cannot read its routine: {error}"
+                ),
+            }
+        }
     }
 
     /// Sends the summary of a conversation to every attached client.
@@ -611,12 +640,16 @@ impl Daemon {
                 .transpose()
         })?;
         let rules = rules.ok_or_else(|| Refusal::Other(missing_bot(bot_id)))?;
-        Ok(ServerMessage::ApprovalRules { bot_id, rules })
+        Ok(ServerMessage::ApprovalRules {
+            bot_id,
+            rules,
+            built_in: crate::approval::floors::descriptions(),
+        })
     }
 
     /// Stores a rule a person gave a bot, and tells every attached client.
-    /// It applies from the next request on, and to a waiting request when a
-    /// person answers it.
+    /// It applies from the next request on, and each request that waits is
+    /// answered again with it.
     pub fn add_approval_rule(&self, bot_id: i64, draft: RuleDraft) -> Result<i64, Refusal> {
         let draft = checked_rule(draft)?;
         let id = self

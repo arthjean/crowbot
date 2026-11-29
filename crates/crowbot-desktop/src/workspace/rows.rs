@@ -5,14 +5,15 @@ use chrono::{DateTime, Datelike, Local, TimeZone};
 use crowbot_protocol::{
     ApprovalDecision, ApprovalReason, CheckpointMoment, FailureCause, GoalCheckOutcome, GoalEnd,
     GoalPause, LeftCause, LeftFile, MemoryAuthor, MemoryChange, MemoryChangeKind, ProviderState,
-    RoutineChangeKind, RoutinePause, SkillAuthor, SkillChange, SkillChangeKind, TurnOrigin,
-    TurnRefusal,
+    RoutineChangeKind, RoutinePause, RuleKind, SkillAuthor, SkillChange, SkillChangeKind,
+    TurnOrigin, TurnRefusal,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Hsla, Role, SharedString,
     Stateful, Window, div, prelude::*,
 };
 
+use super::bot_pages;
 use super::{Copied, HEAD, OpenConversation, RowText, Workspace};
 use crate::assets::Icon;
 use crate::markdown::{self, Actions, Block, Document};
@@ -1019,6 +1020,92 @@ impl Workspace {
                     })
                 }))
         });
+        // A rule of the command answers this request and the next ones. The
+        // daemon offers none for a request that is opaque or cut, and an
+        // allow rule only where it would answer the request.
+        let rules = approval
+            .id
+            .clone()
+            .zip(approval.command.clone())
+            .filter(|_| waiting && !approval.cut)
+            .map(|(id, command)| {
+                let sending = open.answering.contains(&id);
+                let kind = if sending {
+                    ButtonKind::Disabled
+                } else {
+                    ButtonKind::Raised
+                };
+                let shown =
+                    SharedString::from(bot_pages::command_text(&command.program, &command.args));
+                let refuse = ui::button(
+                    "always-refuse-rule",
+                    "Always refuse this command",
+                    kind,
+                    theme,
+                )
+                .debug_selector(move || format!("always-refuse-rule-{key}"));
+                let allow = ui::button(
+                    "always-allow-rule",
+                    "Always allow this command",
+                    kind,
+                    theme,
+                )
+                .debug_selector(move || format!("always-allow-rule-{key}"));
+                let (refuse_id, refuse_command) = (id.clone(), command.clone());
+                let allowable = command.allowable;
+                div()
+                    .debug_selector(move || format!("approval-rules-{key}"))
+                    .flex()
+                    .flex_col()
+                    .gap(space::S2)
+                    .child(
+                        div()
+                            .text_size(text::SM.size)
+                            .line_height(text::SM.leading)
+                            .text_color(theme.text_muted)
+                            .flex()
+                            .flex_wrap()
+                            .gap(space::S1)
+                            .child("For this bot, every time it runs")
+                            .child(
+                                div()
+                                    .font(font::mono())
+                                    .text_color(theme.text_secondary)
+                                    .child(shown),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(space::S2)
+                            .child(refuse.when(!sending, |refuse| {
+                                refuse.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.rule_from_request(
+                                        refuse_id.clone(),
+                                        RuleKind::Refuse,
+                                        refuse_command.clone(),
+                                    );
+                                    this.focus_composer(window, cx);
+                                    cx.notify();
+                                }))
+                            }))
+                            .children(allowable.then(|| {
+                                allow.when(!sending, |allow| {
+                                    allow.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.rule_from_request(
+                                            id.clone(),
+                                            RuleKind::Allow,
+                                            command.clone(),
+                                        );
+                                        this.focus_composer(window, cx);
+                                        cx.notify();
+                                    }))
+                                })
+                            })),
+                    )
+            });
         let heading = if waiting {
             "The bot asks for your approval"
         } else {
@@ -1096,6 +1183,7 @@ impl Workspace {
                 .child(label)
         }))
         .children(buttons)
+        .children(rules)
         .into_any_element()
     }
 }

@@ -284,15 +284,22 @@ impl Daemon {
                 .transpose()
         })?;
         let routines = routines.ok_or_else(|| Refusal::Other(missing_bot(bot_id)))?;
+        let state = self.state();
+        let routines = routines
+            .into_iter()
+            .map(|routine| state.shown(routine))
+            .collect();
         Ok(ServerMessage::Routines { bot_id, routines })
     }
 
     /// Tells every attached client where a routine stands.
     pub fn publish_routine(&self, routine_id: i64) {
         match self.store.with(|store| store.routine(routine_id)) {
-            Ok(Some(row)) => self
-                .state()
-                .broadcast(&ServerMessage::RoutineChanged(row.routine)),
+            Ok(Some(row)) => {
+                let mut state = self.state();
+                let routine = state.shown(row.routine);
+                state.broadcast(&ServerMessage::RoutineChanged(routine));
+            }
             Ok(None) => {}
             Err(error) => eprintln!("[crowbotd] routine {routine_id}: cannot read it: {error}"),
         }
@@ -313,6 +320,7 @@ impl Daemon {
                 let mut state = self.state();
                 state.broadcast(&ServerMessage::HarnessSettings { bot_id, settings });
                 for routine in routines {
+                    let routine = state.shown(routine);
                     state.broadcast(&ServerMessage::RoutineChanged(routine));
                 }
             }

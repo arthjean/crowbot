@@ -1,4 +1,5 @@
 mod bot_list;
+mod bot_pages;
 mod bot_panel;
 mod compose;
 mod conversation;
@@ -22,9 +23,10 @@ use std::time::Instant;
 
 use crowbot_protocol::{
     ApprovalDecision, BOT_INSTRUCTIONS_LENGTH, BOT_MODEL_LENGTH, BOT_NAME_LENGTH, BOT_TITLE_LENGTH,
-    BotPatch, BotState, BotSummary, ClientMessage, ConversationSummary, DaemonInfo, Event,
-    FailureCause, MESSAGE_LENGTH, PermissionLevel, Preferences, ProviderModels, ProviderStatus,
-    QueueState, SEARCH_QUERY_LENGTH, SendShortcut, ServerMessage, TimedEvent,
+    BotPatch, BotState, BotSummary, ClientMessage, ConversationSummary, DAILY_TURN_LIMIT_MAX,
+    DaemonInfo, Event, FailureCause, MESSAGE_LENGTH, PermissionLevel, Preferences, ProviderModels,
+    ProviderStatus, QueueState, RULE_ARGUMENT_BYTES, RULE_ARGUMENTS, RULE_PROGRAM_BYTES,
+    SEARCH_QUERY_LENGTH, SendShortcut, ServerMessage, TimedEvent,
 };
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FollowMode, KeyBinding,
@@ -244,6 +246,18 @@ struct Menu {
 enum Confirm {
     DeleteHistory(i64),
     FullAccess(i64),
+    /// A routine of a bot.
+    DeleteRoutine(i64, i64),
+}
+
+impl Confirm {
+    fn bot_id(self) -> i64 {
+        match self {
+            Self::DeleteHistory(bot_id)
+            | Self::FullAccess(bot_id)
+            | Self::DeleteRoutine(bot_id, _) => bot_id,
+        }
+    }
 }
 
 /// A focus move decided where no window is at hand: the next frame makes it.
@@ -315,6 +329,10 @@ pub struct Workspace {
     panel_title: Entity<Composer>,
     panel_instructions: Entity<Composer>,
     panel_model: Entity<Composer>,
+    /// The daily limit of turns, on the autonomy page of the panel.
+    panel_limit: Entity<Composer>,
+    /// A command to make a rule of, on the rules page of the panel.
+    panel_rule: Entity<Composer>,
     /// The bot updates that wait for the daemon's answer, oldest first, each
     /// with the bot and the field of the settings panel that sent it.
     updates: VecDeque<Option<(i64, PanelField)>>,
@@ -413,6 +431,18 @@ impl Workspace {
             cx,
         );
         let panel_model = field("Bot model", "Default model", BOT_MODEL_LENGTH, cx);
+        let panel_limit = field(
+            "Turns a day",
+            "None",
+            DAILY_TURN_LIMIT_MAX.to_string().len(),
+            cx,
+        );
+        let panel_rule = field(
+            "Command",
+            "A command, such as cargo test",
+            RULE_PROGRAM_BYTES + RULE_ARGUMENTS * RULE_ARGUMENT_BYTES,
+            cx,
+        );
         let palette_query = field(
             "Search everything",
             "Search bots, conversations, and messages",
@@ -514,6 +544,23 @@ impl Workspace {
                 cx.notify();
             }),
         ];
+        subscriptions.push(cx.subscribe_in(
+            &panel_limit,
+            window,
+            |this, _, event: &ComposerEvent, _, cx| {
+                if matches!(event, ComposerEvent::Submit) {
+                    this.save_limit(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.observe(&panel_limit, |this, _, cx| {
+            this.panel.data.limit_error = None;
+            cx.notify();
+        }));
+        let limit_focus = panel_limit.focus_handle(cx);
+        subscriptions.push(cx.on_blur(&limit_focus, window, |this, _, cx| {
+            this.save_limit(cx);
+        }));
         for (input, field) in [
             (&panel_name, PanelField::Name),
             (&panel_title, PanelField::Title),
@@ -587,6 +634,8 @@ impl Workspace {
             panel_title,
             panel_instructions,
             panel_model,
+            panel_limit,
+            panel_rule,
             updates: VecDeque::new(),
             settings: None,
             settings_focus: cx.focus_handle(),
@@ -679,6 +728,8 @@ impl Workspace {
                 if self.settings.is_some() {
                     self.connection.send(ClientMessage::GetDaemonInfo);
                 }
+                // A page of the bot panel shows what the daemon holds now.
+                self.ask_page();
             }
             ConnectionEvent::Starting => self.set_link(Link::Starting, cx),
             ConnectionEvent::Disconnected(reason) => {
@@ -813,22 +864,23 @@ impl Workspace {
                 self.models.insert(models.provider.clone(), models);
             }
             ServerMessage::DaemonInfo(info) => self.daemon_info = Some(info),
-            // The rules, memory, and skills of a bot have no surface in this
-            // client yet (EP-012).
-            ServerMessage::ApprovalRules { .. }
+            // The pages of the bot panel show what the harness keeps.
+            message @ (ServerMessage::ApprovalRules { .. }
             | ServerMessage::ApprovalRuleAdded { .. }
             | ServerMessage::Memory { .. }
             | ServerMessage::Skills { .. }
             | ServerMessage::SkillHistory { .. }
-            | ServerMessage::SkillNotImported { .. }
             | ServerMessage::HarnessSettings { .. }
             | ServerMessage::Consumption(_)
-            | ServerMessage::SkillFigures(_)
-            | ServerMessage::BotSkillFigures(_)
             | ServerMessage::Routines { .. }
             | ServerMessage::RoutineChanged(_)
+            | ServerMessage::RoutineDeleted { .. }) => self.page_told(message),
+            // Importing a skill, the figures of skills, a new routine, and
+            // checkpoints have no surface in this client yet.
+            ServerMessage::SkillNotImported { .. }
+            | ServerMessage::SkillFigures(_)
+            | ServerMessage::BotSkillFigures(_)
             | ServerMessage::RoutineCreated { .. }
-            | ServerMessage::RoutineDeleted { .. }
             | ServerMessage::TurnChanges(_)
             | ServerMessage::RestoreApplied { .. }
             | ServerMessage::RestoreRefused { .. }
@@ -846,8 +898,9 @@ impl Workspace {
                     self.forget_selection();
                     self.select_first_bot();
                 }
-                if self.confirm == Some(Confirm::DeleteHistory(bot_id))
-                    || self.confirm == Some(Confirm::FullAccess(bot_id))
+                if self
+                    .confirm
+                    .is_some_and(|confirm| confirm.bot_id() == bot_id)
                 {
                     self.confirm = None;
                 }
@@ -884,6 +937,12 @@ impl Workspace {
                 let id = snapshot.conversation.id;
                 if self.selected != Some(id) {
                     return;
+                }
+                // The conversation on screen belongs to the bot on screen, even
+                // when another bot's page opened it (a memory of the user).
+                let bot_id = snapshot.conversation.bot_id;
+                if self.selected_bot != Some(bot_id) && self.bot(bot_id).is_some() {
+                    self.selected_bot = Some(bot_id);
                 }
                 let reopened = self.open.as_ref().is_some_and(|open| open.id == id);
                 let title = snapshot.conversation.title.clone();
@@ -1168,6 +1227,9 @@ impl Workspace {
             }
             return;
         }
+        if self.updates.is_empty() && self.page_refused(field, &message) {
+            return;
+        }
         if field != Some("sidebar_width")
             && let Some(Some((bot_id, field))) = self.updates.pop_front()
         {
@@ -1249,6 +1311,7 @@ impl Workspace {
     fn link_lost(&mut self) {
         self.updates.clear();
         self.panel_link_lost();
+        self.page_link_lost();
         self.reveal = None;
         if let Some(creation) = self.creation.as_mut().filter(|creation| creation.creating) {
             creation.creating = false;
@@ -2253,6 +2316,7 @@ impl Workspace {
         match confirm {
             Confirm::DeleteHistory(bot_id) => self.delete_history(bot_id),
             Confirm::FullAccess(bot_id) => self.save_level(bot_id, PermissionLevel::FullAccess),
+            Confirm::DeleteRoutine(_, routine_id) => self.delete_routine(routine_id),
         }
     }
 }
@@ -2299,6 +2363,7 @@ impl Render for Workspace {
                 .update(cx, |composer, cx| composer.set_text(&text, window, cx));
         }
         self.sync_panel(window, cx);
+        self.sync_pages(window, cx);
         self.sync_models();
         match self.focus_request.take() {
             Some(FocusRequest::Composer) => self.focus_composer(window, cx),

@@ -872,6 +872,7 @@ mod tests {
                 last_run: None,
                 incident: None,
                 created_at_ms: 0,
+                waiting: false,
             },
             retry_at_ms: None,
             retry_attempt: 0,

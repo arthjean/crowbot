@@ -653,7 +653,97 @@ for client decorations and draws the chrome itself.
   buttons, frame, shadow, rounding, or resize zone from the client; the band
   keeps its content. The chrome follows a change at the next frame.
 
-### 5.14 Application icon (`identity.rs`, files in `resources/linux`)
+### 5.14 Bot panel and its pages (`workspace/bot_panel.rs`, `workspace/bot_pages.rs`)
+
+The bot panel holds the settings of the bot on screen and the pages of what
+the harness keeps for it. It is 360 wide (`layout::SIDE_PANEL`), on
+`canvas` with a `border_strong` line on its leading edge, and scrolls under
+a header of 39 that holds, in this order, a 28 slot, the title centered in
+`text::MD` SemiBold, and Close.
+
+- Settings: the avatar, Name, Title, Instructions, then the groups Brain,
+  Knowledge, Permissions, Autonomy, Folder, and Advanced, 16 apart. A group
+  is a heading (`text::SM` Medium, `text_muted`, 4 in), then, 6 under it, a
+  card (`forms::card`: `surface`, radius 8, a `border_strong` edge) of rows
+  at least 40 tall (`layout::PANEL_ROW`), padded 12, with a hairline between
+  two of them.
+- Knowledge opens Memory and Skills; Autonomy opens Approval rules,
+  Routines, Switches, and Usage today. Each is a row of the card: a 16 icon
+  in `text_muted`, the name in Medium, a 14 chevron. It takes
+  `control_hover` under the pointer, and the rows at the ends of the card
+  round their outer corners to 7 (`radius::MD_INSET`), so no fill reaches
+  the card's corner (4.3).
+- A page takes the place of the settings in the same panel. Its header
+  shows a Back button in the 28 slot, which goes one level up (from a skill
+  to Skills, from a page to the settings), and the page's name as the
+  title. Another bot on screen opens its panel on its settings. A page,
+  and the settings when Back leads to them, open at their top; a section
+  keeps its height and the body scrolls, so a short window never clips a
+  card.
+- A page shows what the daemon last told and changes nothing before the
+  daemon answers. While it waits for the first answer a page shows a
+  spinner and "Loading…". An action the daemon refuses leaves the list as
+  it was, under a box on `danger_soft` with a 14 alert icon and the
+  daemon's message in `danger_text`, radius 8, padded 12; a refusal that
+  names a field marks that field instead (5.4).
+- An empty list is a card padded 24 that centers a 20 icon in
+  `text_muted`, a title in `text::LG` Medium, and one line in `text::MD`
+  `text_muted`.
+- A pill names a state, a scope, or a kind: 18 tall, a full radius, padded
+  6, `text::SM` Medium. Active, Allow, and a current version are
+  `success_text` on `success_soft`; Refuse is `danger_text` on
+  `danger_soft`; Missed, Unused, a scan finding, and a request that waits
+  are `warning_text` on `warning_soft`; any other is `text_secondary` on
+  `badge`.
+- Memory: one card of entries, each padded 12: its stored text in
+  `text::MD` (an entry the scan flags shows its text too, with a pill that
+  names the category the prompt leaves out), its pills (This bot or All
+  bots, In every session for a core entry), then who wrote it and when in
+  `text::SM` `text_muted`, the link "Open the conversation" in
+  `accent_text`, underlined under the pointer, which opens the conversation
+  at the event that grounds the entry, and a 24 Forget button.
+- Skills: one card of rows that open a skill: the name in SemiBold, two
+  lines of its description, its pills and Pinned with a 12 pin. A skill:
+  its name in `text::XL` SemiBold, its description, its pills, Pin or
+  Unpin and Archive or Restore (Raised), then Versions, the newest first:
+  the change and who made it in Medium, its time and the first 8 of its
+  hash in mono, and the Active pill or Roll back (Raised); a version with
+  the content of the active one shows neither.
+- Routines: a paused daemon puts a box on `warning_soft` over the list
+  that says no routine runs, with Resume. Each routine is its own card
+  padded 12: the name in `text::TITLE` Medium beside its state, then, in
+  `text::SM` `text_muted`, the kind of its schedule and its fields, the next
+  run on the user's clock (Today, Tomorrow, or the day), and the end of the
+  last run. A run that waits for an approval adds its pill and "Open the
+  conversation". The actions are Pause or Resume and Run now (Raised), and
+  Delete (Danger), which a dialog confirms (5.9).
+- Approval rules: Built in lists the daemon's refusals, each with a 14
+  lock, in `text::SM` `text_secondary`, and no control. Rules of this bot
+  lists each rule's kind pill, its command in mono, and a 24 delete button.
+  Add a rule is a field and the Raised buttons Always refuse and Always
+  allow.
+- Switches: Daily limit is a row with a 96 field (`layout::PANEL_NUMBER_FIELD`);
+  Crow Bot may start is a row per origin with a switch at its trailing
+  edge; Goals holds the verification reminder.
+- Switch: a track 32 by 18 (`size::SWITCH_WIDTH`, `size::SWITCH_HEIGHT`),
+  a full radius, with a 14 knob 1 inside its edge. Off: `control_active`
+  with a `border_strong` edge and the knob in `text_muted` on the leading
+  side. On: `accent` and the knob in `on_accent` on the trailing side. It
+  sits in a 1 px ring that turns `border_focus` on keyboard focus. Its
+  accessible name is the row's title and its state. While the daemon is
+  away it is faded and inert.
+- Usage today: a row per origin that started or was refused a turn: the
+  origin in Medium, the turns at the trailing edge, then the tokens and
+  costs the agents reported, or "Tokens unknown" when none reported any.
+  The card sits under "By origin"; the note under it names the day the
+  daemon counted, in the computer's time zone.
+- A waiting approval whose command the daemon read adds, under its
+  buttons, "For this bot, every time it runs" and the command in mono,
+  then Always refuse this command and, only where an allow rule would
+  answer the request, Always allow this command (Raised). An opaque or cut
+  request offers neither.
+
+### 5.15 Application icon (`identity.rs`, files in `resources/linux`)
 
 The desktop shows Crow Bot by one icon: in the dock, the overview, and the
 application grid. It is a mascot (5.12), so the product and its bots read as

@@ -992,10 +992,32 @@ async fn a_routine_that_needs_an_approval_waits_and_skips_its_next_occurrence() 
         client.bot(bot_id).await.state,
         crowbot_protocol::BotState::Waiting
     );
+    // The list of routines says which one waits for a person (US-045).
+    assert!(self::routine(&mut client, bot_id, routine.id).await.waiting);
     daemon.set_clock(t0 + 2 * HOUR);
     until_runs(&daemon, routine.id, |runs| runs == ["running", "skipped"]);
     let snapshot = client.open(routine.conversation_id).await;
     assert_eq!(snapshot.pending_approvals.len(), 1);
+    // Answered, it no longer waits, and every client is told.
+    let approval = snapshot.pending_approvals[0].clone();
+    client
+        .send(ClientMessage::ResolveApproval {
+            conversation_id: routine.conversation_id,
+            approval_id: approval,
+            decision: crowbot_protocol::ApprovalDecision::Declined,
+        })
+        .await;
+    client
+        .until(|message| match message {
+            ServerMessage::RoutineChanged(changed)
+                if changed.id == routine.id && !changed.waiting =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(!self::routine(&mut client, bot_id, routine.id).await.waiting);
 }
 
 #[tokio::test]

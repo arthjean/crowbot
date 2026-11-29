@@ -116,6 +116,7 @@ fn routine_row(row: &Row<'_>) -> rusqlite::Result<(RoutineRow, String, String, O
         last_run: None,
         incident: None,
         created_at_ms: row.get(15)?,
+        waiting: false,
     };
     Ok((
         RoutineRow {
