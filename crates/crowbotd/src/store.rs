@@ -1264,6 +1264,7 @@ fn kind(event: &Event) -> &'static str {
         Event::GoalEnded { .. } => "goal_ended",
         Event::GoalPaused { .. } => "goal_paused",
         Event::GoalResumed => "goal_resumed",
+        Event::Unsupported(_) => "unsupported",
     }
 }
 

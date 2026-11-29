@@ -1845,3 +1845,115 @@ fn a_conversation_shows_the_answers_of_floors_rules_and_failed_saves(cx: &mut Te
         assert!(!shown(cx, named("allow", card)));
     }
 }
+
+/// A snapshot as the daemon writes it on the wire, read by the decoder the
+/// connection uses, with its events given as raw JSON: some of them hold
+/// what this client cannot read.
+fn wire_snapshot(events: serde_json::Value) -> ServerMessage {
+    let mut message =
+        serde_json::to_value(ServerMessage::ConversationOpened(ended(Vec::new()))).unwrap();
+    message["data"]["events"] = events;
+    let line = serde_json::to_vec(&message).unwrap();
+    crowbot_protocol::decode(&line).unwrap()
+}
+
+/// The pattern of US-043 of the harness PRD: a message the daemon started
+/// names its origin, its note opens under it, and what this client cannot
+/// read opens as rows that say so.
+#[gpui::test]
+fn a_noted_message_an_unknown_reason_and_an_unknown_event_open_and_say_what_they_are(
+    cx: &mut TestAppContext,
+) {
+    use crowbot_protocol::{TurnOrigin, UnsupportedEvent};
+
+    use crate::transcript::{Approval, Notice};
+
+    let timed = |id: i64, event: serde_json::Value| serde_json::json!({ "id": id, "at_ms": NOON + id * 1_000, "event": event });
+    let message = wire_snapshot(serde_json::json!([
+        timed(
+            1,
+            serde_json::json!({
+                "type": "user_text",
+                "data": { "text": "check the logs", "note": "Your memory changed.", "origin": "routine" }
+            })
+        ),
+        timed(
+            2,
+            serde_json::json!({ "type": "weather_changed", "data": { "sky": "grey" } })
+        ),
+        timed(
+            3,
+            serde_json::json!({
+                "type": "approval_resolved",
+                "data": {
+                    "id": "a1", "tool_call_id": "t1", "title": "Write notes.txt",
+                    "decision": "declined", "reason": "asked_twice"
+                }
+            })
+        ),
+        timed(
+            4,
+            serde_json::json!({ "type": "turn_ended", "data": "completed" })
+        ),
+    ]));
+    let ServerMessage::ConversationOpened(snapshot) = &message else {
+        panic!("not a snapshot: {message:?}");
+    };
+    assert_eq!(
+        snapshot.events[1].event,
+        Event::Unsupported(UnsupportedEvent {
+            kind: "weather_changed".to_owned()
+        })
+    );
+
+    let (workspace, daemon, cx) = open(cx);
+    let mut daemon = daemon;
+    daemon.connect(vec![summary(1, "Atlas", BotState::Idle)], cx);
+    daemon.sent();
+    daemon.tell(message, cx);
+    assert!(shown(cx, "transcript"));
+
+    let rows = rows(&workspace, cx);
+    let user = rows
+        .iter()
+        .find(|row| matches!(row.kind, RowKind::User { .. }))
+        .unwrap();
+    assert!(matches!(
+        &user.kind,
+        RowKind::User { origin: TurnOrigin::Routine, note: Some(note), .. }
+            if note == "Your memory changed."
+    ));
+    assert!(shown(cx, named("origin", user.key)));
+
+    // The note is closed under its message until it is opened.
+    assert!(shown(cx, named("note", user.key)));
+    assert!(!shown(cx, named("note-text", user.key)));
+    let bubble = bounds(cx, named("bubble", user.key));
+    assert!(bounds(cx, named("note", user.key)).top() >= bubble.bottom());
+    click(cx, named("note", user.key));
+    assert!(shown(cx, named("note-text", user.key)));
+    click(cx, named("note", user.key));
+    assert!(!shown(cx, named("note-text", user.key)));
+
+    let unsupported = rows
+        .iter()
+        .find(|row| {
+            matches!(
+                &row.kind,
+                RowKind::Notice(Notice::Unsupported { kind }) if kind == "weather_changed"
+            )
+        })
+        .unwrap();
+    assert!(shown(cx, named("notice", unsupported.key)));
+
+    let approval = rows
+        .iter()
+        .find(|row| matches!(row.kind, RowKind::Approval(_)))
+        .unwrap();
+    assert!(matches!(
+        &approval.kind,
+        RowKind::Approval(Approval { automatic: Some(ApprovalReason::Unsupported(name)), .. })
+            if name == "asked_twice"
+    ));
+    assert!(shown(cx, named("approval-outcome", approval.key)));
+}

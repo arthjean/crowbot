@@ -922,6 +922,93 @@ mod tests {
         greeted
     }
 
+    /// A daemon that greets the client, then writes `lines` as they are.
+    fn scripted_daemon(endpoint: Endpoint, lines: Vec<serde_json::Value>) {
+        let (ready, bound) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mut listener = transport::Listener::bind(&endpoint).unwrap();
+                ready.send(()).unwrap();
+                let (mut reader, mut writer) = listener.accept().await.unwrap();
+                reader.read::<ClientMessage>().await.unwrap();
+                let welcome = ServerMessage::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: "0.0.0".to_owned(),
+                };
+                writer.write(&welcome).await.unwrap();
+                for line in &lines {
+                    writer.write(line).await.unwrap();
+                }
+                // Hold the connection open until the client goes.
+                while let Ok(Some(_)) = reader.read::<ClientMessage>().await {}
+            });
+        });
+        bound.recv_timeout(PATIENCE).unwrap();
+    }
+
+    #[test]
+    fn an_event_and_a_reason_this_client_cannot_read_arrive_as_unsupported_and_keep_the_link() {
+        use crowbot_protocol::{ApprovalDecision, ApprovalReason, Event, UnsupportedEvent};
+
+        let scene = Scene::new();
+        let event = |event: serde_json::Value| {
+            serde_json::json!({
+                "type": "conversation_event",
+                "data": { "conversation_id": 3, "event": event, "at_ms": 1_000 }
+            })
+        };
+        scripted_daemon(
+            scene.endpoint.clone(),
+            vec![
+                event(serde_json::json!({ "type": "weather_changed", "data": { "sky": "grey" } })),
+                event(serde_json::json!({
+                    "type": "approval_resolved",
+                    "data": {
+                        "id": "a1", "tool_call_id": "t1", "title": null,
+                        "decision": "allowed", "reason": { "policy": { "id": 2 } }
+                    }
+                })),
+                event(serde_json::json!({ "type": "message_text", "data": "caw" })),
+            ],
+        );
+        let (_connection, mut events) = scene.client_with(None);
+        until_connected(&mut events);
+        let mut received = Vec::new();
+        let started = Instant::now();
+        while received.len() < 3 {
+            assert!(started.elapsed() < PATIENCE, "the events never came");
+            match events.try_recv() {
+                Ok(ConnectionEvent::Message(message)) => match *message {
+                    ServerMessage::ConversationEvent { event, .. } => received.push(event),
+                    other => panic!("unexpected message {other:?}"),
+                },
+                Ok(ConnectionEvent::Failed(reason)) => panic!("the link dropped: {reason}"),
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert_eq!(
+            received,
+            [
+                Event::Unsupported(UnsupportedEvent {
+                    kind: "weather_changed".to_owned()
+                }),
+                Event::ApprovalResolved {
+                    id: Some("a1".to_owned()),
+                    tool_call_id: "t1".to_owned(),
+                    title: None,
+                    decision: ApprovalDecision::Allowed,
+                    reason: Some(ApprovalReason::Unsupported("policy".to_owned())),
+                },
+                Event::MessageText("caw".to_owned()),
+            ]
+        );
+    }
+
     #[test]
     fn a_daemon_that_refuses_the_client_is_asked_again_only_on_request() {
         let scene = Scene::new();
@@ -1013,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn the_real_daemon_tells_a_client_of_a_later_version_which_version_it_speaks() {
+    fn the_real_daemon_tells_a_client_of_another_version_which_version_it_speaks() {
         daemon_binary();
         let mut scene = Scene::new();
         let (_first, mut first_events) = scene.client("first");
@@ -1024,19 +1111,24 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let answer = runtime.block_on(async move {
-            let (mut reader, mut writer) = transport::connect(&endpoint).await.unwrap();
-            let hello = ClientMessage::Hello {
-                protocol_version: PROTOCOL_VERSION + 1,
-            };
-            writer.write(&hello).await.unwrap();
-            reader.read::<ServerMessage>().await.unwrap()
-        });
-        match answer {
-            Some(ServerMessage::Incompatible {
-                protocol_version, ..
-            }) => assert_eq!(protocol_version, PROTOCOL_VERSION),
-            other => panic!("expected the versions, got {other:?}"),
+        // A client of a later version, and one built on the version before
+        // this one, which is what an older client says.
+        for client_protocol in [PROTOCOL_VERSION + 1, PROTOCOL_VERSION - 1] {
+            let endpoint = endpoint.clone();
+            let answer = runtime.block_on(async move {
+                let (mut reader, mut writer) = transport::connect(&endpoint).await.unwrap();
+                let hello = ClientMessage::Hello {
+                    protocol_version: client_protocol,
+                };
+                writer.write(&hello).await.unwrap();
+                reader.read::<ServerMessage>().await.unwrap()
+            });
+            match answer {
+                Some(ServerMessage::Incompatible {
+                    protocol_version, ..
+                }) => assert_eq!(protocol_version, PROTOCOL_VERSION),
+                other => panic!("expected the versions, got {other:?}"),
+            }
         }
         assert_eq!(scene.listening(&["first"]), 1);
     }

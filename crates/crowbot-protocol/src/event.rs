@@ -207,6 +207,43 @@ pub enum Event {
         #[serde(default)]
         left: Vec<LeftFile>,
     },
+    /// An event this build cannot read: a kind a later daemon added, or a
+    /// known kind whose content it no longer understands. No daemon writes
+    /// it; it lets a conversation open with the event shown as unsupported
+    /// instead of failing whole. It is tried only once every kind above
+    /// failed, and is written back as the kind it came with.
+    #[serde(untagged)]
+    Unsupported(UnsupportedEvent),
+}
+
+/// What is left of an event this build cannot read: its kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedEvent {
+    pub kind: String,
+}
+
+impl Serialize for UnsupportedEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Tagged<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+        }
+        Tagged { kind: &self.kind }.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UnsupportedEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// Any object with a `type` that is a string, whatever else it holds.
+        #[derive(Deserialize)]
+        struct Tagged {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let Tagged { kind } = Tagged::deserialize(deserializer)?;
+        Ok(Self { kind })
+    }
 }
 
 impl Event {
@@ -279,7 +316,7 @@ pub enum ApprovalDecision {
 }
 
 /// Why the daemon answered an approval request without a person.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalReason {
     /// The bot is on Full access.
@@ -299,6 +336,31 @@ pub enum ApprovalReason {
     NotRecorded,
     /// A review may use the daemon's tools only.
     ReviewSession,
+    /// A reason this build does not know, by the name a later daemon gave
+    /// it. No daemon writes it; it is tried only once every reason above
+    /// failed, and is written back as that name.
+    #[serde(untagged, deserialize_with = "unsupported_reason")]
+    Unsupported(String),
+}
+
+/// The name of a reason this build cannot read: a name alone, or the one
+/// key of a reason that carries data, as `{"rule":{"id":7}}` does.
+fn unsupported_reason<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Named {
+        Name(String),
+        WithData(std::collections::BTreeMap<String, serde::de::IgnoredAny>),
+    }
+    match Named::deserialize(deserializer)? {
+        Named::Name(name) => Ok(name),
+        Named::WithData(map) if map.len() == 1 => Ok(map.into_keys().next().unwrap_or_default()),
+        Named::WithData(_) => Err(serde::de::Error::custom(
+            "an approval reason is a name or an object with one key",
+        )),
+    }
 }
 
 /// What a daemon tool may change: nothing, state of the bot that the daemon
@@ -516,10 +578,81 @@ mod tests {
             ApprovalReason::DaemonTool,
         ] {
             assert_eq!(
-                serde_json::from_str::<ApprovalReason>(&wire(reason)).unwrap(),
+                serde_json::from_str::<ApprovalReason>(&wire(reason.clone())).unwrap(),
                 reason
             );
         }
+    }
+
+    #[test]
+    fn a_reason_of_a_later_daemon_is_read_by_its_name_and_written_back_as_it_came() {
+        let read = |wire: &str| serde_json::from_str::<ApprovalReason>(wire).unwrap();
+        assert_eq!(
+            read(r#""asked_twice""#),
+            ApprovalReason::Unsupported("asked_twice".to_owned())
+        );
+        assert_eq!(
+            read(r#"{"policy":{"id":3}}"#),
+            ApprovalReason::Unsupported("policy".to_owned())
+        );
+        assert_eq!(
+            serde_json::to_string(&ApprovalReason::Unsupported("asked_twice".to_owned())).unwrap(),
+            r#""asked_twice""#
+        );
+        // A known reason is never taken for an unknown one.
+        assert_eq!(read(r#""floor""#), ApprovalReason::Floor);
+        assert_eq!(read(r#"{"rule":{"id":7}}"#), ApprovalReason::Rule { id: 7 });
+        assert!(serde_json::from_str::<ApprovalReason>(r#"{"a":1,"b":2}"#).is_err());
+        assert!(serde_json::from_str::<ApprovalReason>("7").is_err());
+
+        let resolved = r#"{"type":"approval_resolved","data":{"id":"a1","tool_call_id":"t1","title":"Write","decision":"declined","reason":"asked_twice"}}"#;
+        let event = serde_json::from_str::<Event>(resolved).unwrap();
+        assert_eq!(
+            event,
+            Event::ApprovalResolved {
+                id: Some("a1".to_owned()),
+                tool_call_id: "t1".to_owned(),
+                title: Some("Write".to_owned()),
+                decision: ApprovalDecision::Declined,
+                reason: Some(ApprovalReason::Unsupported("asked_twice".to_owned())),
+            }
+        );
+        assert_eq!(serde_json::to_string(&event).unwrap(), resolved);
+    }
+
+    #[test]
+    fn an_event_this_build_cannot_read_keeps_its_kind_and_nothing_known_falls_to_it() {
+        let read = |wire: &str| serde_json::from_str::<Event>(wire).unwrap();
+        let unsupported = |kind: &str| {
+            Event::Unsupported(UnsupportedEvent {
+                kind: kind.to_owned(),
+            })
+        };
+        assert_eq!(
+            read(r#"{"type":"weather_changed","data":{"sky":"grey"}}"#),
+            unsupported("weather_changed")
+        );
+        assert_eq!(
+            read(r#"{"type":"weather_cleared"}"#),
+            unsupported("weather_cleared")
+        );
+        // A known kind whose content this build no longer reads.
+        assert_eq!(
+            read(r#"{"type":"turn_ended","data":"ran_out_of_sky"}"#),
+            unsupported("turn_ended")
+        );
+        assert_eq!(
+            serde_json::to_string(&unsupported("weather_changed")).unwrap(),
+            r#"{"type":"weather_changed"}"#
+        );
+        assert_eq!(read(r#"{"type":"goal_resumed"}"#), Event::GoalResumed);
+        assert_eq!(
+            read(r#"{"type":"message_text","data":"caw"}"#),
+            Event::MessageText("caw".to_owned())
+        );
+        // Text that is not an event at all is still refused.
+        assert!(serde_json::from_str::<Event>(r#"{"data":"caw"}"#).is_err());
+        assert!(serde_json::from_str::<Event>(r#""caw""#).is_err());
     }
 
     #[test]

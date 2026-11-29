@@ -45,7 +45,7 @@ pub struct Standing {
 }
 
 /// What the daemon does with a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Allow(ApprovalReason),
     Decline(ApprovalReason),

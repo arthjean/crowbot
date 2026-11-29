@@ -6,7 +6,7 @@ use crowbot_protocol::{
     ConversationSnapshot, Event, FailureCause, GoalCheckOutcome, GoalEnd, GoalPause, Interruption,
     LeftFile, MemoryAuthor, MemoryChange, RoutineChangeKind, RoutinePause, SkillAuthor,
     SkillChange, TimedEvent, ToolEffect, ToolKind, ToolStatus, TurnEnd, TurnOrigin, TurnRefusal,
-    UserMessage,
+    UnsupportedEvent, UserMessage,
 };
 
 pub const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -175,6 +175,10 @@ pub enum Notice {
     },
     /// A person resumed the paused goal.
     GoalResumed,
+    /// An event this client cannot read, by its kind.
+    Unsupported {
+        kind: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -533,6 +537,10 @@ impl Transcript {
         }
     }
 
+    /// The rows of one event: the one place where each kind of event gets
+    /// its row. A new kind of event adds its arm here (the match is
+    /// exhaustive, so the build fails until it does), and one this client
+    /// cannot read comes as `Event::Unsupported` and gets a row that says so.
     fn build(&mut self, seq: i64, timed: TimedEvent) -> usize {
         let at_ms = timed.at_ms;
         let end = self.rows.len();
@@ -669,7 +677,7 @@ impl Transcript {
                 if let Some(id) = &id {
                     self.waiting.remove(id);
                 }
-                if let Some(index) = self.settle_approval(id.as_deref(), state, reason) {
+                if let Some(index) = self.settle_approval(id.as_deref(), state, reason.clone()) {
                     return index;
                 }
                 match reason {
@@ -875,6 +883,11 @@ impl Transcript {
                 self.notice(seq, at_ms, Notice::GoalPaused { cause, turns })
             }
             Event::GoalResumed => self.notice(seq, at_ms, Notice::GoalResumed),
+            // A later daemon's event, or one whose content this client no
+            // longer reads: the conversation still opens, and the row says so.
+            Event::Unsupported(UnsupportedEvent { kind }) => {
+                self.notice(seq, at_ms, Notice::Unsupported { kind })
+            }
             Event::CheckpointRestored {
                 turn_event_id,
                 restored,
@@ -1702,9 +1715,9 @@ pub mod tests {
                 ApprovalState::Declined,
             ),
         ] {
-            let transcript = timeline(vec![user("go"), answered(decision, reason)]);
+            let transcript = timeline(vec![user("go"), answered(decision, reason.clone())]);
             assert_eq!(approval(&transcript, 2).state, state);
-            assert_eq!(approval(&transcript, 2).automatic, Some(reason));
+            assert_eq!(approval(&transcript, 2).automatic, Some(reason.clone()));
         }
     }
 

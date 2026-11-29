@@ -136,6 +136,7 @@ struct Tail {
     texts: HashMap<i64, RowText>,
     toggled_steps: HashSet<i64>,
     shown_outputs: HashSet<(i64, usize)>,
+    opened_notes: HashSet<i64>,
     step_lists: HashMap<i64, ScrollHandle>,
     loading_older: bool,
     older_error: Option<SharedString>,
@@ -152,6 +153,8 @@ struct OpenConversation {
     texts: HashMap<i64, RowText>,
     toggled_steps: HashSet<i64>,
     shown_outputs: HashSet<(i64, usize)>,
+    /// The messages whose note from the daemon is open.
+    opened_notes: HashSet<i64>,
     step_lists: HashMap<i64, ScrollHandle>,
     answering: HashSet<String>,
     new_messages: usize,
@@ -178,6 +181,7 @@ impl OpenConversation {
         std::mem::swap(&mut self.texts, &mut tail.texts);
         std::mem::swap(&mut self.toggled_steps, &mut tail.toggled_steps);
         std::mem::swap(&mut self.shown_outputs, &mut tail.shown_outputs);
+        std::mem::swap(&mut self.opened_notes, &mut tail.opened_notes);
         std::mem::swap(&mut self.step_lists, &mut tail.step_lists);
         std::mem::swap(&mut self.loading_older, &mut tail.loading_older);
         std::mem::swap(&mut self.older_error, &mut tail.older_error);
@@ -915,6 +919,7 @@ impl Workspace {
                     texts: HashMap::new(),
                     toggled_steps: HashSet::new(),
                     shown_outputs: HashSet::new(),
+                    opened_notes: HashSet::new(),
                     step_lists: HashMap::new(),
                     answering: HashSet::new(),
                     new_messages: 0,
@@ -1029,6 +1034,7 @@ impl Workspace {
                         texts: HashMap::new(),
                         toggled_steps: HashSet::new(),
                         shown_outputs: HashSet::new(),
+                        opened_notes: HashSet::new(),
                         step_lists: HashMap::new(),
                         loading_older: false,
                         older_error: None,
@@ -1645,6 +1651,16 @@ impl Workspace {
         if let Some(open) = self.open.as_mut() {
             if !open.toggled_steps.remove(&key) {
                 open.toggled_steps.insert(key);
+            }
+            open.list.remeasure();
+            cx.notify();
+        }
+    }
+
+    fn toggle_note(&mut self, key: i64, cx: &mut Context<Self>) {
+        if let Some(open) = self.open.as_mut() {
+            if !open.opened_notes.remove(&key) {
+                open.opened_notes.insert(key);
             }
             open.list.remeasure();
             cx.notify();

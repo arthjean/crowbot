@@ -32,7 +32,7 @@ pub use endpoint::{Endpoint, SOCKET_PATH_LIMIT};
 pub use event::{
     APPROVAL_TARGET_BYTES, ApprovalClosure, ApprovalDecision, ApprovalReason, Cost, Event,
     FailureCause, Interruption, TOOL_INPUT_BYTES, TOOL_OUTPUT_BYTES, ToolEffect, ToolKind,
-    ToolStatus, TurnEnd, TurnOrigin, TurnUsage, UserMessage, cut_text,
+    ToolStatus, TurnEnd, TurnOrigin, TurnUsage, UnsupportedEvent, UserMessage, cut_text,
 };
 pub use folders::Folders;
 pub use goal::{Goal, GoalCheckOutcome, GoalEnd, GoalPause, GoalState};

@@ -18,7 +18,7 @@ use crate::assets::Icon;
 use crate::markdown::{self, Actions, Block, Document};
 use crate::reveal::Reveal;
 use crate::theme::{
-    Theme, duration, font, icon as icon_size, layout, opacity, radius, size, space, text,
+    Theme, control, duration, font, icon as icon_size, layout, opacity, radius, size, space, text,
 };
 use crate::transcript::{Approval, ApprovalState, Notice, Row, RowKind, Status, local_day};
 use crate::ui::{self, ButtonKind};
@@ -225,6 +225,9 @@ pub(super) fn notice_text(notice: &Notice) -> String {
         Notice::GoalResumed => {
             "You resumed the goal. The bot works toward it again, with its count of turns at zero."
                 .to_owned()
+        }
+        Notice::Unsupported { kind } => {
+            format!("This version of Crow Bot does not support this event ({kind}).")
         }
     }
 }
@@ -656,6 +659,75 @@ impl Workspace {
             )
     }
 
+    /// The note the daemon put before a message: a disclosure under the
+    /// bubble, closed until a person opens it.
+    fn render_note(
+        &self,
+        open: &OpenConversation,
+        key: i64,
+        note: &str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let shown = open.opened_notes.contains(&key);
+        let (hover, focus) = (theme.hover, theme.border_focus);
+        let toggle = div()
+            .id("note")
+            .debug_selector(move || format!("note-{key}"))
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(if shown {
+                "Hide the note from Crow Bot"
+            } else {
+                "Show the note from Crow Bot"
+            })
+            .h(control::XS)
+            .px(space::S1)
+            .flex()
+            .items_center()
+            .gap(space::S1_5)
+            .rounded(radius::SM)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .focus_visible(move |style| style.border_color(focus))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_note(key, cx)))
+            .text_size(text::SM.size)
+            .line_height(text::SM.leading)
+            .text_color(theme.text_muted)
+            .child(ui::icon(
+                if shown {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                icon_size::XS,
+                theme.text_muted,
+            ))
+            .child("Note from Crow Bot");
+        div()
+            .max_w(layout::BUBBLE_MAX_WIDTH)
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(space::S1)
+            .child(toggle)
+            .children(shown.then(|| {
+                div()
+                    .debug_selector(move || format!("note-text-{key}"))
+                    .w_full()
+                    .border_l(size::QUOTE_BAR)
+                    .border_color(theme.border_focus)
+                    .pl(space::S3)
+                    .text_size(text::SM.size)
+                    .line_height(text::SM.leading)
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(note.to_owned()))
+            }))
+    }
+
     fn render_message_row(
         &self,
         index: usize,
@@ -710,7 +782,7 @@ impl Workspace {
                     .child(text);
                 return column(key, layout::ROW_GAP, last, note);
             }
-            RowKind::User { origin, .. } => {
+            RowKind::User { origin, note, .. } => {
                 let bubble = self
                     .message_text(key, &blocks, theme.text, theme, cx)
                     .debug_selector(move || format!("bubble-{key}"))
@@ -727,25 +799,32 @@ impl Workspace {
                     .gap(space::S2)
                     .child(self.message_actions(row, theme, cx))
                     .child(bubble);
-                // A turn the daemon started says so above its message.
-                let Some(label) = origin_label(*origin) else {
+                // A turn the daemon started says so above its message, and
+                // what the daemon told the session first sits under it,
+                // closed until it is opened.
+                let label = origin_label(*origin);
+                if label.is_none() && note.is_none() {
                     return column(key, top, last, line);
-                };
-                let started = div()
+                }
+                let message = div()
                     .flex()
                     .flex_col()
                     .items_end()
                     .gap(space::S1)
-                    .child(
+                    .children(label.map(|label| {
                         div()
                             .debug_selector(move || format!("origin-{key}"))
                             .text_size(text::SM.size)
                             .line_height(text::SM.leading)
                             .text_color(theme.text_muted)
-                            .child(label),
-                    )
-                    .child(line);
-                return column(key, top, last, started);
+                            .child(label)
+                    }))
+                    .child(line)
+                    .children(
+                        note.as_ref()
+                            .map(|note| self.render_note(open, key, note, theme, cx)),
+                    );
+                return column(key, top, last, message);
             }
             RowKind::Answer { .. } => {
                 let ghost = blocks
@@ -860,14 +939,15 @@ impl Workspace {
                 .unwrap_or_else(|| "Use a tool".to_owned()),
         );
         let waiting = approval.state == ApprovalState::Waiting;
-        let outcome = approval_outcome(approval.state, approval.automatic).map(|(label, tone)| {
-            let color = match tone {
-                Tone::Allowed => theme.success_text,
-                Tone::Denied => theme.danger_text,
-                Tone::Closed => theme.text_muted,
-            };
-            (label, color)
-        });
+        let outcome =
+            approval_outcome(approval.state, approval.automatic.as_ref()).map(|(label, tone)| {
+                let color = match tone {
+                    Tone::Allowed => theme.success_text,
+                    Tone::Denied => theme.danger_text,
+                    Tone::Closed => theme.text_muted,
+                };
+                (label, color)
+            });
         let target = approval
             .target
             .as_ref()
@@ -1134,13 +1214,19 @@ enum Tone {
 }
 
 /// The line that says how an approval ended, and who ended it when the
-/// daemon did.
+/// daemon did. A reason this client does not know is shown by its name.
 fn approval_outcome(
     state: ApprovalState,
-    automatic: Option<ApprovalReason>,
-) -> Option<(&'static str, Tone)> {
-    Some(match (state, automatic) {
+    automatic: Option<&ApprovalReason>,
+) -> Option<(SharedString, Tone)> {
+    let (label, tone) = match (state, automatic) {
         (ApprovalState::Waiting, _) => return None,
+        (ApprovalState::Allowed, Some(ApprovalReason::Unsupported(name))) => {
+            return Some((format!("Allowed by Crow Bot: {name}").into(), Tone::Allowed));
+        }
+        (ApprovalState::Declined, Some(ApprovalReason::Unsupported(name))) => {
+            return Some((format!("Denied by Crow Bot: {name}").into(), Tone::Denied));
+        }
         (ApprovalState::Allowed, Some(ApprovalReason::PermissionLevel)) => {
             ("Allowed by Full access", Tone::Allowed)
         }
@@ -1169,7 +1255,8 @@ fn approval_outcome(
         (ApprovalState::Declined, _) => ("Denied", Tone::Denied),
         (ApprovalState::Cancelled, _) => ("Cancelled", Tone::Closed),
         (ApprovalState::Expired, _) => ("Not answered", Tone::Closed),
-    })
+    };
+    Some((label.into(), tone))
 }
 
 #[cfg(test)]
@@ -1403,22 +1490,38 @@ mod tests {
 
     #[test]
     fn an_answer_of_a_rule_a_floor_or_a_failed_save_names_who_gave_it() {
-        let outcome = |state, reason| approval_outcome(state, Some(reason));
+        let outcome = |state, reason: ApprovalReason| {
+            approval_outcome(state, Some(&reason)).map(|(label, tone)| (label.to_string(), tone))
+        };
+        let expected = |label: &str, tone| Some((label.to_owned(), tone));
         assert_eq!(
             outcome(ApprovalState::Declined, ApprovalReason::Floor),
-            Some(("Denied: Crow Bot never allows this", Tone::Denied))
+            expected("Denied: Crow Bot never allows this", Tone::Denied)
         );
         assert_eq!(
             outcome(ApprovalState::Declined, ApprovalReason::Rule { id: 4 }),
-            Some(("Denied by a rule of this bot", Tone::Denied))
+            expected("Denied by a rule of this bot", Tone::Denied)
         );
         assert_eq!(
             outcome(ApprovalState::Allowed, ApprovalReason::Rule { id: 4 }),
-            Some(("Allowed by a rule of this bot", Tone::Allowed))
+            expected("Allowed by a rule of this bot", Tone::Allowed)
         );
         assert_eq!(
             outcome(ApprovalState::Declined, ApprovalReason::NotRecorded),
-            Some(("Denied: the answer could not be saved", Tone::Denied))
+            expected("Denied: the answer could not be saved", Tone::Denied)
+        );
+        let unknown = || ApprovalReason::Unsupported("asked_twice".to_owned());
+        assert_eq!(
+            outcome(ApprovalState::Declined, unknown()),
+            expected("Denied by Crow Bot: asked_twice", Tone::Denied)
+        );
+        assert_eq!(
+            outcome(ApprovalState::Allowed, unknown()),
+            expected("Allowed by Crow Bot: asked_twice", Tone::Allowed)
+        );
+        assert_eq!(
+            outcome(ApprovalState::Cancelled, unknown()),
+            expected("Cancelled", Tone::Closed)
         );
         assert_eq!(approval_outcome(ApprovalState::Waiting, None), None);
     }

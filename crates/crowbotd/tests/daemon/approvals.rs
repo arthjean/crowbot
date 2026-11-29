@@ -66,7 +66,7 @@ fn resolutions(events: &[Event]) -> Vec<(ApprovalDecision, Option<ApprovalReason
         .filter_map(|event| match event {
             Event::ApprovalResolved {
                 decision, reason, ..
-            } => Some((*decision, *reason)),
+            } => Some((*decision, reason.clone())),
             _ => None,
         })
         .collect()
