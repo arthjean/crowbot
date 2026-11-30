@@ -6,7 +6,7 @@ use crowbot_protocol::{
     ConversationSummary, Event, MascotShape, PermissionLevel, ServerMessage, TurnEnd,
 };
 
-use crate::support::{self, Client, Daemon, user_texts};
+use crate::support::{self, Client, Daemon, NO_SKILL_SECTION, user_texts};
 
 const QUIET: Duration = Duration::from_millis(500);
 
@@ -464,7 +464,9 @@ async fn instructions_reach_the_agent_as_the_system_prompt_of_the_session() {
     client.open(conversation).await;
     let config = client.ask(conversation, "config").await;
     assert!(
-        config.starts_with("system=[Always answer in French.] preface=[]"),
+        config.starts_with(&format!(
+            "system=[Always answer in French.\n\n{NO_SKILL_SECTION}] preface=[]"
+        )),
         "{config}"
     );
 }
@@ -480,7 +482,9 @@ async fn an_agent_that_takes_no_system_prompt_reads_the_instructions_first_in_th
     client.open(conversation).await;
     let first = client.ask(conversation, "config").await;
     assert!(
-        first.starts_with("system=[] preface=[Always answer in French.]"),
+        first.starts_with(&format!(
+            "system=[] preface=[Always answer in French.\n\n{NO_SKILL_SECTION}]"
+        )),
         "{first}"
     );
     // Only the first prompt of the session carries them.
@@ -530,7 +534,10 @@ async fn changed_instructions_or_model_start_a_new_provider_session_and_keep_the
     assert_ne!(second, first);
     assert!(second.ends_with("resumed=false"), "{second}");
     let config = client.ask(conversation, "config").await;
-    assert!(config.starts_with("system=[Second rule.]"), "{config}");
+    assert!(
+        config.starts_with(&format!("system=[Second rule.\n\n{NO_SKILL_SECTION}]")),
+        "{config}"
+    );
     assert!(config.contains("model=fast"), "{config}");
 
     client
@@ -549,7 +556,10 @@ async fn changed_instructions_or_model_start_a_new_provider_session_and_keep_the
     assert_ne!(third, second);
     assert!(third.ends_with("resumed=false"), "{third}");
     let config = client.ask(conversation, "config").await;
-    assert!(config.starts_with("system=[Second rule.]"), "{config}");
+    assert!(
+        config.starts_with(&format!("system=[Second rule.\n\n{NO_SKILL_SECTION}]")),
+        "{config}"
+    );
     assert!(config.contains("model=smart"), "{config}");
 
     // The conversation holds every turn, whatever the provider session.

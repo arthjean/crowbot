@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::digest::sha256_hex;
-use crate::prompt::{Section, SectionState, Sections};
+use crate::prompt::{Audience, Section, SectionState, Sections};
 use crate::tools::{
     ALL_KINDS, Applied, Mutation, Registry, SessionKind, Tool, ToolContext, ToolFuture, TurnPermit,
     effect,
@@ -23,6 +23,13 @@ pub fn folder() -> Option<PathBuf> {
     std::env::var_os(VARIABLE)
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
+}
+
+/// Whether a test asks that sessions run without the daemon's tools, as a
+/// session does whose endpoint cannot be made: the folder holds the file
+/// `refuse-endpoints`. Read each time a session's endpoint opens.
+pub fn refuses_endpoints() -> bool {
+    folder().is_some_and(|folder| folder.join("refuse-endpoints").exists())
 }
 
 pub fn add_tools(registry: &mut Registry, folder: &Path) {
@@ -63,7 +70,7 @@ impl Section for FileSection {
         self.rank
     }
 
-    fn current(&self, _bot_id: i64) -> Option<SectionState> {
+    fn current(&self, _bot_id: i64, _audience: &Audience) -> Option<SectionState> {
         let text = std::fs::read_to_string(&self.file).ok()?;
         Some(SectionState {
             version: sha256_hex(text.as_bytes()),

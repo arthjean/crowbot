@@ -25,7 +25,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use self::format::Version;
-use crate::prompt::{Section, SectionState, Sections};
+use crate::prompt::{Audience, Section, SectionState, Sections};
 use crate::store::{Expected, SharedStore, SkillPlan, SkillRow, SkillUse, SkillWriter, StoreError};
 use crate::tools::{
     ALL_KINDS, Applied, Mutation, Registry, SessionKind, Tool, ToolContext, ToolFuture, TurnPermit,
@@ -183,6 +183,15 @@ pub fn index_description(description: &str) -> String {
 /// The opening of the index, which tells the agent when to load a skill.
 const INDEX_INSTRUCTION: &str = "Before you act on a task, read the skills below. When one matches the task, even in part, load it with the tool skill_view first and follow it. When a skill you loaded was wrong or missed a step, correct it with skill_manage against the version skill_view gave. When you finish a task that took several steps and no skill covers it, write one with skill_manage.";
 
+/// The section of a bot that has no skill yet, for a session that can write
+/// one: a skill written anywhere but with skill_manage is lost (the daemon
+/// empties the provider homes before each start).
+const NO_SKILL_SECTION: &str = "## Skills\nYou have no skill yet. A skill is a procedure you can follow again: when you finish a task that took several steps and could come back, write one with skill_manage. A skill lasts only when written with skill_manage: a skill file written in a folder of your provider is deleted before your next session.";
+
+/// The version of the section while the bot has no skill, which no change
+/// of the log takes.
+const NO_SKILL_VERSION: &str = "none";
+
 /// The skills index of a bot's system prompt.
 struct SkillsSection(Arc<Library>);
 
@@ -211,11 +220,16 @@ impl Section for SkillsSection {
     }
 
     /// The version is the last change of what the index shows, so that the
-    /// note names a skill created or archived during a session once.
-    fn current(&self, bot_id: i64) -> Option<SectionState> {
+    /// note names a skill created or archived during a session once. A bot
+    /// with no skill gets the section only in a session that can call
+    /// skill_manage, which it tells how to write the first one.
+    fn current(&self, bot_id: i64, audience: &Audience) -> Option<SectionState> {
         let skills = self.0.indexed(bot_id).ok()?;
         if skills.is_empty() {
-            return None;
+            return audience.offers(SkillManage::KINDS).then(|| SectionState {
+                version: NO_SKILL_VERSION.to_owned(),
+                text: NO_SKILL_SECTION.to_owned(),
+            });
         }
         let version = self
             .0
@@ -231,10 +245,15 @@ impl Section for SkillsSection {
         })
     }
 
-    fn difference(&self, bot_id: i64, seen: Option<&str>, _now: Option<&SectionState>) -> String {
+    fn difference(&self, bot_id: i64, seen: Option<&str>, now: Option<&SectionState>) -> String {
         let Some(seen) = seen.and_then(|seen| seen.parse::<i64>().ok()) else {
             // The session started with no skill: every skill is new to it.
             let skills = self.0.indexed(bot_id).unwrap_or_default();
+            if skills.is_empty() {
+                // No skill to name: the section, if this session gets one,
+                // tells how to write the first.
+                return now.map(|now| now.text.clone()).unwrap_or_default();
+            }
             return format!(
                 "Your skills changed. {INDEX_INSTRUCTION}\n{}",
                 Self::lines(&skills).join("\n")
@@ -775,7 +794,7 @@ impl Tool for SkillManage {
     type Input = SkillManageInput;
     type Effect = effect::BotState;
     const NAME: &'static str = "skill_manage";
-    const DESCRIPTION: &'static str = "Creates, corrects, or archives your skills in one call: every operation applies, or none does. A skill is how you did a task, written for the next time: a SKILL.md with a front matter (`name`, the skill's name, and `description`, one sentence that says when to use it, between two `---` lines) and then the steps, and files under references, templates, scripts, or assets. Facts about the user or the project belong in memory, not in a skill. Each change of a skill you did not create in this call names the version skill_view gave; a skill that changed since is refused, and you read it again. A skill the scan finds dangerous is written only once a person allows it. Archiving keeps every version; a pinned skill is archived by a person only.";
+    const DESCRIPTION: &'static str = "Creates, corrects, or archives your skills in one call: every operation applies, or none does. skill_manage is the only place your skills are kept: a skill file written anywhere else is not one of your skills. A skill is how you did a task, written for the next time: a SKILL.md with a front matter (`name`, the skill's name, and `description`, one sentence that says when to use it, between two `---` lines) and then the steps, and files under references, templates, scripts, or assets. Facts about the user or the project belong in memory, not in a skill. Each change of a skill you did not create in this call names the version skill_view gave; a skill that changed since is refused, and you read it again. A skill the scan finds dangerous is written only once a person allows it. Archiving keeps every version; a pinned skill is archived by a person only.";
     const KINDS: &'static [SessionKind] = &[
         SessionKind::Conversation,
         SessionKind::Routine,

@@ -13,7 +13,14 @@ use crowbot_protocol::{
 };
 use serde_json::json;
 
-use crate::support::{self, Client, Daemon};
+use crate::support::{self, Client, Daemon, NO_SKILL_SECTION};
+
+/// The sentence of the `skill_manage` description that keeps skills in the
+/// daemon (US-004).
+const ONLY_PLACE: &str = "skill_manage is the only place your skills are kept: a skill file written anywhere else is not one of your skills.";
+
+/// The instruction that opens the index of a bot with skills.
+const INDEX_INSTRUCTION: &str = "Before you act on a task, read the skills below. When one matches the task, even in part, load it with the tool skill_view first and follow it. When a skill you loaded was wrong or missed a step, correct it with skill_manage against the version skill_view gave. When you finish a task that took several steps and no skill covers it, write one with skill_manage.";
 
 async fn bot(client: &mut Client, name: &str) -> (i64, i64) {
     let bot = client.new_bot(name).await;
@@ -165,14 +172,97 @@ fn read_only(path: &Path) -> bool {
 }
 
 #[tokio::test]
+async fn a_new_bot_is_told_to_write_its_skills_with_skill_manage() {
+    let daemon = Daemon::start_with_system_prompt();
+    let mut client = daemon.client().await;
+    let (bot_id, first) = bot(&mut client, "Builder").await;
+
+    // A bot with no skill gets the section in a conversation's session, and
+    // the description of skill_manage keeps skills in the daemon.
+    let config = client.ask(first, "config").await;
+    let system = system_of(&config);
+    assert!(system.contains(NO_SKILL_SECTION), "{system}");
+    assert_eq!(system.matches("## Skills").count(), 1, "{system}");
+    let listed = client.ask(first, "mcp tools/list").await;
+    let answer: serde_json::Value = serde_json::from_str(
+        listed
+            .split_once("answer=")
+            .map(|(_, json)| json)
+            .unwrap_or_else(|| panic!("no answer in {listed}")),
+    )
+    .unwrap_or_else(|error| panic!("{error}: {listed}"));
+    let description = answer["result"]["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|tool| tool["name"] == "skill_manage"))
+        .and_then(|tool| tool["description"].as_str())
+        .unwrap_or_else(|| panic!("no skill_manage in {listed}"))
+        .to_owned();
+    assert!(description.contains(ONLY_PLACE), "{description}");
+
+    // Its first skill, written during the session, is named in the next
+    // note once, and in no note after.
+    let created = manage(
+        &mut client,
+        first,
+        json!([{ "op": "create", "name": "release", "content": document("release", "Tags and publishes a release of the project.", "1. Run make release.") }]),
+    )
+    .await;
+    assert!(created.contains("failed=false"), "{created}");
+    client.ask(first, "hello").await;
+    let note = last_note(&support::events(&client.open(first).await)).unwrap_or_default();
+    assert_eq!(
+        note.lines()
+            .filter(|line| line.contains("release"))
+            .collect::<Vec<_>>(),
+        vec!["- release: Tags and publishes a release of the project."],
+        "{note}"
+    );
+    client.ask(first, "again").await;
+    let note = last_note(&support::events(&client.open(first).await)).unwrap_or_default();
+    assert!(!note.contains("release"), "{note}");
+
+    // A new session of a bot with one skill holds the instruction and the
+    // skill's line, and no longer the section of a bot with no skill.
+    let second = another_conversation(&mut client, bot_id).await;
+    let config = client.ask(second, "config").await;
+    let system = system_of(&config);
+    assert!(
+        system.contains(&format!(
+            "## Skills\n{INDEX_INSTRUCTION}\n- release: Tags and publishes a release of the project."
+        )),
+        "{system}"
+    );
+    assert!(!system.contains("You have no skill yet."), "{system}");
+}
+
+#[tokio::test]
+async fn a_session_without_the_daemons_tools_gets_no_skills_section() {
+    let daemon = Daemon::start_with_system_prompt();
+    let mut client = daemon.client().await;
+    // Sessions that start now cannot open their endpoint (`test_harness.rs`).
+    std::fs::write(daemon.harness_file("refuse-endpoints"), "").unwrap();
+    let (bot_id, conversation) = bot(&mut client, "Plain").await;
+    let config = client.ask(conversation, "config").await;
+    assert!(!config.contains("## Skills"), "{config}");
+    let servers = client.ask(conversation, "mcpconfig").await;
+    assert!(!servers.contains("crowbot"), "{servers}");
+
+    // The same bot, in a session that reaches the tools, gets the section.
+    std::fs::remove_file(daemon.harness_file("refuse-endpoints")).unwrap();
+    let second = another_conversation(&mut client, bot_id).await;
+    let config = client.ask(second, "config").await;
+    assert!(system_of(&config).contains(NO_SKILL_SECTION), "{config}");
+}
+
+#[tokio::test]
 async fn a_skill_is_created_indexed_loaded_corrected_and_rolled_back() {
     let daemon = Daemon::start_with_system_prompt();
     let mut client = daemon.client().await;
     let (bot_id, first) = bot(&mut client, "Builder").await;
 
-    // A bot with no skill has no skills section.
+    // A bot with no skill is told how to write its first one.
     let config = client.ask(first, "config").await;
-    assert!(!system_of(&config).contains("## Skills"), "{config}");
+    assert!(system_of(&config).contains(NO_SKILL_SECTION), "{config}");
 
     let description =
         "Deploys the web application to the production cluster and checks every service.";

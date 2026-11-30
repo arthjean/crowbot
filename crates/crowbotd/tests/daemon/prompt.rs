@@ -6,7 +6,7 @@
 
 use crowbot_protocol::{BotDraft, Event, UserMessage};
 
-use crate::support::{self, Daemon};
+use crate::support::{self, Daemon, NO_SKILL_SECTION};
 
 fn write_sections(daemon: &Daemon, a: &str, b: &str) {
     std::fs::write(daemon.harness_file("section-a.txt"), a).unwrap();
@@ -59,7 +59,9 @@ async fn the_instructions_come_first_and_the_sections_follow_by_rank() {
     client.open(conversation).await;
     let config = client.ask(conversation, "config").await;
     assert!(
-        config.starts_with("system=[Be brief.\n\nAlpha section.\n\nBeta section.] preface=[]"),
+        config.starts_with(&format!(
+            "system=[Be brief.\n\nAlpha section.\n\n{NO_SKILL_SECTION}\n\nBeta section.] preface=[]"
+        )),
         "{config}"
     );
     // The versions the session saw are stored with it.
@@ -80,7 +82,9 @@ async fn an_agent_with_no_system_prompt_reads_the_sections_after_the_instruction
     client.open(conversation).await;
     let first = client.ask(conversation, "config").await;
     assert!(
-        first.starts_with("system=[] preface=[Be brief.\n\nAlpha.\n\nBeta.]"),
+        first.starts_with(&format!(
+            "system=[] preface=[Be brief.\n\nAlpha.\n\n{NO_SKILL_SECTION}\n\nBeta.]"
+        )),
         "{first}"
     );
     let second = client.ask(conversation, "config").await;
@@ -103,7 +107,9 @@ async fn a_changed_section_travels_in_one_note_and_keeps_the_session() {
     // The system prompt stays the one the session opened with, and the note
     // comes before the person's text.
     assert!(
-        config.starts_with("system=[Be brief.\n\nAlpha one.\n\nBeta one.] preface=["),
+        config.starts_with(&format!(
+            "system=[Be brief.\n\nAlpha one.\n\n{NO_SKILL_SECTION}\n\nBeta one.] preface=["
+        )),
         "{config}"
     );
     let preface = config

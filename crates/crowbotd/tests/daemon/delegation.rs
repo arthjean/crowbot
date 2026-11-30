@@ -15,7 +15,7 @@ use crowbot_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::support::{Client, Daemon};
+use crate::support::{Client, Daemon, NO_SKILL_SECTION};
 
 #[allow(dead_code)]
 #[path = "../../src/delegation/limits.rs"]
@@ -428,6 +428,21 @@ async fn a_child_lists_no_delegate_schedule_or_memory_and_cannot_delegate() {
         "{refused}"
     );
     assert_eq!(client.conversations(bot_id).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_child_of_a_bot_with_no_skill_gets_no_skills_section() {
+    let daemon = Daemon::start_with_system_prompt();
+    let mut client = daemon.client().await;
+    let (bot_id, parent) = bot(&mut client, "Ada").await;
+    limit(&mut client, bot_id, Some(50)).await;
+    // The parent's session, of kind `Conversation`, has the section.
+    let config = client.ask(parent, "config").await;
+    assert!(config.contains(NO_SKILL_SECTION), "{config}");
+    delegate(&mut client, parent, json!({ "task": "config" })).await;
+    let reported = until_result(&mut client, parent).await;
+    assert!(reported.contains("system=["), "{reported}");
+    assert!(!reported.contains("## Skills"), "{reported}");
 }
 
 #[tokio::test]

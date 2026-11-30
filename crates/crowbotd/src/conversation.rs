@@ -23,7 +23,7 @@ use crate::goals::{self, CheckEnd, Edits, GOAL_TURN_LIMIT};
 use crate::guard::{self, BUDGET_SUMMARY, INACTIVITY_LIMIT, Progress, RETRY_DELAYS};
 use crate::handoff::{self, HANDOFF_CHARACTERS};
 use crate::mcp::{SessionEndpoint, ToolSignal};
-use crate::prompt::Sections;
+use crate::prompt::{Audience, Sections};
 use crate::provider::acp::{
     self, AgentEvent, ApprovalAnswer, SessionCommand, SessionConfig, SessionFailure,
 };
@@ -329,6 +329,8 @@ struct Session {
     /// The versions of the system prompt's sections the session has seen:
     /// at its start, then in each note since.
     sections: BTreeMap<String, String>,
+    /// Who the sections are written for, fixed when the session starts.
+    audience: Audience,
     /// The daemon's tools for this session. Dropped with the session.
     _endpoint: Option<SessionEndpoint>,
     /// The provider's id of the session, once the agent started it.
@@ -440,7 +442,13 @@ struct Plan {
     moved_from: Option<String>,
     system_prompt: String,
     sections: BTreeMap<String, String>,
+    audience: Audience,
     note: Option<String>,
+    /// The generation the session runs under, and the endpoint of its
+    /// tools, opened first so that the system prompt names only the tools
+    /// the session reaches.
+    generation: u64,
+    endpoint: Option<SessionEndpoint>,
 }
 
 /// Waits until the turn is stopped. A stop that comes before the provider
@@ -1625,10 +1633,12 @@ impl Actor {
             // A context that shrank was compacted: the sections it may have
             // lost come again in this note.
             let renew = std::mem::take(&mut session.compacted);
-            let (note, seen) = self
-                .daemon
-                .sections()
-                .note(self.bot_id, &session.sections, renew);
+            let (note, seen) = self.daemon.sections().note(
+                self.bot_id,
+                &session.audience,
+                &session.sections,
+                renew,
+            );
             return Ok(Delivery::Live { note, seen });
         }
         let provider = bot.bot.provider.clone();
@@ -1726,13 +1736,21 @@ impl Actor {
         for (name, message) in self.daemon.skills().project(self.bot_id) {
             self.emit(Event::SkillUnavailable { name, message });
         }
-        let snapshot = self.daemon.sections().snapshot(self.bot_id);
+        self.generation += 1;
+        let generation = self.generation;
+        let endpoint = self.open_endpoint(generation);
+        let audience = Audience {
+            kind: self.session_kind(),
+            tools: endpoint.is_some(),
+        };
+        let snapshot = self.daemon.sections().snapshot(self.bot_id, &audience);
         let system_prompt = Sections::system_prompt(&bot.instructions, &snapshot);
         let (note, sections) = match &resumed {
-            Some(session) => self
-                .daemon
-                .sections()
-                .note(self.bot_id, &session.sections, false),
+            Some(session) => {
+                self.daemon
+                    .sections()
+                    .note(self.bot_id, &audience, &session.sections, false)
+            }
             None => (None, snapshot.versions),
         };
         Ok(Plan {
@@ -1742,7 +1760,10 @@ impl Actor {
             moved_from,
             system_prompt,
             sections,
+            audience,
             note,
+            generation,
+            endpoint,
         })
     }
 
@@ -1770,7 +1791,10 @@ impl Actor {
             moved_from,
             system_prompt,
             sections,
+            audience,
             note,
+            generation,
+            endpoint,
         } = plan;
         self.recorder.save().map_err(|error| error.to_string())?;
         let handoff = match &moved_from {
@@ -1792,9 +1816,6 @@ impl Actor {
         let resume = resumed.map(|session| session.session_id);
         let settings = bot.clone();
 
-        self.generation += 1;
-        let generation = self.generation;
-        let endpoint = self.open_endpoint(generation);
         let mcp = endpoint.as_ref().map(SessionEndpoint::command);
         let tools = self.daemon.tools().clone();
         let (commands, mut command_receiver) = mpsc::unbounded_channel();
@@ -1849,11 +1870,25 @@ impl Actor {
             commands,
             task: task.abort_handle(),
             sections,
+            audience,
             _endpoint: endpoint,
             provider_session_id: None,
             context_used: None,
             compacted: false,
         })
+    }
+
+    /// What the conversation's sessions are for, which sets their tools.
+    fn session_kind(&self) -> SessionKind {
+        if self.review.is_some() {
+            SessionKind::Review
+        } else if self.routine.is_some() {
+            SessionKind::Routine
+        } else if self.delegated {
+            SessionKind::Delegated
+        } else {
+            SessionKind::Conversation
+        }
     }
 
     /// The endpoint the session's bridge reaches the daemon's tools through.
@@ -1871,15 +1906,7 @@ impl Actor {
         let context = ToolContext {
             bot_id: self.bot_id,
             conversation_id: self.id,
-            kind: if self.review.is_some() {
-                SessionKind::Review
-            } else if self.routine.is_some() {
-                SessionKind::Routine
-            } else if self.delegated {
-                SessionKind::Delegated
-            } else {
-                SessionKind::Conversation
-            },
+            kind: self.session_kind(),
             outputs: Outputs::default(),
             uses: self.uses.clone(),
         };

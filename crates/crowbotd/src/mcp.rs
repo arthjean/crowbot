@@ -95,6 +95,12 @@ impl SessionEndpoint {
         gate: TurnGate,
         signals: mpsc::UnboundedSender<ToolSignal>,
     ) -> std::io::Result<Self> {
+        #[cfg(debug_assertions)]
+        if crate::test_harness::refuses_endpoints() {
+            return Err(std::io::Error::other(
+                "the test harness refuses session endpoints",
+            ));
+        }
         let endpoint = session_endpoint();
         let mut listener = Listener::bind(&endpoint)?;
         let ended = Arc::new(AtomicBool::new(false));

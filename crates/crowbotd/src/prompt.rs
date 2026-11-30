@@ -7,6 +7,24 @@
 
 use std::collections::BTreeMap;
 
+use crate::tools::SessionKind;
+
+/// Who a section is written for: the kind of the session, and whether the
+/// session reaches the daemon's tools. A section may name a tool only to a
+/// session that can call it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Audience {
+    pub kind: SessionKind,
+    pub tools: bool,
+}
+
+impl Audience {
+    /// Whether the session can call a tool offered to `kinds`.
+    pub fn offers(&self, kinds: &[SessionKind]) -> bool {
+        self.tools && kinds.contains(&self.kind)
+    }
+}
+
 /// A section as it stands now: a version that changes with its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionState {
@@ -20,8 +38,10 @@ pub trait Section: Send + Sync {
     fn id(&self) -> &'static str;
     /// Where it stands in the prompt: lower ranks come first.
     fn rank(&self) -> u32;
-    /// The section for a bot, or `None` when the bot has nothing in it.
-    fn current(&self, bot_id: i64) -> Option<SectionState>;
+    /// The section for a bot, as a session of `audience` reads it, or
+    /// `None` when it has nothing for that session. A session keeps one
+    /// audience for its whole life.
+    fn current(&self, bot_id: i64, audience: &Audience) -> Option<SectionState>;
     /// What changed since the version `seen`, for the note.
     fn difference(&self, bot_id: i64, seen: Option<&str>, now: Option<&SectionState>) -> String;
     /// Whether the section is sent again, whole, once the agent compacted
@@ -76,10 +96,10 @@ impl Sections {
         self.sections.insert(at, Box::new(section));
     }
 
-    pub fn snapshot(&self, bot_id: i64) -> Snapshot {
+    pub fn snapshot(&self, bot_id: i64, audience: &Audience) -> Snapshot {
         let mut snapshot = Snapshot::default();
         for section in &self.sections {
-            if let Some(state) = section.current(bot_id) {
+            if let Some(state) = section.current(bot_id, audience) {
                 snapshot
                     .versions
                     .insert(section.id().to_owned(), state.version);
@@ -101,10 +121,12 @@ impl Sections {
     /// The note of what changed since the versions `seen`, and the versions
     /// the session has seen once it reads the note. No change, no note.
     /// With `renew`, the agent compacted its context: each section that
-    /// renews comes again whole, before what changed in it.
+    /// renews comes again whole, before what changed in it. A difference
+    /// with nothing to tell adds nothing to the note.
     pub fn note(
         &self,
         bot_id: i64,
+        audience: &Audience,
         seen: &BTreeMap<String, String>,
         renew: bool,
     ) -> (Option<String>, BTreeMap<String, String>) {
@@ -112,7 +134,7 @@ impl Sections {
         let mut parts = Vec::new();
         for section in &self.sections {
             let id = section.id();
-            let state = section.current(bot_id);
+            let state = section.current(bot_id, audience);
             let before = seen.get(id).map(String::as_str);
             if let Some(state) = &state {
                 now.insert(id.to_owned(), state.version.clone());
@@ -121,7 +143,10 @@ impl Sections {
                 }
             }
             if before != state.as_ref().map(|state| state.version.as_str()) {
-                parts.push(section.difference(bot_id, before, state.as_ref()));
+                let difference = section.difference(bot_id, before, state.as_ref());
+                if !difference.trim().is_empty() {
+                    parts.push(difference);
+                }
             }
         }
         if parts.is_empty() {
@@ -156,7 +181,7 @@ mod tests {
             self.rank
         }
 
-        fn current(&self, _bot_id: i64) -> Option<SectionState> {
+        fn current(&self, _bot_id: i64, _audience: &Audience) -> Option<SectionState> {
             let text = self.text.lock().unwrap().clone()?;
             Some(SectionState {
                 version: format!("v-{text}"),
@@ -171,6 +196,11 @@ mod tests {
             }
         }
     }
+
+    const CONVERSATION: Audience = Audience {
+        kind: SessionKind::Conversation,
+        tools: true,
+    };
 
     fn section(id: &'static str, rank: u32, text: &str) -> (Fixed, Arc<Mutex<Option<String>>>) {
         let text = Arc::new(Mutex::new(Some(text.to_owned())));
@@ -191,7 +221,7 @@ mod tests {
         let (early, _) = section("memory", 10, "Core memory");
         sections.register(late);
         sections.register(early);
-        let snapshot = sections.snapshot(1);
+        let snapshot = sections.snapshot(1, &CONVERSATION);
         assert_eq!(
             Sections::system_prompt("Be brief.", &snapshot),
             "Be brief.\n\nCore memory\n\nSkills index"
@@ -210,19 +240,19 @@ mod tests {
         let (skills, skills_text) = section("skills", 20, "index");
         sections.register(memory);
         sections.register(skills);
-        let seen = sections.snapshot(1).versions;
-        let (none, same) = sections.note(1, &seen, false);
+        let seen = sections.snapshot(1, &CONVERSATION).versions;
+        let (none, same) = sections.note(1, &CONVERSATION, &seen, false);
         assert_eq!(none, None);
         assert_eq!(same, seen);
         *memory_text.lock().unwrap() = Some("two".to_owned());
         *skills_text.lock().unwrap() = None;
-        let (note, now) = sections.note(1, &seen, false);
+        let (note, now) = sections.note(1, &CONVERSATION, &seen, false);
         let note = note.unwrap();
         assert!(note.starts_with(NOTE_HEAD), "{note}");
         assert!(note.contains("memory is now: two"), "{note}");
         assert!(note.contains("skills is gone"), "{note}");
         assert_eq!(now.get("memory").map(String::as_str), Some("v-two"));
         assert!(!now.contains_key("skills"));
-        assert_eq!(sections.note(1, &now, false).0, None);
+        assert_eq!(sections.note(1, &CONVERSATION, &now, false).0, None);
     }
 }

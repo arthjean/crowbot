@@ -17,6 +17,11 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// data folder whose runtimes and sign-ins they use.
 pub const REAL_PROVIDERS: &str = "CROWBOT_REAL_PROVIDERS";
 
+/// The skills section of a bot with no skill, which every session of kind
+/// `Conversation` that reaches the daemon's tools is given (US-004 of
+/// `tasks/prd-crow-bot-hermes-parity.md`), word for word.
+pub const NO_SKILL_SECTION: &str = "## Skills\nYou have no skill yet. A skill is a procedure you can follow again: when you finish a task that took several steps and could come back, write one with skill_manage. A skill lasts only when written with skill_manage: a skill file written in a folder of your provider is deleted before your next session.";
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 fn unique(prefix: &str) -> String {

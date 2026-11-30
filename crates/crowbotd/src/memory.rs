@@ -13,7 +13,7 @@ use crowbot_protocol::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::prompt::{Section, SectionState, Sections};
+use crate::prompt::{Audience, Section, SectionState, Sections};
 use crate::scan;
 use crate::store::{MemoryWriter, OperationResult, SharedStore, StoreError};
 use crate::tools::{
@@ -139,7 +139,7 @@ impl Section for MemorySection {
 
     /// The version is the last change of the scope, any entry, core or not,
     /// so that the note names an entry added during a session once.
-    fn current(&self, bot_id: i64) -> Option<SectionState> {
+    fn current(&self, bot_id: i64, _audience: &Audience) -> Option<SectionState> {
         let version = self
             .store
             .with(|store| store.memory_version(bot_id, self.scope))
