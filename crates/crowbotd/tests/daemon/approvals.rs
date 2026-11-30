@@ -808,8 +808,14 @@ enum Outcome {
     Waited,
 }
 
+// Read by the tests of the floors of the home folder and of lists, which
+// run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code))]
 const FLOOR: (ApprovalDecision, Option<ApprovalReason>) =
     (ApprovalDecision::Declined, Some(ApprovalReason::Floor));
+// Read by the tests of the floors of the home folder and of lists, which
+// run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code))]
 const LEVEL: (ApprovalDecision, Option<ApprovalReason>) = (
     ApprovalDecision::Allowed,
     Some(ApprovalReason::PermissionLevel),
@@ -851,10 +857,16 @@ async fn expect_all(client: &mut Client, conversation_id: i64, cases: &[(String,
     }
 }
 
+// Read by the tests of the floors of the home folder and of lists, which
+// run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn floor(prompt: impl Into<String>) -> (String, Outcome) {
     (prompt.into(), Outcome::Answered(vec![FLOOR]))
 }
 
+// Read by the tests of the floors of the home folder and of lists, which
+// run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn allowed(prompt: impl Into<String>) -> (String, Outcome) {
     (prompt.into(), Outcome::Answered(vec![LEVEL]))
 }
@@ -1053,6 +1065,9 @@ async fn full_access_refuses_an_edit_of_a_credential_or_of_the_daemon() {
     }
 }
 
+// Read by the tests of the floors of the home folder and of lists, which
+// run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn built_in(client: &mut Client, bot_id: i64) -> Vec<String> {
     client
         .send(ClientMessage::ListApprovalRules { bot_id })

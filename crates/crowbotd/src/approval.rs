@@ -430,7 +430,13 @@ mod tests {
                 Some(&full),
                 &floors
             ),
-            Answer::Allow(ApprovalReason::PermissionLevel)
+            // On Windows a list is one opaque text (decision PD2), which
+            // names `rm`.
+            if cfg!(windows) {
+                Answer::Wait
+            } else {
+                Answer::Allow(ApprovalReason::PermissionLevel)
+            }
         );
         let ask = Standing {
             level: PermissionLevel::AskFirst,
@@ -551,9 +557,14 @@ mod tests {
         // Each command of a list meets the refuse rules (US-005 of
         // `tasks/prd-crow-bot-hermes-parity.md`); an opaque one that names
         // the program of a refuse rule waits.
+        // On Windows a list is one opaque text (decision PD2).
         assert_eq!(
             answer(&command("cd x && git push", None), &full),
-            Answer::Decline(ApprovalReason::Rule { id: 4 })
+            if cfg!(windows) {
+                Answer::Wait
+            } else {
+                Answer::Decline(ApprovalReason::Rule { id: 4 })
+            }
         );
         assert_eq!(
             answer(&command("(cd x && git push)", None), &full),
