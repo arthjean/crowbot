@@ -926,51 +926,7 @@ async fn real_providers_call_a_daemon_tool_through_the_bridge() {
             })
             .await;
     }
-    // Grok wants its sign-in named before each session, which the daemon
-    // does once a sign-in it started ended well: with the sign-in its home
-    // holds, that one ends at once.
-    client
-        .send(ClientMessage::CheckProvider {
-            provider: "grok".to_owned(),
-        })
-        .await;
-    while let Some(message) = client.next_within(Duration::from_secs(120)).await {
-        if let ServerMessage::ProviderChanged(status) = message
-            && status.id == "grok"
-            && !status.checking
-            && status.state != crowbot_protocol::ProviderState::Unknown
-        {
-            println!("grok checked: {:?}", status.state);
-            break;
-        }
-    }
-    client
-        .send(ClientMessage::SignIn {
-            provider: "grok".to_owned(),
-            method: None,
-        })
-        .await;
-    let mut started = false;
-    while let Some(message) = client.next_within(Duration::from_secs(120)).await {
-        if let ServerMessage::ProviderChanged(status) = &message
-            && status.id == "grok"
-        {
-            println!(
-                "grok: {:?} signing_in={} checking={} page={}",
-                status.state,
-                status.signing_in,
-                status.checking,
-                status.sign_in_url.is_some()
-            );
-            started |= status.signing_in;
-            if started && !status.signing_in && !status.checking {
-                break;
-            }
-        } else if let ServerMessage::Error { message } = &message {
-            println!("grok: the sign-in was refused: {message}");
-            break;
-        }
-    }
+    support::sign_in_real_grok(&mut client).await;
     let mut ran = Vec::new();
     let only = std::env::var("CROWBOT_REAL_PROVIDER").ok();
     for provider in ["claude", "codex", "grok"] {

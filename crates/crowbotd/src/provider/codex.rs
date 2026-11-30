@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::provider::acp::{AgentProfile, CommandFolder};
+use crate::provider::skill_roots::toml_string;
 
 pub const PROVIDER: &str = "codex";
 
@@ -11,9 +12,29 @@ const SESSION_MODE: &str = "read-only";
 
 /// What Codex reads from its home. It trusts no folder: the `.codex` config
 /// of a bot's folder applies only to a folder this file marks as trusted.
+/// It keeps no memory of its own, loads none of the skills it bundles, and
+/// turns off every skill file of the folders it reads skills from
+/// (`skill_roots::codex_roots`): a bot's skills come from the daemon only.
 /// The daemon writes the file again before each start, so a bot that edits
 /// it changes nothing for the next session or for another bot.
-const CONFIG: &str = "# Written by Crow Bot before each start. Changes here do not last.\n";
+pub fn config(skill_files: &[PathBuf]) -> String {
+    let mut config = String::from(
+        "# Written by Crow Bot before each start. Changes here do not last.\n\n\
+         [memories]\n\
+         generate_memories = false\n\
+         use_memories = false\n\n\
+         [skills.bundled]\n\
+         enabled = false\n",
+    );
+    // A path TOML cannot hold (not UTF-8) cannot be named: Codex compares
+    // the canonical path of each `SKILL.md`.
+    for path in skill_files.iter().filter_map(|path| path.to_str()) {
+        config.push_str("\n[[skills.config]]\npath = ");
+        config.push_str(&toml_string(path));
+        config.push_str("\nenabled = false\n");
+    }
+    config
+}
 
 /// What the home must not hold at a start: every layer Codex reads beside its
 /// config, which a bot could write to reach the next session or another bot.
@@ -47,7 +68,9 @@ const REMOVED: [&str; 15] = [
 /// commands, the hooks, the instructions, and the servers of the user's own
 /// Codex do not reach a bot, and what a bot writes there does not last. The
 /// user signs in to that home once, through the sign-in the agent offers.
-pub fn profile(home: &Path) -> AgentProfile {
+/// `skill_files` are the skills of other folders that Codex would load,
+/// which its config turns off.
+pub fn profile(home: &Path, skill_files: &[PathBuf]) -> AgentProfile {
     let home_text = home.to_string_lossy().into_owned();
     AgentProfile {
         name: "ChatGPT",
@@ -58,7 +81,7 @@ pub fn profile(home: &Path) -> AgentProfile {
         session_mode: Some(SESSION_MODE),
         hidden_sign_ins: &["api-key"],
         folders: vec![home.to_owned()],
-        files: vec![(home.join("config.toml"), CONFIG.to_owned())],
+        files: vec![(home.join("config.toml"), config(skill_files))],
         removed: REMOVED.iter().map(|path| home.join(path)).collect(),
         // No permission request of this provider names the folder of a
         // command (`docs/harness-providers.md`, A9).
@@ -146,18 +169,15 @@ mod tests {
     #[test]
     fn codex_runs_in_a_home_of_the_daemon_and_in_the_mode_that_asks() {
         let home = Path::new("/data/providers/codex/home");
-        let profile = profile(home);
+        let profile = profile(home, &[]);
         assert_eq!(
             profile.env.get("CODEX_HOME").map(String::as_str),
             Some(home.to_string_lossy().as_ref())
         );
         assert_eq!(profile.session_mode, Some("read-only"));
         assert_eq!(profile.folders, [home]);
-        assert_eq!(
-            profile.files,
-            [(home.join("config.toml"), CONFIG.to_owned())]
-        );
-        assert!(!CONFIG.contains("trust"));
+        assert_eq!(profile.files, [(home.join("config.toml"), config(&[]))]);
+        assert!(!config(&[]).contains("trust"));
         assert!(profile.removed.contains(&home.join("rules")));
         assert!(
             !profile
@@ -166,5 +186,45 @@ mod tests {
                 .any(|path| path.ends_with("auth.json"))
         );
         assert!(profile.hidden_sign_ins.contains(&"api-key"));
+    }
+
+    #[test]
+    fn the_config_turns_off_memories_bundled_skills_and_each_skill_file() {
+        let files = [
+            PathBuf::from("/home/someone/.agents/skills/one/SKILL.md"),
+            PathBuf::from("/bots/a \"quoted\" \\ folder\nnext/.agents/skills/two/SKILL.md"),
+        ];
+        let config = config(&files);
+        assert!(config.contains("[memories]\ngenerate_memories = false\nuse_memories = false\n"));
+        assert!(config.contains("[skills.bundled]\nenabled = false\n"));
+        assert_eq!(config.matches("[[skills.config]]").count(), 2);
+        assert!(
+            config.contains(
+                "path = \"/home/someone/.agents/skills/one/SKILL.md\"\nenabled = false\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_toml_reader_returns_each_path_unchanged() {
+        let files = [
+            PathBuf::from("/bots/a \"quoted\" folder/SKILL.md"),
+            PathBuf::from("/bots/a \\ backslash/SKILL.md"),
+            PathBuf::from("/bots/a\nnew line/SKILL.md"),
+            PathBuf::from("/bots/a\ttab \u{1} and é/SKILL.md"),
+        ];
+        let read: toml::Table = toml::from_str(&config(&files)).unwrap();
+        let entries = read["skills"]["config"].as_array().unwrap();
+        let paths: Vec<PathBuf> = entries
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry["enabled"].as_bool(), Some(false));
+                PathBuf::from(entry["path"].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(paths, files);
+        assert_eq!(read["skills"]["bundled"]["enabled"].as_bool(), Some(false));
+        assert_eq!(read["memories"]["generate_memories"].as_bool(), Some(false));
+        assert_eq!(read["memories"]["use_memories"].as_bool(), Some(false));
     }
 }

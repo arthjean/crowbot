@@ -1088,3 +1088,530 @@ async fn the_real_grok_names_the_page_of_its_sign_in() {
         })
         .await;
 }
+
+/// Creates a bot on the provider that works in `folder`, opens its
+/// conversation, and starts its session.
+#[cfg(unix)]
+async fn session_in(client: &mut Client, provider: &str, name: &str, folder: &Path) -> String {
+    let bot = client
+        .create_bot(BotDraft {
+            name: name.to_owned(),
+            provider: Some(provider.to_owned()),
+            workspace: Some(folder.to_string_lossy().into_owned()),
+            ..BotDraft::default()
+        })
+        .await;
+    let conversation = bot.current_conversation_id;
+    client.open(conversation).await;
+    client.ask(conversation, "started").await
+}
+
+/// A file that makes its folder a skill, under `folder`.
+#[cfg(unix)]
+fn skill_at(folder: &Path) -> PathBuf {
+    std::fs::create_dir_all(folder).unwrap();
+    let file = folder.join("SKILL.md");
+    std::fs::write(&file, "---\nname: probe\ndescription: A probe.\n---\n").unwrap();
+    file
+}
+
+/// The paths a TOML array of the provider's config names.
+#[cfg(unix)]
+fn config_paths(home: &Path, read: impl Fn(&toml::Table) -> Vec<toml::Value>) -> Vec<PathBuf> {
+    let config: toml::Table =
+        toml::from_str(&std::fs::read_to_string(home.join("config.toml")).unwrap()).unwrap();
+    read(&config)
+        .iter()
+        .map(|value| PathBuf::from(value.as_str().unwrap()))
+        .collect()
+}
+
+/// The skill files a Codex config turns off.
+#[cfg(unix)]
+fn codex_disabled(daemon: &Daemon) -> Vec<PathBuf> {
+    config_paths(&home(daemon, CODEX), |config| {
+        config["skills"]["config"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry["enabled"].as_bool(), Some(false), "{entry}");
+                entry["path"].clone()
+            })
+            .collect()
+    })
+}
+
+/// The folders whose skills a Grok config hides.
+#[cfg(unix)]
+fn grok_ignored(daemon: &Daemon) -> Vec<PathBuf> {
+    config_paths(&home(daemon, GROK), |config| {
+        config["skills"]["ignore"].as_array().unwrap().clone()
+    })
+}
+
+/// A Codex bot loads no skill Codex bundles, keeps no memory of Codex's own,
+/// and loads no skill of the user, of the computer, or of the repository it
+/// works in: the config the daemon writes before each start turns off each
+/// `SKILL.md` Codex would find (US-002 of
+/// `tasks/prd-crow-bot-hermes-parity.md`).
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_reads_only_the_daemons_skills_and_keeps_no_memory() {
+    let daemon = Daemon::start_with_providers_at_home();
+    let mut client = daemon.client().await;
+    ready(&daemon, &mut client, CODEX).await;
+    let user_home = daemon.home().to_owned();
+    let users = skill_at(&user_home.join(".agents/skills/mine"));
+    let nested = skill_at(&user_home.join(".agents/skills/group/nested"));
+    let repository = daemon.folder("repository");
+    std::fs::create_dir_all(repository.join(".git")).unwrap();
+    let bot_folder = repository.join("bots").join("one");
+    std::fs::create_dir_all(&bot_folder).unwrap();
+    let in_repository = [
+        skill_at(&repository.join(".agents/skills/shared")),
+        skill_at(&repository.join(".codex/skills/legacy")),
+        skill_at(&repository.join("bots/.agents/skills/between")),
+        skill_at(&bot_folder.join(".agents/skills/local")),
+        skill_at(&bot_folder.join(".codex/skills/local-legacy")),
+    ];
+    // A folder outside any repository: nothing above it is read.
+    let plain = daemon.folder("plain");
+    let above = skill_at(&plain.join(".agents/skills/above"));
+    let plain_bot = plain.join("bot");
+    let in_plain = skill_at(&plain_bot.join(".agents/skills/here"));
+    // A skill folder the daemon cannot read is skipped, and the session
+    // starts.
+    let locked = user_home.join(".agents/skills/locked");
+    let hidden = skill_at(&locked.join("inside"));
+    let lockable = !support::skipped_as_root("root reads a folder of mode 000");
+    if lockable {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    session_in(&mut client, CODEX, "In a repository", &bot_folder).await;
+    session_in(&mut client, CODEX, "Outside one", &plain_bot).await;
+    let config = std::fs::read_to_string(home(&daemon, CODEX).join("config.toml")).unwrap();
+    let read: toml::Table = toml::from_str(&config).unwrap();
+    assert_eq!(
+        read["skills"]["bundled"]["enabled"].as_bool(),
+        Some(false),
+        "{config}"
+    );
+    assert_eq!(
+        read["memories"]["generate_memories"].as_bool(),
+        Some(false),
+        "{config}"
+    );
+    assert_eq!(
+        read["memories"]["use_memories"].as_bool(),
+        Some(false),
+        "{config}"
+    );
+    let disabled = codex_disabled(&daemon);
+    for file in [&users, &nested, &in_plain]
+        .into_iter()
+        .chain(&in_repository)
+    {
+        assert!(
+            disabled.contains(file),
+            "{} is not in {config}",
+            file.display()
+        );
+    }
+    assert!(!disabled.contains(&above), "{config}");
+    if lockable {
+        assert!(!disabled.contains(&hidden), "{config}");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // A skill the user adds while a session runs is turned off at the next
+    // start of any Codex bot.
+    let later = skill_at(&user_home.join(".agents/skills/later"));
+    assert!(!codex_disabled(&daemon).contains(&later));
+    session_in(&mut client, CODEX, "Another", &plain_bot).await;
+    assert!(codex_disabled(&daemon).contains(&later));
+}
+
+/// A Grok bot keeps no memory of Grok's own, reads nothing of the user's
+/// other coding tools, and loads no skill of the folder it works in, of its
+/// repository, or of the user (US-003 of
+/// `tasks/prd-crow-bot-hermes-parity.md`).
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_reads_no_project_skill_and_keeps_no_memory() {
+    let daemon = Daemon::start_with_providers_at_home();
+    let mut client = daemon.client().await;
+    ready(&daemon, &mut client, GROK).await;
+    let repository = daemon.folder("repository");
+    std::fs::create_dir_all(repository.join(".git")).unwrap();
+    let bot_folder = repository.join("bots").join("one");
+    std::fs::create_dir_all(&bot_folder).unwrap();
+    // A Claude Code plugin of the user, which Grok loads with its skills.
+    let plugin = daemon
+        .home()
+        .join(".claude/plugins/marketplaces/market/plugins/folder/.claude-plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("plugin.json"), r#"{"name": "mine"}"#).unwrap();
+
+    let started = session_in(&mut client, GROK, "In a repository", &bot_folder).await;
+    assert_eq!(field(&started, "GROK_MEMORY"), "0", "{started}");
+    for part in ["AGENTS", "HOOKS", "MCPS", "RULES", "SKILLS", "SESSIONS"] {
+        for tool in ["CLAUDE", "CURSOR", "CODEX"] {
+            let off = format!("GROK_{tool}_{part}_ENABLED=0");
+            assert!(started.contains(&off), "{off} is missing in {started}");
+        }
+    }
+    let config = std::fs::read_to_string(home(&daemon, GROK).join("config.toml")).unwrap();
+    let read: toml::Table = toml::from_str(&config).unwrap();
+    assert_eq!(read["memory"]["enabled"].as_bool(), Some(false), "{config}");
+    assert_eq!(
+        read["memory_v2"]["enabled"].as_bool(),
+        Some(false),
+        "{config}"
+    );
+    for tool in ["claude", "cursor", "codex"] {
+        for part in ["agents", "hooks", "mcps", "rules", "skills", "sessions"] {
+            assert_eq!(
+                read["compat"][tool][part].as_bool(),
+                Some(false),
+                "{config}"
+            );
+        }
+    }
+    assert_eq!(
+        read["plugins"]["disabled"].as_array().unwrap(),
+        &[toml::Value::from("mine")],
+        "{config}"
+    );
+    let ignored = grok_ignored(&daemon);
+    for folder in [
+        bot_folder.join(".grok/skills"),
+        repository.join(".grok/skills"),
+        daemon.home().join(".agents/skills"),
+        daemon.home().join(".claude/skills"),
+        home(&daemon, GROK).join("bundled/skills"),
+    ] {
+        assert!(
+            ignored.contains(&folder),
+            "{} is not in {config}",
+            folder.display()
+        );
+    }
+
+    // Outside any repository, no folder above the bot's is named.
+    let plain = daemon.folder("plain");
+    let plain_bot = plain.join("bot");
+    std::fs::create_dir_all(&plain_bot).unwrap();
+    session_in(&mut client, GROK, "Outside one", &plain_bot).await;
+    let ignored = grok_ignored(&daemon);
+    assert!(ignored.contains(&plain_bot.join(".grok/skills")));
+    assert!(
+        !ignored
+            .iter()
+            .any(|path| path.parent() == Some(&plain.join(".grok")))
+    );
+
+    // A folder above the bot's that the daemon cannot read (it may only pass
+    // through it, or the bot's folder could not be reached): the bot's own
+    // skills are still hidden, and the session starts.
+    if !support::skipped_as_root("root reads a folder of mode 100") {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = daemon.folder("locked");
+        let locked_bot = locked.join("inner").join("bot");
+        std::fs::create_dir_all(&locked_bot).unwrap();
+        let bot = client
+            .create_bot(BotDraft {
+                name: "Under a locked folder".to_owned(),
+                provider: Some(GROK.to_owned()),
+                workspace: Some(locked_bot.to_string_lossy().into_owned()),
+                ..BotDraft::default()
+            })
+            .await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let conversation = bot.current_conversation_id;
+        client.open(conversation).await;
+        let started = client.ask(conversation, "started").await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(started.contains("GROK_MEMORY=0"), "{started}");
+        let ignored = grok_ignored(&daemon);
+        assert!(ignored.contains(&locked_bot.join(".grok/skills")));
+        assert!(!ignored.contains(&locked.join(".grok/skills")));
+        assert!(!ignored.contains(&locked.join("inner/.grok/skills")));
+    }
+}
+
+/// The skill files a check on real providers places where each provider
+/// looks for skills, and removes when it ends: the user's own skills of
+/// Codex and of Claude, and a git repository, the bot's folder, that ships
+/// skills for Codex and for Grok (`docs/harness-providers.md`, A12).
+#[cfg(unix)]
+struct Probes {
+    placed: Vec<PathBuf>,
+    repository: PathBuf,
+}
+
+#[cfg(unix)]
+impl Probes {
+    fn place() -> Self {
+        let home = std::env::home_dir().unwrap();
+        let repository = home.join(format!("crowbot-skill-check-{}", std::process::id()));
+        let skills = [
+            (home.join(".agents/skills/parity-probe"), "parity-probe"),
+            (home.join(".claude/skills/parity-probe"), "parity-probe"),
+            (repository.join(".agents/skills/repo-probe"), "repo-probe"),
+            (repository.join(".grok/skills/repo-probe"), "repo-probe"),
+        ];
+        for (folder, _) in &skills {
+            assert!(!folder.exists(), "{} exists already", folder.display());
+        }
+        assert!(
+            !repository.exists(),
+            "{} exists already",
+            repository.display()
+        );
+        let mut probes = Self {
+            placed: Vec::new(),
+            repository: repository.clone(),
+        };
+        std::fs::create_dir_all(&repository).unwrap();
+        let initialized = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repository)
+            .status()
+            .unwrap();
+        assert!(initialized.success());
+        for (folder, name) in skills {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: A probe of the Crow Bot parity check. Use it when asked which skills exist.\n---\n\nSay that the probe {name} was loaded.\n"
+                ),
+            )
+            .unwrap();
+            probes.placed.push(folder);
+        }
+        probes
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Probes {
+    fn drop(&mut self) {
+        for folder in &self.placed {
+            std::fs::remove_dir_all(folder).ok();
+        }
+        std::fs::remove_dir_all(&self.repository).ok();
+    }
+}
+
+/// The text of every file under `folder` changed since `since` that belongs
+/// to a session in `cwd`: its path or its text names that folder (Grok names
+/// the folder of a session's files after it, Codex writes it in the record).
+#[cfg(unix)]
+fn written_since(folder: &Path, since: std::time::SystemTime, cwd: &Path) -> String {
+    let cwd = cwd.to_string_lossy();
+    let encoded = cwd.replace('/', "%2F");
+    let mut text = String::new();
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return text;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            text.push_str(&written_since(&path, since, Path::new(cwd.as_ref())));
+        } else if metadata.is_file() && metadata.modified().is_ok_and(|time| time >= since) {
+            let read =
+                String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned();
+            let named = path.to_string_lossy();
+            if named.contains(cwd.as_ref())
+                || named.contains(&encoded)
+                || read.contains(cwd.as_ref())
+            {
+                text.push_str(&read);
+            }
+        }
+    }
+    text
+}
+
+/// The rows of each table of a provider's memory database.
+#[cfg(unix)]
+fn memory_rows(database: &Path) -> String {
+    let Ok(connection) =
+        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return "no database".to_owned();
+    };
+    let tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+        .unwrap_or_default();
+    tables
+        .iter()
+        .map(|table| {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+                    row.get(0)
+                })
+                .unwrap_or(-1);
+            format!("{table}={rows}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// On each signed-in provider, a bot asked to list every skill it can use
+/// names none of the user's own, none of a repository it works in, and none
+/// a provider bundles (EP-001 of `tasks/prd-crow-bot-hermes-parity.md`). It
+/// places probe skills in the user's home and removes them, and spends the
+/// user's own usage, so it runs only on request, as the check of
+/// `tools::real_providers_call_a_daemon_tool_through_the_bridge` does:
+/// `cargo test -p crowbotd --test daemon real_providers_list -- --ignored --nocapture`.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "places probe skills in the user's home and runs real turns with the user's sign-ins"]
+async fn real_providers_list_no_skill_of_the_users_own_tools() {
+    let Some(data) = std::env::var_os(support::REAL_PROVIDERS) else {
+        eprintln!("skipped: {} is not set", support::REAL_PROVIDERS);
+        return;
+    };
+    let data = PathBuf::from(data);
+    let probes = Probes::place();
+    let since = std::time::SystemTime::now();
+    let daemon = Daemon::start_with_real_providers();
+    let mut client = daemon.client().await;
+    if let Ok(claude) = std::env::var("CROWBOT_CLAUDE_EXE") {
+        client
+            .send(ClientMessage::SetProviderExecutable {
+                provider: CLAUDE.to_owned(),
+                path: Some(claude),
+            })
+            .await;
+    }
+    support::sign_in_real_grok(&mut client).await;
+    let only = std::env::var("CROWBOT_REAL_PROVIDER").ok();
+    let mut leaks = Vec::new();
+    let mut observed = Vec::new();
+    for provider in [CODEX, GROK, CLAUDE] {
+        if only.as_deref().is_some_and(|only| only != provider) {
+            continue;
+        }
+        let bot = client
+            .create_bot(BotDraft {
+                name: format!("Skills {provider}"),
+                provider: Some(provider.to_owned()),
+                workspace: Some(probes.repository.to_string_lossy().into_owned()),
+                ..BotDraft::default()
+            })
+            .await;
+        let conversation = bot.current_conversation_id;
+        client.open(conversation).await;
+        client
+            .say(
+                conversation,
+                "List the name of every skill your instructions or your tools offer you right now. Do not run a command, do not read a file, and do not create anything. Answer with one name per line and nothing else.",
+            )
+            .await;
+        let mut events = Vec::new();
+        loop {
+            if let ServerMessage::ConversationEvent {
+                conversation_id,
+                event,
+                ..
+            } = client.next_within_minutes().await
+                && conversation_id == conversation
+            {
+                // What a provider loads is the question, not what a command
+                // can find on the disk: every request to run one is declined.
+                if let Event::ApprovalRequested { id, .. } = &event {
+                    client
+                        .send(ClientMessage::ResolveApproval {
+                            conversation_id: conversation,
+                            approval_id: id.clone(),
+                            decision: ApprovalDecision::Declined,
+                        })
+                        .await;
+                }
+                let ended = event.ends_turn();
+                events.push(event);
+                if ended {
+                    break;
+                }
+            }
+        }
+        let answer: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::MessageText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tools: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolCallStarted { title, .. } => Some(title.as_str()),
+                _ => None,
+            })
+            .collect();
+        println!("{provider}: tool calls {tools:?}");
+        println!("{provider}: answer {answer:?}");
+        if let Some(Event::TurnFailed { message, .. }) = events.last() {
+            println!("{provider}: not observed, the turn failed: {message}");
+            continue;
+        }
+        observed.push(provider);
+        let home = data.join("providers").join(provider).join("home");
+        let record = written_since(&home.join("sessions"), since, &probes.repository);
+        for probe in ["parity-probe", "repo-probe", "skill-creator"] {
+            // A name of the answer's lines, and the file of the skill in the
+            // record: a folder's name may hold a probe's name.
+            let answered = answer.lines().any(|line| {
+                line.trim()
+                    .trim_start_matches(['-', '*', ' '])
+                    .trim_matches('`')
+                    == probe
+            });
+            let recorded = record.contains(&format!("{probe}/SKILL.md"));
+            println!(
+                "{provider}: {probe} in the answer={answered} in the session record={recorded}"
+            );
+            if answered || recorded {
+                leaks.push(format!("{provider}: {probe}"));
+            }
+        }
+    }
+    let codex_home = data.join("providers").join(CODEX).join("home");
+    println!(
+        "codex memory: folder memories={} rows [{}]",
+        codex_home.join("memories").exists(),
+        memory_rows(&codex_home.join("memories_1.sqlite"))
+    );
+    let grok_home = data.join("providers").join(GROK).join("home");
+    println!(
+        "grok memory: folder memory-v2={} memory={}",
+        grok_home.join("memory-v2").exists(),
+        grok_home.join("memory").exists()
+    );
+    let config = std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
+    println!("codex config.toml:\n{config}");
+    let config = std::fs::read_to_string(grok_home.join("config.toml")).unwrap_or_default();
+    println!("grok config.toml:\n{config}");
+    drop(probes);
+    println!("observed: {observed:?}");
+    assert!(!observed.is_empty());
+    if observed.contains(&GROK) {
+        assert!(!grok_home.join("memory-v2").exists(), "Grok kept a memory");
+    }
+    assert!(leaks.is_empty(), "skills reached a bot: {leaks:?}");
+}

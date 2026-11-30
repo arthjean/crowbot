@@ -2141,8 +2141,8 @@ mod tests {
         assert_eq!(read.folder, None);
         for profile in [
             crate::provider::claude::profile(),
-            crate::provider::codex::profile(Path::new("/home")),
-            crate::provider::grok::profile(Path::new("/home")),
+            crate::provider::codex::profile(Path::new("/home"), &[]),
+            crate::provider::grok::profile(Path::new("/home"), &[], &[]),
         ] {
             assert_eq!(
                 profile.command_folder,

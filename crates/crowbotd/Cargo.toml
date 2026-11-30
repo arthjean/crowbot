@@ -32,6 +32,7 @@ zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2
 [dev-dependencies]
 crowbot-protocol = { workspace = true, features = ["scratch", "transport"] }
 tokio = { workspace = true, features = ["net"] }
+toml = "1.2.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

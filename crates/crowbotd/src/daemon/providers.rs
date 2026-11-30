@@ -21,7 +21,7 @@ use crate::provider::acp::{
     self, AgentProfile, Launch, Offer, Probe, SessionFailure, SignInCommand, SignInOption,
     SignInStart,
 };
-use crate::provider::{claude, codex, grok};
+use crate::provider::{claude, codex, grok, skill_roots};
 use crate::runtime::{Installed, Progress, RuntimeError, RuntimeSpec};
 #[cfg(target_os = "linux")]
 use crate::sign_in_page::PageCatch;
@@ -162,12 +162,51 @@ impl Daemon {
         self.data_dir.join("providers").join(id).join("home")
     }
 
+    /// The profile of a provider, for its name and its program. What it
+    /// writes before a start is `start_profile`'s.
     pub fn agent_profile(&self, provider: &str) -> Result<AgentProfile, String> {
         Ok(match self.known_provider(provider)? {
             claude::PROVIDER => claude::profile(),
-            codex::PROVIDER => codex::profile(&self.provider_home(codex::PROVIDER)),
-            grok::PROVIDER => grok::profile(&self.provider_home(grok::PROVIDER)),
+            codex::PROVIDER => codex::profile(&self.provider_home(codex::PROVIDER), &[]),
+            grok::PROVIDER => grok::profile(&self.provider_home(grok::PROVIDER), &[], &[]),
             _ => AgentProfile::generic(),
+        })
+    }
+
+    /// The profile of a provider as its agent starts. The config of Codex
+    /// and of Grok turns off the skills each reads on its own: the user's,
+    /// the computer's, those of the folder of every bot and of its
+    /// repository, and, for Grok, the user's Claude Code plugins
+    /// (`provider/skill_roots.rs`). Every bot is named, whatever
+    /// its provider, so that the file is the same whichever bot starts.
+    fn start_profile(&self, id: &str) -> Result<AgentProfile, String> {
+        let workspaces = || -> Result<Vec<PathBuf>, String> {
+            let bots = self
+                .store
+                .with(|store| store.bots())
+                .map_err(|error| error.to_string())?;
+            Ok(bots
+                .into_iter()
+                .map(|row| PathBuf::from(row.bot.workspace))
+                .collect())
+        };
+        let home = std::env::home_dir();
+        Ok(match self.known_provider(id)? {
+            codex::PROVIDER => {
+                let roots = skill_roots::codex_roots(home.as_deref(), &workspaces()?);
+                codex::profile(
+                    &self.provider_home(codex::PROVIDER),
+                    &skill_roots::skill_files(&roots),
+                )
+            }
+            grok::PROVIDER => {
+                let grok_home = self.provider_home(grok::PROVIDER);
+                let ignored =
+                    skill_roots::grok_ignored(home.as_deref(), &grok_home, &workspaces()?);
+                let plugins = skill_roots::claude_plugins(home.as_deref());
+                grok::profile(&grok_home, &ignored, &plugins)
+            }
+            other => self.agent_profile(other)?,
         })
     }
 
@@ -221,7 +260,7 @@ impl Daemon {
         let id = self
             .known_provider(provider)
             .map_err(SessionFailure::plain)?;
-        let profile = self.agent_profile(id).map_err(SessionFailure::plain)?;
+        let profile = self.start_profile(id).map_err(SessionFailure::plain)?;
         let setting = self.provider_setting(id).map_err(SessionFailure::plain)?;
         let source = self
             .launch_source(id, &profile, &setting)
@@ -413,7 +452,7 @@ impl Daemon {
     /// answers. A runtime that is not installed is not downloaded for it.
     pub fn check_provider(self: &Arc<Self>, provider: &str) -> Result<(), String> {
         let id = self.known_provider(provider)?;
-        let profile = self.agent_profile(id)?;
+        let profile = self.start_profile(id)?;
         let setting = self.provider_setting(id)?;
         let source = self.launch_source(id, &profile, &setting)?;
         let runtime = (id != CUSTOM_PROVIDER)
@@ -796,7 +835,7 @@ impl Daemon {
     /// Opens one session of the provider, with no prompt, to read what it
     /// offers. A runtime that is not installed is not downloaded for it.
     async fn read_models(self: &Arc<Self>, id: &'static str) -> Result<Offer, String> {
-        let profile = self.agent_profile(id)?;
+        let profile = self.start_profile(id)?;
         let name = profile.name;
         let setting = self.provider_setting(id)?;
         let launch = match self.launch_source(id, &profile, &setting)? {

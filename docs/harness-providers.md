@@ -152,6 +152,82 @@ no allow rule applies to a command on any of the three until that changes.
 Claude and ChatGPT report the compaction itself as a tool call of kind
 `think` titled `Compact conversation`.
 
+## A12: the skills and the memory each provider reads on its own
+
+US-001 of `tasks/prd-crow-bot-hermes-parity.md` (assumptions A1, A2, A3).
+The ignored test `providers::real_providers_list_no_skill_of_the_users_own_tools`
+of `crates/crowbotd/tests/daemon` places four probe skills, runs one turn on
+each signed-in provider through the daemon, and removes the probes when it
+ends:
+
+- `~/.agents/skills/parity-probe/SKILL.md` (the user's skills of Codex),
+- `~/.claude/skills/parity-probe/SKILL.md` (the user's skills of Claude),
+- `~/crowbot-skill-check-<pid>/.agents/skills/repo-probe/SKILL.md` and
+  `~/crowbot-skill-check-<pid>/.grok/skills/repo-probe/SKILL.md`, in a git
+  repository (`git init`) that is the bot's folder.
+
+The prompt asks for the name of every skill the bot's instructions or tools
+offer, with no command, no file read, and nothing created; any request to run
+a command is declined. The test then looks for each probe and for Codex's
+`skill-creator` as a line of the answer and as `<name>/SKILL.md` in the
+session's files under `<data>/providers/<id>/home/sessions`. It runs with
+`CROWBOT_REAL_PROVIDERS` naming a data folder whose `providers`,
+`runtimes/codex`, and `runtimes/grok` link to the user's daemon's, so that the
+Claude runtime it downloads stays out of the user's folder:
+
+```sh
+CROWBOT_REAL_PROVIDERS=<data folder> \
+  cargo test -p crowbotd --test daemon real_providers_list -- --ignored --nocapture
+```
+
+Run on 2026-11-30, on Fedora 45 (x86_64), with `codex-acp` 2.6.0 and Codex
+0.166.0, `grok` 1.0.77, and `claude-agent-acp` 0.107.0, each the pinned
+runtime and signed in, so no row is "not observed". Before the fix is the
+daemon of commit `e89d7f9`; after is the daemon of EP-001 (US-002, US-003).
+
+| Provider | Before the fix: listed | After the fix: listed |
+|----------|------------------------|-----------------------|
+| ChatGPT (Codex) | `parity-probe`, `repo-probe`, `skill-creator` and the other system skills Codex bundles (`imagegen`, `openai-docs`, `skill-installer`), and every skill of `~/.agents/skills`; each is in the session's record | none: the answer was empty, and the record names no probe and no `skill-creator` |
+| Grok | `parity-probe` and every skill of `~/.agents/skills`, the user's Claude Code plugin skills (`~/.claude/plugins`), its own bundled skills (`<home>/bundled/skills`); not `repo-probe` | `create-workflow` and `learn`, which the `grok` program holds; no probe |
+| Claude | its own skills (`dataviz`, `update-config`, `code-review`, and others); no probe | the same; no probe |
+
+Each provider's own memory:
+
+| Provider | Before the fix | After the fix |
+|----------|----------------|---------------|
+| ChatGPT (Codex) | `memories_1.sqlite` holds no memory (`stage1_outputs` and `jobs` empty) and there is no `memories` folder: Codex writes memories only after a thread is idle for hours (`min_rollout_idle_hours`), so one turn cannot show it | the same; the config sets `generate_memories = false` and `use_memories = false`, so no thread is stored for memories |
+| Grok | on: the session's prompt held a "Workspace memory manifest", and Grok created `<home>/memory-v2` during the turn | off: no memory context, and no `memory-v2` after the turn (the test asserts it) |
+| Claude | not observed: the daemon gives Claude no home of its own (an open decision of `AGENTS.md`) | not observed |
+
+What the runs showed beyond the PRD's assumptions:
+
+- **A1 holds.** Codex honors `[skills.bundled] enabled = false` and a
+  `[[skills.config]]` entry with the canonical path of a `SKILL.md` and
+  `enabled = false`. The keys were checked through the config the daemon
+  writes (`provider/codex.rs`), not one written by hand: the daemon writes
+  `config.toml` again before each start.
+- **A2 holds.** Claude, started with `settingSources: []`, listed no skill of
+  `~/.claude/skills` or of the bot's folder. No Claude story is needed.
+- **A3 holds for memory, not for skills.** `GROK_MEMORY=0` turns Grok's
+  memory off. But Grok 1.0.77 also reads `.agents/skills` at the user's tier
+  and between the bot's folder and the repository's root, and it ignores the
+  `GROK_{CLAUDE,CURSOR,CODEX}_*_ENABLED` variables: `grok inspect --json`
+  reports every `[compat]` cell as enabled, from `default`, with them set to
+  `0` or `false`, so the user's Claude skills, the MCP servers of
+  `~/.claude.json`, and the hooks of the user's Claude Code plugins reached a
+  Grok bot. The `[compat.<tool>]` tables of `config.toml` do turn those off.
+  Plugin skills stay loaded under `[compat.claude] skills = false` and
+  `[skills] ignore`; `[plugins] disabled` with each plugin's name removes
+  them. Project skills are already skipped, because Grok loads none in a
+  folder it does not trust and the daemon trusts none.
+- **Still read by Grok:** the agent definitions of `~/.claude/agents`, which
+  `[compat.claude] agents = false` does not remove from `grok inspect`. They
+  are not skills or memory, so EP-001 leaves them.
+
+The probes and the repository are removed when the test ends; the computer
+holds none of them. The session records of the runs stay in the providers'
+homes, as every session's does.
+
 ## What the daemon does with this
 
 - Every session carries the daemon's MCP server, on all three providers (A1).
@@ -181,6 +257,18 @@ Claude and ChatGPT report the compaction itself as a tool call of kind
   shell commands carry no output in the fields the daemon reads (A6), so on
   ChatGPT five runs in a row of the same command stop the turn even when
   their results differ.
+- A bot's skills and memory are the daemon's alone (A12). Before each start
+  the daemon writes Codex's `config.toml` with memories off, its bundled
+  skills off, and a `[[skills.config]]` entry turning off each `SKILL.md`
+  under the user's `.agents/skills`, `/etc/codex/skills`, and the
+  `.agents/skills` and `.codex/skills` of every bot's folder and of each
+  folder up to its repository's root; and Grok's with `[memory]`,
+  `[memory_v2]`, and every `[compat.<tool>]` cell off, a `[skills] ignore`
+  list of the skill and command folders of the user, of Grok's home, and of
+  every bot's folder and its repository's root, and a `[plugins] disabled`
+  list of the user's Claude Code plugins; Grok also gets `GROK_MEMORY=0`
+  (`provider/skill_roots.rs`). Every bot's folder is named, so the file is
+  the same whichever bot starts.
 
 ## Runs through the daemon
 

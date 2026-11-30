@@ -27,6 +27,54 @@ fn unique(prefix: &str) -> String {
     )
 }
 
+/// Grok wants its sign-in named before each session, which the daemon does
+/// once a sign-in it started ended well: with the sign-in its home holds,
+/// that one ends at once. For the checks on real providers.
+pub async fn sign_in_real_grok(client: &mut Client) {
+    client
+        .send(ClientMessage::CheckProvider {
+            provider: "grok".to_owned(),
+        })
+        .await;
+    while let Some(message) = client.next_within(Duration::from_secs(120)).await {
+        if let ServerMessage::ProviderChanged(status) = message
+            && status.id == "grok"
+            && !status.checking
+            && status.state != crowbot_protocol::ProviderState::Unknown
+        {
+            println!("grok checked: {:?}", status.state);
+            break;
+        }
+    }
+    client
+        .send(ClientMessage::SignIn {
+            provider: "grok".to_owned(),
+            method: None,
+        })
+        .await;
+    let mut started = false;
+    while let Some(message) = client.next_within(Duration::from_secs(120)).await {
+        if let ServerMessage::ProviderChanged(status) = &message
+            && status.id == "grok"
+        {
+            println!(
+                "grok: {:?} signing_in={} checking={} page={}",
+                status.state,
+                status.signing_in,
+                status.checking,
+                status.sign_in_url.is_some()
+            );
+            started |= status.signing_in;
+            if started && !status.signing_in && !status.checking {
+                break;
+            }
+        } else if let ServerMessage::Error { message } = &message {
+            println!("grok: the sign-in was refused: {message}");
+            break;
+        }
+    }
+}
+
 pub fn test_endpoint(dir: &Path) -> Endpoint {
     if cfg!(windows) {
         Endpoint::new(format!(r"\\.\pipe\{}", unique("crowbotd-test")))
@@ -241,6 +289,8 @@ pub struct Daemon {
     /// The daemon's routines follow the clock of the file `clock` of the
     /// test folder (`CROWBOT_TEST_CLOCK`, `clock.rs`).
     clock: bool,
+    /// The home folder the daemon runs with, in place of the user's.
+    home: Option<PathBuf>,
 }
 
 /// What a daemon in a user namespace of its own goes without. Its account
@@ -352,6 +402,29 @@ impl Daemon {
         daemon
     }
 
+    /// The daemon of `start_with_providers` with no runtime, run with the
+    /// folder `home` of the test folder as its home folder.
+    // Read by the tests of the skills providers read, which set `HOME`, a
+    // variable Windows does not read for the home folder.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn start_with_providers_at_home() -> Self {
+        let mut daemon = Self::stopped(Agent::Providers(&[]));
+        std::fs::write(daemon.dir.join("manifest.json"), "{}").unwrap();
+        let home = daemon.dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        daemon.home = Some(home);
+        daemon.spawn();
+        daemon
+    }
+
+    /// The home folder the daemon runs with, when a test gave it one.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn home(&self) -> &Path {
+        self.home
+            .as_deref()
+            .expect("the daemon runs with the user's home")
+    }
+
     /// The daemon of `start_with_providers`, run in a user namespace of its
     /// own under `confinement`; `None` when this computer cannot make one.
     #[cfg(target_os = "linux")]
@@ -408,6 +481,7 @@ impl Daemon {
             confinement: None,
             time_scale: None,
             clock: false,
+            home: None,
         }
     }
 
@@ -441,6 +515,9 @@ impl Daemon {
         }
         if self.clock {
             command.env("CROWBOT_TEST_CLOCK", self.dir.join("clock"));
+        }
+        if let Some(home) = &self.home {
+            command.env("HOME", home);
         }
         if let Some(confinement) = self.confinement {
             // A confined daemon checks the real `bwrap` of Codex.
