@@ -2321,6 +2321,30 @@ mod tests {
     }
 
     #[test]
+    fn a_grok_shell_request_reads_as_its_whole_script() {
+        // The request Grok 1.0.77 sent for a shell command, recorded on
+        // 2026-11-30 (`docs/harness-providers.md`, A10).
+        let grok = ToolCallUpdateFields::new()
+            .kind(AgentToolKind::Execute)
+            .title("Execute `echo one; echo two | tr a-z A-Z`".to_owned())
+            .raw_input(json!({
+                "variant": "Bash",
+                "command": "echo one; echo two | tr a-z A-Z",
+                "description": "Run the exact echo and tr command",
+                "is_background": false
+            }));
+        let read = approval_request(&grok, CommandFolder::Unnamed);
+        assert_eq!(
+            read.target.as_deref(),
+            Some("echo one; echo two | tr a-z A-Z")
+        );
+        assert!(read.command);
+        assert!(!read.cut);
+        assert_eq!(read.folder, None);
+        assert!(read.edits.unwrap_or_default().is_empty());
+    }
+
+    #[test]
     fn an_approval_target_over_the_cap_is_cut_and_says_so() {
         let exact = "x".repeat(APPROVAL_TARGET_BYTES);
         let whole = ToolCallUpdateFields::new().raw_input(json!({ "command": exact }));

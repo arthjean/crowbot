@@ -149,7 +149,7 @@ A10 there).
 |----------|-------|-------|--------|
 | Claude | `rawInput.command` | the command as the model wrote it, a string, with `description` beside it | the run of A9, 2026-11-24 |
 | ChatGPT | `rawInput.command` | a login-shell script: `/usr/bin/zsh -lc "ls -a; rg --files --hidden -g '!**/.git/**' \| head -45"`; both commands recorded chain commands with `;` or `\|` | the parity audit's session log, 2026-11-30 |
-| Grok | `rawInput.command` | not recorded: the run of A9 logged a request for each command, but not its field | to observe with `scripts/mcp-probe.py` |
+| Grok | `rawInput.command` | the command as the model wrote it, a string, with `variant: "Bash"`, `description`, and `is_background` beside it and no folder: `echo one; echo two \| tr a-z A-Z` and `find . -maxdepth 1 -type f \| wc -l` (kind `execute`) | Grok 1.0.77 in the daemon's home, 2026-11-30 (`a_grok_shell_request_reads_as_its_whole_script` in `provider/acp.rs`) |
 
 The daemon reads the field as a string, or as a list of arguments that it
 quotes back (`argv_field` in `provider/acp.rs`), and the floors read each
