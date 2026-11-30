@@ -1959,6 +1959,7 @@ impl Actor {
                     command: false,
                     folder: None,
                     person,
+                    edits: None,
                 };
                 self.ask_approval(tool_call_id, Some(title), request, reply);
             }
@@ -3209,6 +3210,7 @@ impl Actor {
             command: true,
             folder: Some(workspace),
             person: false,
+            edits: None,
         };
         self.ask_approval(
             format!("goal-check-{run}"),

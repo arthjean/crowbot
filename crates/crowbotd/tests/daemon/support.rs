@@ -422,6 +422,22 @@ impl Daemon {
         daemon
     }
 
+    /// A daemon with the scripted agent, run with the folder `home` of the
+    /// test folder as its home folder.
+    // Read by the tests of the floors of the home folder, which set `HOME`,
+    // a variable Windows does not read for the home folder.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn start_at_home() -> Self {
+        let mut daemon = Self::stopped(Agent::Scripted {
+            system_prompt: false,
+        });
+        let home = daemon.dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        daemon.home = Some(home);
+        daemon.spawn();
+        daemon
+    }
+
     /// The home folder the daemon runs with, when a test gave it one.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn home(&self) -> &Path {

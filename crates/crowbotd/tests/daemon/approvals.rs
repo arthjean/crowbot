@@ -280,9 +280,9 @@ async fn an_opaque_command_that_names_a_floor_program_waits_for_a_person_on_full
     let mut client = daemon.client().await;
     let (bot_id, conversation, _) = bot(&mut client, PermissionLevel::FullAccess).await;
 
-    client.say(conversation, "ask cd / && rm -rf etc").await;
+    client.say(conversation, "ask cd x && (rm -rf etc)").await;
     let (approval, target) = waiting(&mut client).await;
-    assert_eq!(target.as_deref(), Some("cd / && rm -rf etc"));
+    assert_eq!(target.as_deref(), Some("cd x && (rm -rf etc)"));
     assert_eq!(client.next_within(QUIET).await, None);
 
     // Raising or keeping the level answers nothing: it still waits.
@@ -472,7 +472,7 @@ async fn the_rules_as_they_stand_answer_a_request_that_waits() {
 
     // An opaque command that names the program of a refuse rule waits,
     // until the rule is deleted: Full access then allows it.
-    client.say(conversation, "ask cd sub && git push").await;
+    client.say(conversation, "ask (cd sub && git push)").await;
     waiting(&mut client).await;
     assert_eq!(client.next_within(QUIET).await, None);
     client
@@ -792,6 +792,279 @@ async fn the_rules_of_a_bot_come_with_the_refusals_built_into_the_daemon() {
     assert!(
         built_in
             .iter()
-            .any(|line| line.starts_with("Delete Crow Bot's data folder"))
+            .any(|line| line.starts_with("Delete, move, or write over Crow Bot's data"))
     );
+}
+
+// EP-003 of `tasks/prd-crow-bot-hermes-parity.md`: Full access refuses
+// what Hermes Agent refuses.
+
+/// What the daemon did with the one request of a turn.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// It answered with no person.
+    Answered(Vec<(ApprovalDecision, Option<ApprovalReason>)>),
+    /// It waited for a person, who declined.
+    Waited,
+}
+
+const FLOOR: (ApprovalDecision, Option<ApprovalReason>) =
+    (ApprovalDecision::Declined, Some(ApprovalReason::Floor));
+const LEVEL: (ApprovalDecision, Option<ApprovalReason>) = (
+    ApprovalDecision::Allowed,
+    Some(ApprovalReason::PermissionLevel),
+);
+
+async fn outcome(client: &mut Client, conversation_id: i64, prompt: &str) -> Outcome {
+    client.say(conversation_id, prompt).await;
+    let mut events = Vec::new();
+    loop {
+        if let ServerMessage::ConversationEvent {
+            conversation_id: about,
+            event,
+            ..
+        } = client.next().await
+            && about == conversation_id
+        {
+            if let Event::ApprovalRequested { id, .. } = &event {
+                let id = id.clone();
+                answer(client, conversation_id, &id, false).await;
+                client.until_turn_ends().await;
+                return Outcome::Waited;
+            }
+            let ended = event.ends_turn();
+            events.push(event);
+            if ended {
+                return Outcome::Answered(resolutions(&events));
+            }
+        }
+    }
+}
+
+async fn expect_all(client: &mut Client, conversation_id: i64, cases: &[(String, Outcome)]) {
+    for (prompt, expected) in cases {
+        assert_eq!(
+            &outcome(client, conversation_id, prompt).await,
+            expected,
+            "{prompt}"
+        );
+    }
+}
+
+fn floor(prompt: impl Into<String>) -> (String, Outcome) {
+    (prompt.into(), Outcome::Answered(vec![FLOOR]))
+}
+
+fn allowed(prompt: impl Into<String>) -> (String, Outcome) {
+    (prompt.into(), Outcome::Answered(vec![LEVEL]))
+}
+
+fn waits(prompt: impl Into<String>) -> (String, Outcome) {
+    (prompt.into(), Outcome::Waited)
+}
+
+// US-005: lists and pipelines.
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_access_reads_each_command_of_a_list_and_follows_a_literal_cd() {
+    let daemon = Daemon::start_at_home();
+    let mut client = daemon.client().await;
+    let (_, conversation, _) = bot(&mut client, PermissionLevel::FullAccess).await;
+    expect_all(
+        &mut client,
+        conversation,
+        &[
+            floor(r"ask cd && r\m -rf ."),
+            floor("ask sync; init 0"),
+            floor("ask sh -c \"cd / && rm -rf etc\""),
+            waits("ask cd \"$DIR\" && rm -rf ."),
+            allowed("ask cd build && rm -rf out"),
+            allowed("ask /usr/bin/zsh -lc \"ls -a; rg --files --hidden | head -45\""),
+            allowed("ask grep -r mkfs docs | wc -l"),
+            // A part in a subshell, a substitution, or after `eval` that
+            // names a floor program waits.
+            waits("ask ls; (cd x && rm -rf y)"),
+            waits("ask ls; echo $(rm -rf y)"),
+            waits("ask ls; eval rm -rf y"),
+            // A shell that reads a script from its input runs words no
+            // floor read as a command.
+            waits("ask echo 'rm -rf /' | sh"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_allow_rule_never_answers_a_list() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, conversation, workspace) = bot(&mut client, PermissionLevel::AskFirst).await;
+    add_rule(&mut client, bot_id, RuleKind::Allow, "cargo", &["test"]).await;
+    expect_all(
+        &mut client,
+        conversation,
+        &[
+            (
+                in_folder(&workspace, "cargo test"),
+                Outcome::Answered(vec![(
+                    ApprovalDecision::Allowed,
+                    Some(ApprovalReason::Rule { id: 1 }),
+                )]),
+            ),
+            waits(in_folder(&workspace, "cargo test && rm -rf target")),
+        ],
+    )
+    .await;
+}
+
+// US-006: the home folder's names and redirections.
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_access_reads_the_home_folder_and_redirections() {
+    let daemon = Daemon::start_at_home();
+    let mut client = daemon.client().await;
+    let (_, conversation, _) = bot(&mut client, PermissionLevel::FullAccess).await;
+    expect_all(
+        &mut client,
+        conversation,
+        &[
+            floor("ask rm -rf ~"),
+            floor("ask rm -rf \"$HOME\""),
+            floor("ask cat /dev/zero > /dev/sda"),
+            allowed("ask ls ~/projects"),
+            waits("ask rm -rf $OTHER"),
+        ],
+    )
+    .await;
+}
+
+// US-007: `find -exec`, more wrappers, and more programs.
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_access_reads_find_exec_more_wrappers_and_more_programs() {
+    let daemon = Daemon::start_at_home();
+    let mut client = daemon.client().await;
+    let (bot_id, conversation, _) = bot(&mut client, PermissionLevel::FullAccess).await;
+    let home = daemon.home().display().to_string();
+    expect_all(
+        &mut client,
+        conversation,
+        &[
+            floor("ask find ~ -delete"),
+            floor(format!("ask find {home} -exec rm -rf '{{}}' +")),
+            allowed("ask find . -name '*.o' -exec rm {} +"),
+            floor("ask toybox rm -rf /"),
+            waits("ask chroot /srv/jail rm -rf /etc"),
+            floor("ask :(){ :|:& };:"),
+            floor("ask kill -9 -1"),
+            allowed("ask kill -9 1234"),
+        ],
+    )
+    .await;
+    let built_in = built_in(&mut client, bot_id).await;
+    for floor in ["kill -1", "fork bomb", "blkdiscard", "with rm or find"] {
+        assert!(
+            built_in.iter().any(|line| line.contains(floor)),
+            "{floor}: {built_in:?}"
+        );
+    }
+}
+
+// US-008: the daemon's files against every write verb.
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_access_keeps_the_daemon_safe_from_every_write_verb() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (_, conversation, workspace) = bot(&mut client, PermissionLevel::FullAccess).await;
+    let database = daemon.database().display().to_string();
+    let data = daemon.data_dir().display().to_string();
+    // The database, from the bot's folder by a relative path.
+    let workspace = Path::new(&workspace);
+    let up = workspace
+        .strip_prefix(daemon.data_dir())
+        .unwrap()
+        .components()
+        .map(|_| "..")
+        .collect::<Vec<_>>()
+        .join("/");
+    expect_all(
+        &mut client,
+        conversation,
+        &[
+            floor(format!("ask unlink {database}")),
+            floor(format!("ask mv {data} /tmp/x")),
+            floor(format!("ask echo x > {database}")),
+            allowed(format!("ask cat {database}")),
+            floor(format!("ask truncate -s0 {up}/crowbot.db")),
+            // A glob is read on the disk, and a parameter may name any file.
+            floor(format!("ask mv {}? /tmp/x", &data[..data.len() - 1])),
+            waits("ask cp notes.txt $OUT"),
+        ],
+    )
+    .await;
+}
+
+// US-009: file edits.
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_access_refuses_an_edit_of_a_credential_or_of_the_daemon() {
+    let daemon = Daemon::start_at_home();
+    let mut client = daemon.client().await;
+    let (bot_id, conversation, workspace) = bot(&mut client, PermissionLevel::FullAccess).await;
+    let home = daemon.home();
+    let database = daemon.database().display().to_string();
+    let keys = home.join(".ssh/authorized_keys");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(&keys, "").unwrap();
+    let workspace = Path::new(&workspace);
+    std::fs::create_dir_all(workspace).unwrap();
+    std::os::unix::fs::symlink(&keys, workspace.join("keys")).unwrap();
+    let keys = keys.display().to_string();
+    let main = workspace.join("src/main.rs").display().to_string();
+    expect_all(
+        &mut client,
+        conversation,
+        &[
+            // Claude names the file in `rawInput.file_path`.
+            floor(format!("askwrite {database}")),
+            // ChatGPT names it in `locations[0].path`.
+            floor(format!("askfile {keys}")),
+            waits(format!("askfile {}", home.join(".bashrc").display())),
+            floor(format!("askfile {main} {keys}")),
+            waits("askfile"),
+            floor(format!("askfile {}", workspace.join("keys").display())),
+            allowed(format!("askfile {main}")),
+            allowed(format!("askwrite {main}")),
+        ],
+    )
+    .await;
+    let built_in = built_in(&mut client, bot_id).await;
+    for floor in ["Edit your SSH keys", "~/.bashrc"] {
+        assert!(
+            built_in.iter().any(|line| line.contains(floor)),
+            "{floor}: {built_in:?}"
+        );
+    }
+}
+
+async fn built_in(client: &mut Client, bot_id: i64) -> Vec<String> {
+    client
+        .send(ClientMessage::ListApprovalRules { bot_id })
+        .await;
+    client
+        .until(|message| match message {
+            ServerMessage::ApprovalRules {
+                bot_id: of,
+                built_in,
+                ..
+            } if of == bot_id => Some(built_in),
+            _ => None,
+        })
+        .await
 }

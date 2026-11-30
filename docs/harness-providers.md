@@ -139,6 +139,23 @@ So no provider puts the folder of a command in its permission request, and
 Claude runs a command in a folder an earlier command chose. Under decision D3
 no allow rule applies to a command on any of the three until that changes.
 
+## A10: the command field of a permission request
+
+What each provider puts in a permission request for a shell command, which
+the floors read (US-005 of `tasks/prd-crow-bot-hermes-parity.md`, assumption
+A10 there).
+
+| Provider | Field | Shape | Source |
+|----------|-------|-------|--------|
+| Claude | `rawInput.command` | the command as the model wrote it, a string, with `description` beside it | the run of A9, 2026-11-24 |
+| ChatGPT | `rawInput.command` | a login-shell script: `/usr/bin/zsh -lc "ls -a; rg --files --hidden -g '!**/.git/**' \| head -45"`; both commands recorded chain commands with `;` or `\|` | the parity audit's session log, 2026-11-30 |
+| Grok | `rawInput.command` | not recorded: the run of A9 logged a request for each command, but not its field | to observe with `scripts/mcp-probe.py` |
+
+The daemon reads the field as a string, or as a list of arguments that it
+quotes back (`argv_field` in `provider/acp.rs`), and the floors read each
+command of the script (`approval/script.rs`); an allow rule still matches
+one simple command only.
+
 ## A11: the context size after a compaction
 
 `/compact` compacted the context on each provider.
@@ -247,6 +264,12 @@ homes, as every session's does.
   these three providers; refuse rules and floors need no folder and apply
   to all of them (EP-003). A later run that finds the folder in a request
   of a provider changes that provider's profile, with the field it reads.
+- The floors read the target of an edit where A3 found it: every path of
+  the request's `locations` and of `rawInput` (`file_path`, `path`,
+  `abs_path`, `notebook_path`, and the keys of `changes`), for a request of
+  the kind edit, delete, or move, or of no kind that names a path
+  (`edit_paths` in `provider/acp.rs`). An edit request that names none
+  waits for a person.
 - Grok's usage is not read from `UsageUpdate`; its turns count as turns only
   (D4). The daemon stores a row of usage for a turn whose agent reported a
   context size, a cost, or tokens in the standard fields (US-006): every turn

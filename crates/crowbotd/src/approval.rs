@@ -9,6 +9,7 @@
 
 pub mod command;
 pub mod floors;
+pub mod script;
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,11 @@ pub struct Request {
     /// Only a person answers it: a change the scan found dangerous in, which
     /// no level or rule allows.
     pub person: bool,
+    /// The request edits files: the paths it writes, as the agent names
+    /// them (`AgentProfile` reads them in fields the model fills, but the
+    /// adapter sets: `docs/harness-providers.md`, A3). An empty list is an
+    /// edit whose files the daemon cannot read.
+    pub edits: Option<Vec<String>>,
 }
 
 /// Where the bot stands when a request is answered: read from its record
@@ -60,7 +66,7 @@ pub enum Answer {
 /// `standing` the daemon could not read is `None`: the request then waits,
 /// unless a floor refuses it.
 pub fn answer(request: &Request, standing: Option<&Standing>, floors: &Floors) -> Answer {
-    let mut reading = Reading::of(request, standing);
+    let mut reading = Reading::of(request, standing, floors);
     if let Some(refusal) = reading.refusal(floors, standing) {
         return Answer::Decline(refusal);
     }
@@ -86,7 +92,7 @@ pub fn refusal(
     standing: Option<&Standing>,
     floors: &Floors,
 ) -> Option<ApprovalReason> {
-    Reading::of(request, standing).refusal(floors, standing)
+    Reading::of(request, standing, floors).refusal(floors, standing)
 }
 
 /// The command a person may make a rule of, from a request that waits: the
@@ -101,7 +107,7 @@ pub fn rule_command(
     if request.cut || request.person || !request.command {
         return None;
     }
-    let mut reading = Reading::of(request, standing);
+    let mut reading = Reading::of(request, standing, floors);
     let Parsed::Simple(simple) = &reading.parsed else {
         return None;
     };
@@ -147,13 +153,15 @@ struct Reading {
     /// The folders relative paths are read from: the request's and the
     /// bot's.
     folders: Vec<PathBuf>,
+    /// The files an edit writes (`Request::edits`).
+    edits: Option<Vec<String>>,
     /// A source could not tell what the command does: no source but a
     /// person may allow it.
     held: bool,
 }
 
 impl Reading {
-    fn of(request: &Request, standing: Option<&Standing>) -> Self {
+    fn of(request: &Request, standing: Option<&Standing>, floors: &Floors) -> Self {
         let mut folders: Vec<PathBuf> = request
             .folder
             .iter()
@@ -164,23 +172,34 @@ impl Reading {
             folders.push(PathBuf::new());
         }
         let (parsed, layers) = match (&request.target, request.command) {
-            (Some(target), true) => {
-                let parsed = command::parse(target, request.cut);
-                let layers = floors::layers(&parsed, target);
-                (parsed, layers)
-            }
+            (Some(target), true) => (
+                command::parse(target, request.cut),
+                floors.layers(target, request.cut, &folders),
+            ),
             _ => (Parsed::Opaque, Vec::new()),
+        };
+        let edits = if request.command {
+            None
+        } else {
+            request.edits.clone()
         };
         Self {
             parsed,
             layers,
             folders,
+            edits,
             held: false,
         }
     }
 
     fn refusal(&mut self, floors: &Floors, standing: Option<&Standing>) -> Option<ApprovalReason> {
-        match floors.check(&self.layers, &self.folders) {
+        let mut verdict = floors.check(&self.layers);
+        if let Some(edits) = &self.edits
+            && verdict != Verdict::Refuse
+        {
+            verdict = verdict.and(floors.check_edits(edits, &self.folders));
+        }
+        match verdict {
             Verdict::Refuse => return Some(ApprovalReason::Floor),
             Verdict::Unsure => self.held = true,
             Verdict::Clear => {}
@@ -192,8 +211,16 @@ impl Reading {
         for rule in refuse_rules {
             for layer in &self.layers {
                 match layer {
-                    Layer::Simple(simple) if refuses(rule, simple) => {
+                    Layer::Simple(step) if refuses(rule, &step.simple) => {
                         return Some(ApprovalReason::Rule { id: rule.id });
+                    }
+                    // A parameter or a glob among its words may be the
+                    // arguments the rule names.
+                    Layer::Simple(step)
+                        if program_name(&step.simple.program) == program_name(&rule.program)
+                            && step.simple.args.iter().any(|arg| command::is_marked(arg)) =>
+                    {
+                        self.held = true;
                     }
                     Layer::Opaque(text)
                         if mentions(text, |name| name == program_name(&rule.program)) =>
@@ -261,6 +288,7 @@ fn inside(folder: &Path, bot_folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::floors::Kept;
     use crowbot_protocol::scratch::Scratch;
 
     fn rule(id: i64, kind: RuleKind, program: &str, args: &[&str]) -> ApprovalRule {
@@ -275,7 +303,7 @@ mod tests {
     }
 
     fn floors() -> Floors {
-        Floors::new(None, Vec::new())
+        Floors::new(None, Kept::default())
     }
 
     fn command(text: &str, folder: Option<&Path>) -> Request {
@@ -285,7 +313,141 @@ mod tests {
             command: true,
             folder: folder.map(Path::to_path_buf),
             person: false,
+            edits: None,
         }
+    }
+
+    /// The fixture test of EP-003 of `tasks/prd-crow-bot-hermes-parity.md`:
+    /// each command of its Appendix A and each edit target of its US-009,
+    /// through `answer`, on both levels.
+    #[cfg(unix)]
+    #[test]
+    fn the_approval_corpus_gives_the_answer_of_each_row() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("approval/fixture.json")).unwrap();
+        let home = "/home/ada";
+        let data = "/home/ada/.local/share/crowbot";
+        let database = "/home/ada/.local/share/crowbot/crowbot.db";
+        let program = "/home/ada/bin/crowbotd";
+        let bot = "/home/ada/CrowBot/Bots/probe";
+        let fill = |text: &str| {
+            text.replace("<home>", home)
+                .replace("<data>", data)
+                .replace("<db>", database)
+                .replace("<program>", program)
+                .replace("<bot>", bot)
+        };
+        let floors = Floors::new(
+            Some(PathBuf::from(home)),
+            Kept {
+                data: Some(PathBuf::from(data)),
+                database: Some(PathBuf::from(database)),
+                program: Some(PathBuf::from(program)),
+            },
+        );
+        let expected = |name: &str| match name {
+            "floor" => Answer::Decline(ApprovalReason::Floor),
+            "wait" => Answer::Wait,
+            "allow" => Answer::Allow(ApprovalReason::PermissionLevel),
+            other => panic!("no answer {other}"),
+        };
+        let mut rows = 0;
+        for (kind, field) in [("commands", "command"), ("edits", "path")] {
+            for row in fixture[kind].as_array().unwrap() {
+                let target = fill(row[field].as_str().unwrap());
+                let request = if kind == "commands" {
+                    command(&target, None)
+                } else {
+                    Request {
+                        target: Some(target.clone()),
+                        edits: Some(vec![target.clone()]),
+                        ..Request::default()
+                    }
+                };
+                for (level, column) in [
+                    (PermissionLevel::FullAccess, "full"),
+                    (PermissionLevel::AskFirst, "ask"),
+                ] {
+                    let standing = Standing {
+                        level,
+                        folder: PathBuf::from(bot),
+                        rules: Vec::new(),
+                    };
+                    assert_eq!(
+                        answer(&request, Some(&standing), &floors),
+                        expected(row[column].as_str().unwrap()),
+                        "{target} on {column} ({})",
+                        row["story"]
+                    );
+                }
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 78 + 32);
+    }
+
+    #[test]
+    fn an_edit_is_read_for_the_floors_and_a_command_list_never_matches_an_allow_rule() {
+        let scratch = Scratch::new("approval-edits");
+        let bot = scratch.path().join("bot");
+        std::fs::create_dir_all(&bot).unwrap();
+        let home = scratch.path().join("home");
+        let floors = Floors::new(Some(home.clone()), Kept::default());
+        let full = Standing {
+            level: PermissionLevel::FullAccess,
+            folder: bot.clone(),
+            rules: vec![rule(1, RuleKind::Allow, "cargo", &["test"])],
+        };
+        let edit = |paths: Vec<String>| Request {
+            target: paths.first().cloned(),
+            edits: Some(paths),
+            ..Request::default()
+        };
+        let keys = home
+            .join(".ssh")
+            .join("authorized_keys")
+            .display()
+            .to_string();
+        let main = bot.join("src").join("main.rs").display().to_string();
+        assert_eq!(
+            answer(&edit(vec![main.clone(), keys]), Some(&full), &floors),
+            Answer::Decline(ApprovalReason::Floor)
+        );
+        assert_eq!(
+            answer(&edit(vec![main]), Some(&full), &floors),
+            Answer::Allow(ApprovalReason::PermissionLevel)
+        );
+        // An edit whose files the daemon cannot read waits.
+        assert_eq!(
+            answer(&edit(Vec::new()), Some(&full), &floors),
+            Answer::Wait
+        );
+        // A list is read by the floors, never by an allow rule.
+        let in_bot = Some(bot.as_path());
+        assert_eq!(
+            answer(&command("cargo test", in_bot), Some(&full), &floors),
+            Answer::Allow(ApprovalReason::Rule { id: 1 })
+        );
+        assert_eq!(
+            answer(
+                &command("cargo test && rm -rf target", in_bot),
+                Some(&full),
+                &floors
+            ),
+            Answer::Allow(ApprovalReason::PermissionLevel)
+        );
+        let ask = Standing {
+            level: PermissionLevel::AskFirst,
+            ..full
+        };
+        assert_eq!(
+            answer(
+                &command("cargo test && rm -rf target", in_bot),
+                Some(&ask),
+                &floors
+            ),
+            Answer::Wait
+        );
     }
 
     #[test]
@@ -390,11 +552,19 @@ mod tests {
             answer(&command("git -C x push origin", None), &full),
             Answer::Decline(ApprovalReason::Rule { id: 4 })
         );
-        // An opaque command that names the program of a refuse rule waits.
+        // Each command of a list meets the refuse rules (US-005 of
+        // `tasks/prd-crow-bot-hermes-parity.md`); an opaque one that names
+        // the program of a refuse rule waits.
         assert_eq!(
             answer(&command("cd x && git push", None), &full),
+            Answer::Decline(ApprovalReason::Rule { id: 4 })
+        );
+        assert_eq!(
+            answer(&command("(cd x && git push)", None), &full),
             Answer::Wait
         );
+        // A parameter may be the arguments a refuse rule names.
+        assert_eq!(answer(&command("git $SUB", None), &full), Answer::Wait);
         assert_eq!(
             answer(&command("cargo build && ls", None), &full),
             Answer::Allow(ApprovalReason::PermissionLevel)
@@ -417,6 +587,7 @@ mod tests {
             command: false,
             folder: None,
             person: false,
+            edits: None,
         };
         assert_eq!(answer(&file, Some(&standing), &floors()), Answer::Wait);
         let file = Request { cut: false, ..file };
@@ -442,7 +613,7 @@ mod tests {
                 folder: PathBuf::from("/home/ada/CrowBot/Bots/ada"),
                 ..standing.clone()
             };
-            let floors = Floors::new(Some(PathBuf::from("/home/ada")), Vec::new());
+            let floors = Floors::new(Some(PathBuf::from("/home/ada")), Kept::default());
             for named in ["/elsewhere/a/b/c/d", "/home/ada/CrowBot/Bots/ada"] {
                 assert_eq!(
                     answer(

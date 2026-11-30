@@ -1467,6 +1467,7 @@ fn approval_request(fields: &ToolCallUpdateFields, command_folder: CommandFolder
             .filter(|folder| folder.is_absolute()),
         _ => None,
     };
+    let edits = (!is_command).then(|| edit_paths(fields)).flatten();
     match target {
         Some(mut target) => {
             let cut = cut_text(&mut target, APPROVAL_TARGET_BYTES);
@@ -1476,9 +1477,53 @@ fn approval_request(fields: &ToolCallUpdateFields, command_folder: CommandFolder
                 command: is_command,
                 folder,
                 person: false,
+                edits,
             }
         }
-        None => Request::default(),
+        None => Request {
+            edits,
+            ..Request::default()
+        },
+    }
+}
+
+/// The files a request edits, when it is an edit (US-009 of
+/// `tasks/prd-crow-bot-hermes-parity.md`): every path its locations and
+/// its input name (`docs/harness-providers.md`, A3: Claude's
+/// `rawInput.file_path` and `locations`, ChatGPT's `locations`, Grok's
+/// `rawInput.file_path`). A request of the kind edit, delete, or move that
+/// names none is an edit whose files the daemon cannot read; one of no
+/// kind, or of another kind, is an edit when it names a path.
+fn edit_paths(fields: &ToolCallUpdateFields) -> Option<Vec<String>> {
+    let input = fields.raw_input.as_ref().and_then(Value::as_object);
+    let mut paths: Vec<String> = fields
+        .locations
+        .iter()
+        .flatten()
+        .map(|location| location.path.to_string_lossy().into_owned())
+        .collect();
+    for name in ["file_path", "path", "abs_path", "notebook_path"] {
+        paths.extend(string_field(input, &[name]));
+    }
+    if let Some(changes) = input
+        .and_then(|input| input.get("changes"))
+        .and_then(Value::as_object)
+    {
+        paths.extend(changes.keys().cloned());
+    }
+    paths.retain(|path| !path.is_empty());
+    paths.dedup();
+    match fields.kind {
+        Some(AgentToolKind::Edit | AgentToolKind::Delete | AgentToolKind::Move) => Some(paths),
+        Some(
+            AgentToolKind::Read
+            | AgentToolKind::Search
+            | AgentToolKind::Think
+            | AgentToolKind::Fetch
+            | AgentToolKind::SwitchMode,
+        )
+        | Some(AgentToolKind::Execute) => None,
+        _ => (!paths.is_empty()).then_some(paths),
     }
 }
 
@@ -2109,6 +2154,67 @@ mod tests {
             updated(ToolCallUpdateFields::new().content(Vec::<ToolCallContent>::new())),
             None
         );
+    }
+
+    #[test]
+    fn an_edit_names_every_path_where_each_provider_puts_it() {
+        let edits =
+            |fields: ToolCallUpdateFields| approval_request(&fields, CommandFolder::Unnamed).edits;
+        let paths = |paths: &[&str]| Some(paths.iter().map(|path| (*path).to_owned()).collect());
+        // Claude: `rawInput.file_path` and the location.
+        assert_eq!(
+            edits(
+                ToolCallUpdateFields::new()
+                    .kind(AgentToolKind::Edit)
+                    .raw_input(json!({ "file_path": "/a/b.rs", "content": "x" }))
+                    .locations(vec![ToolCallLocation::new("/a/b.rs")])
+            ),
+            paths(&["/a/b.rs"])
+        );
+        // ChatGPT: every location.
+        assert_eq!(
+            edits(
+                ToolCallUpdateFields::new()
+                    .kind(AgentToolKind::Edit)
+                    .locations(vec![
+                        ToolCallLocation::new("/a/one.rs"),
+                        ToolCallLocation::new("/a/two.rs"),
+                    ])
+            ),
+            paths(&["/a/one.rs", "/a/two.rs"])
+        );
+        // Grok: `rawInput.file_path`, whatever its kind; a patch's changes.
+        assert_eq!(
+            edits(ToolCallUpdateFields::new().raw_input(json!({ "file_path": "/a/c.rs" }))),
+            paths(&["/a/c.rs"])
+        );
+        assert_eq!(
+            edits(
+                ToolCallUpdateFields::new()
+                    .kind(AgentToolKind::Edit)
+                    .raw_input(json!({ "changes": { "/a/d.rs": {} } }))
+            ),
+            paths(&["/a/d.rs"])
+        );
+        // An edit that names nothing is one the daemon cannot read.
+        assert_eq!(
+            edits(ToolCallUpdateFields::new().kind(AgentToolKind::Delete)),
+            paths(&[])
+        );
+        // A read, a command, and a request of no kind with no path are no edit.
+        assert_eq!(
+            edits(
+                ToolCallUpdateFields::new()
+                    .kind(AgentToolKind::Read)
+                    .raw_input(json!({ "file_path": "/a/b.rs" }))
+            ),
+            None
+        );
+        assert_eq!(
+            edits(ToolCallUpdateFields::new().raw_input(json!({ "command": "ls" }))),
+            None
+        );
+        assert_eq!(edits(ToolCallUpdateFields::new()), None);
     }
 
     #[test]

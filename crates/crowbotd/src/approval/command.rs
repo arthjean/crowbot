@@ -69,24 +69,116 @@ pub fn parse_with(text: &str, dialect: Dialect) -> Parsed {
         Dialect::Posix => posix_words(text),
         Dialect::Windows => windows_words(text),
     };
-    let Some(mut words) = words else {
-        return Parsed::Opaque;
-    };
+    words
+        .and_then(simple)
+        .map_or(Parsed::Opaque, Parsed::Simple)
+}
+
+/// The program and its arguments, from the words a shell read: `None` for
+/// no program, a word a shell reads as syntax, or a NUL, which ends a word
+/// in a shell.
+pub fn simple(mut words: Vec<String>) -> Option<Simple> {
     if words.is_empty() {
-        return Parsed::Opaque;
+        return None;
     }
     let program = words.remove(0);
+    // zsh expands a leading `=` into the program's path (`=rm`).
     if program.is_empty()
+        || program.starts_with('=')
         || program.contains('\0')
         || KEYWORDS.contains(&program.as_str())
         || words.iter().any(|word| word.contains('\0'))
     {
-        return Parsed::Opaque;
+        return None;
     }
-    Parsed::Simple(Simple {
+    Some(Simple {
         program,
         args: words,
     })
+}
+
+/// A word a floor reads may hold a part a shell decides only when it runs.
+/// These characters, from Unicode's private use area, mark them; a command
+/// that holds one as written is not read (`read_posix`).
+///
+/// An unquoted `*`: any run of characters but `/`.
+pub const ANY: char = '\u{E000}';
+/// An unquoted `?`: any one character but `/`.
+pub const ONE: char = '\u{E001}';
+/// An unquoted `[` that opens a bracket expression, read up to its `]`.
+pub const CLASS: char = '\u{E002}';
+/// A parameter (`$X`, `${X}`, `$1`): any text, any number of words.
+pub const UNKNOWN: char = '\u{E003}';
+
+/// Whether a word holds a part only the shell decides.
+pub fn is_marked(word: &str) -> bool {
+    word.contains([ANY, ONE, CLASS, UNKNOWN])
+}
+
+/// Whether a word is a pattern the shell matches against the disk.
+pub fn is_pattern(word: &str) -> bool {
+    word.contains([ANY, ONE, CLASS])
+}
+
+/// Consumes a parameter after a `$`: a name, `{name}`, or one of the
+/// special parameters. Whether there was one.
+fn parameter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut ahead = chars.clone();
+    let braced = ahead.next_if_eq(&'{').is_some();
+    match ahead.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            while ahead
+                .next_if(|next| next.is_ascii_alphanumeric() || *next == '_')
+                .is_some()
+            {}
+        }
+        Some(first) if first.is_ascii_digit() || "@*#?$!-".contains(first) => {
+            if braced && first.is_ascii_digit() {
+                while ahead.next_if(char::is_ascii_digit).is_some() {}
+            }
+        }
+        _ => return false,
+    }
+    if braced && ahead.next_if_eq(&'}').is_none() {
+        return false;
+    }
+    *chars = ahead;
+    true
+}
+
+/// How a POSIX command is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader<'a> {
+    /// For a rule: only the words a shell passes as written. A redirection,
+    /// `~`, and every expansion make the command opaque.
+    Rule,
+    /// For a floor (US-006 of `tasks/prd-crow-bot-hermes-parity.md`): also
+    /// the home folder's names (`~`, `~/x`, `$HOME`, `${HOME}`), read as
+    /// `home`, and redirections, whose targets are kept. With no `home`, a
+    /// name of it is opaque. A glob and a plain parameter are kept as the
+    /// marks `ANY`, `ONE`, `CLASS`, and `UNKNOWN`.
+    Floor { home: Option<&'a str> },
+}
+
+/// A command as a floor reads it: its words, and the files its
+/// redirections write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Words {
+    pub words: Vec<String>,
+    pub writes: Vec<String>,
+}
+
+/// What the next word is, after a redirection operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    /// A file read (`<`, `<<<`): nothing a floor checks.
+    Read,
+    /// A file written (`>`, `>>`, `>|`, `<>`, `&>`, `&>>`).
+    Write,
+    /// `>&`: a descriptor, `-`, or else a file written.
+    Duplicate,
+    /// `<&`: a descriptor or `-`.
+    InputDuplicate,
 }
 
 /// One word being read, and whether a shell would assign or expand it.
@@ -98,30 +190,104 @@ struct Word {
     /// The word so far is a name made of plain characters, so an `=` makes
     /// it an assignment.
     plain_name: bool,
+    /// The word so far is plain digits: a descriptor before a redirection.
+    digits: bool,
+    /// The last character was a plain `=` or `:`, after which Bash expands
+    /// a `~`.
+    tilde_next: bool,
 }
 
 impl Word {
     fn push(&mut self, character: char, quoted: bool) {
         if !self.started {
             self.plain_name = !quoted && (character.is_ascii_alphabetic() || character == '_');
-        } else if quoted || !(character.is_ascii_alphanumeric() || character == '_') {
-            self.plain_name = false;
+            self.digits = !quoted && character.is_ascii_digit();
+        } else {
+            if quoted || !(character.is_ascii_alphanumeric() || character == '_') {
+                self.plain_name = false;
+            }
+            self.digits = self.digits && !quoted && character.is_ascii_digit();
         }
+        self.tilde_next = !quoted && matches!(character, '=' | ':');
         self.started = true;
         self.text.push(character);
+    }
+
+    /// A quote opened: the word started, and it is no plain name.
+    fn quote(&mut self) {
+        self.started = true;
+        self.plain_name = false;
+        self.digits = false;
+        self.tilde_next = false;
+    }
+
+    fn push_str(&mut self, text: &str) {
+        for character in text.chars() {
+            self.push(character, true);
+        }
     }
 }
 
 /// The words of a POSIX command, or `None` when it is not one simple command.
 fn posix_words(text: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
+    read_posix(text, Reader::Rule).map(|read| read.words)
+}
+
+/// Whether `$HOME` or `${HOME}` follows a `$`, as one name: consumes it.
+fn home_name(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut ahead = chars.clone();
+    let braced = ahead.next_if_eq(&'{').is_some();
+    if !"HOME"
+        .chars()
+        .all(|letter| ahead.next_if_eq(&letter).is_some())
+    {
+        return false;
+    }
+    if braced {
+        if ahead.next_if_eq(&'}').is_none() {
+            return false;
+        }
+    } else if ahead
+        .peek()
+        .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
+    {
+        return false;
+    }
+    *chars = ahead;
+    true
+}
+
+/// The words of one POSIX command, as `reader` reads it, or `None` when it
+/// is not one simple command.
+pub fn read_posix(text: &str, reader: Reader<'_>) -> Option<Words> {
+    let floor = matches!(reader, Reader::Floor { .. });
+    let home = match reader {
+        Reader::Floor { home } => home,
+        Reader::Rule => None,
+    };
+    if floor && is_marked(text) {
+        return None;
+    }
+    let mut read = Words::default();
+    let mut pending: Option<Pending> = None;
     let mut word = Word::default();
     let mut chars = text.chars().peekable();
+    let finish = |word: Word, read: &mut Words, pending: &mut Option<Pending>| match pending.take()
+    {
+        None => read.words.push(word.text),
+        Some(Pending::Write) => read.writes.push(word.text),
+        Some(Pending::Duplicate) => {
+            if !(word.text == "-" || word.digits) {
+                read.writes.push(word.text);
+            }
+        }
+        Some(Pending::Read | Pending::InputDuplicate) => {}
+    };
     while let Some(character) = chars.next() {
         match character {
             ' ' | '\t' => {
                 if word.started {
-                    words.push(std::mem::take(&mut word).text);
+                    finish(std::mem::take(&mut word), &mut read, &mut pending);
                 }
             }
             '\n' | '\r' => {
@@ -130,7 +296,7 @@ fn posix_words(text: &str) -> Option<Vec<String>> {
                     return None;
                 }
                 if word.started {
-                    words.push(std::mem::take(&mut word).text);
+                    finish(std::mem::take(&mut word), &mut read, &mut pending);
                 }
             }
             '\\' => match chars.next() {
@@ -140,8 +306,7 @@ fn posix_words(text: &str) -> Option<Vec<String>> {
                 None => return None,
             },
             '\'' => {
-                word.started = true;
-                word.plain_name = false;
+                word.quote();
                 loop {
                     match chars.next() {
                         Some('\'') => break,
@@ -151,12 +316,18 @@ fn posix_words(text: &str) -> Option<Vec<String>> {
                 }
             }
             '"' => {
-                word.started = true;
-                word.plain_name = false;
+                word.quote();
                 loop {
                     match chars.next() {
                         Some('"') => break,
-                        // Expansions happen inside double quotes too.
+                        // Expansions happen inside double quotes too: only
+                        // the home folder's is read, by a floor.
+                        Some('$') if floor && home_name(&mut chars) => {
+                            word.push_str(home?);
+                        }
+                        Some('$') if floor && parameter(&mut chars) => {
+                            word.push(UNKNOWN, true);
+                        }
                         Some('$' | '`') | None => return None,
                         Some('\\') => match chars.next() {
                             Some('\n') => {}
@@ -172,25 +343,104 @@ fn posix_words(text: &str) -> Option<Vec<String>> {
                 }
             }
             '$' => {
-                // Only ANSI-C quoting gives a fixed text; every other `$`
-                // expands something.
-                chars.next_if_eq(&'\'')?;
-                word.started = true;
-                word.plain_name = false;
-                ansi_c(&mut chars, &mut word)?;
+                // Only ANSI-C quoting gives a fixed text, and, for a floor,
+                // the home folder's name; every other `$` expands something.
+                if chars.next_if_eq(&'\'').is_some() {
+                    word.quote();
+                    let before = word.text.len();
+                    ansi_c(&mut chars, &mut word)?;
+                    // `$'\ue000'` spells a mark: the word is not read.
+                    if floor && is_marked(&word.text[before..]) {
+                        return None;
+                    }
+                } else if floor && home_name(&mut chars) {
+                    word.push_str(home?);
+                } else if floor && parameter(&mut chars) {
+                    word.push(UNKNOWN, false);
+                } else {
+                    return None;
+                }
+            }
+            '>' | '<' if floor => {
+                // A descriptor written just before the operator is its own.
+                if word.started {
+                    if word.digits && pending.is_none() {
+                        word = Word::default();
+                    } else {
+                        finish(std::mem::take(&mut word), &mut read, &mut pending);
+                    }
+                }
+                if pending.is_some() {
+                    return None;
+                }
+                pending = Some(if character == '>' {
+                    if chars.next_if(|next| matches!(next, '>' | '|')).is_some() {
+                        Pending::Write
+                    } else if chars.next_if_eq(&'&').is_some() {
+                        Pending::Duplicate
+                    } else {
+                        Pending::Write
+                    }
+                } else if chars.next_if_eq(&'<').is_some() {
+                    // A here-document's text is not on this line; a
+                    // here-string is read.
+                    chars.next_if_eq(&'<')?;
+                    Pending::Read
+                } else if chars.next_if_eq(&'>').is_some() {
+                    Pending::Write
+                } else if chars.next_if_eq(&'&').is_some() {
+                    Pending::InputDuplicate
+                } else {
+                    Pending::Read
+                });
+            }
+            '&' if floor && chars.peek() == Some(&'>') => {
+                chars.next();
+                chars.next_if_eq(&'>');
+                if word.started {
+                    finish(std::mem::take(&mut word), &mut read, &mut pending);
+                }
+                if pending.is_some() {
+                    return None;
+                }
+                pending = Some(Pending::Write);
+            }
+            '*' if floor => word.push(ANY, false),
+            '?' if floor => word.push(ONE, false),
+            '[' if floor => word.push(CLASS, false),
+            // `{}` expands to nothing else: `find -exec` reads it.
+            '{' if floor && chars.peek() == Some(&'}') => {
+                chars.next();
+                word.push('{', false);
+                word.push('}', false);
             }
             '|' | '&' | ';' | '<' | '>' | '(' | ')' | '`' | '*' | '?' | '[' | '{' | '}' | '!' => {
                 return None;
             }
+            '~' if floor && (!word.started || word.tilde_next) => {
+                // `~` alone or before a `/` names the home folder; `~user`
+                // names another.
+                let home = home?;
+                if chars
+                    .peek()
+                    .is_some_and(|next| !matches!(next, '/' | ' ' | '\t' | '\n' | '\r' | '<' | '>'))
+                {
+                    return None;
+                }
+                word.push_str(home);
+            }
             '~' | '#' if !word.started => return None,
-            '=' if word.plain_name && words.is_empty() => return None,
+            '=' if word.plain_name && read.words.is_empty() && pending.is_none() => return None,
             other => word.push(other, false),
         }
     }
     if word.started {
-        words.push(word.text);
+        finish(word, &mut read, &mut pending);
     }
-    Some(words)
+    if pending.is_some() {
+        return None;
+    }
+    Some(read)
 }
 
 /// Decodes `$'...'` after its opening quote, as Bash does.

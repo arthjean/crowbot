@@ -9,8 +9,11 @@
 //! - `ask <title>`: request permission for a tool call that runs the title as a
 //!   command, then report the outcome.
 //! - `demand <title>`: the same, with a request that offers no allow-once option.
-//! - `askfile <path>`: the same as `ask`, for a tool call titled `Edit <path>`
-//!   that edits the file at that path.
+//! - `askfile <path>...`: the same as `ask`, for a tool call titled
+//!   `Edit <path>` that edits the files at those paths, each a location, as
+//!   ChatGPT names them; with no path, an edit that names none.
+//! - `askwrite <path>`: the same, as Claude's tool `Write` names its file:
+//!   `rawInput.file_path`, with no location.
 //! - `asklong <bytes>`: the same as `ask`, for a command of that many `x` bytes.
 //! - `askin <folder> <command>`: the same as `ask`, for a request that names
 //!   the folder the command runs in as `rawInput.cwd`.
@@ -884,12 +887,20 @@ impl Agent {
                     std::thread::sleep(interval);
                 }
             }
-            "ask" | "demand" | "askfile" | "asklong" | "askin" => {
+            "ask" | "demand" | "askfile" | "askwrite" | "asklong" | "askin" => {
                 let tool_call = match command {
                     "askfile" => json!({
                         "title": format!("Edit {rest}"),
                         "kind": "edit",
-                        "locations": [{ "path": rest }]
+                        "locations": rest
+                            .split_whitespace()
+                            .map(|path| json!({ "path": path }))
+                            .collect::<Vec<_>>()
+                    }),
+                    "askwrite" => json!({
+                        "title": "Write",
+                        "kind": "edit",
+                        "rawInput": { "file_path": rest, "content": "written" }
                     }),
                     "askin" => {
                         let (folder, command) = rest.split_once(' ').unwrap_or((rest, ""));

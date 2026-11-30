@@ -25,7 +25,7 @@ use crowbot_protocol::{
 };
 use tokio::sync::{Notify, oneshot};
 
-use crate::approval::floors::Floors;
+use crate::approval::floors::{BESIDE_DATABASE, Floors, Kept};
 use crate::checkpoints::Checkpoints;
 use crate::conversation::{self, Command, ConversationHandle, Sink};
 use crate::private;
@@ -189,17 +189,15 @@ impl Daemon {
         runtimes: Runtimes,
     ) -> Self {
         let paused = data_dir.join(PAUSED_FILE).symlink_metadata().is_ok();
-        // A delete of the daemon's data, of its database, or of its own
-        // program is refused whatever the level (US-014).
-        let kept = [
-            Some(data_dir.clone()),
-            Some(database.clone()),
-            std::env::current_exe().ok(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|path| std::path::absolute(path).ok())
-        .collect();
+        // A delete, a move, or a write of the daemon's data, of its
+        // database, or of its own program is refused whatever the level
+        // (US-014 of the harness PRD, US-008 of the parity PRD).
+        let absolute = |path: PathBuf| std::path::absolute(path).ok();
+        let kept = Kept {
+            data: absolute(data_dir.clone()),
+            database: absolute(database.clone()),
+            program: std::env::current_exe().ok().and_then(absolute),
+        };
         let floors = Floors::new(std::env::home_dir(), kept);
         let skills = Library::new(store.clone(), data_dir.join("skills"));
         let tools = Arc::new(Registry::new(&store, &skills));
@@ -208,14 +206,7 @@ impl Daemon {
         // bot whose folder holds them: the data folder, and the database with
         // the files SQLite and the lock keep beside it.
         let mut excluded = vec![data_dir.clone(), database.clone()];
-        for suffix in [
-            "-wal",
-            "-shm",
-            "-journal",
-            ".lock",
-            ".owner",
-            ".owner.partial",
-        ] {
+        for suffix in BESIDE_DATABASE {
             let mut name = database.as_os_str().to_os_string();
             name.push(suffix);
             excluded.push(PathBuf::from(name));
