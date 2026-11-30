@@ -266,10 +266,11 @@ homes, as every session's does.
   of a provider changes that provider's profile, with the field it reads.
 - The floors read the target of an edit where A3 found it: every path of
   the request's `locations` and of `rawInput` (`file_path`, `path`,
-  `abs_path`, `notebook_path`, and the keys of `changes`), for a request of
-  the kind edit, delete, or move, or of no kind that names a path
-  (`edit_paths` in `provider/acp.rs`). An edit request that names none
-  waits for a person.
+  `abs_path`, `notebook_path`, the source and destination fields of a move,
+  and the keys of `changes`), for a request of the kind edit, delete, or
+  move, or of no kind that names a path, even when its input also holds a
+  `command` (`edit_paths` in `provider/acp.rs`). An edit request that names
+  none waits for a person.
 - Grok's usage is not read from `UsageUpdate`; its turns count as turns only
   (D4). The daemon stores a row of usage for a turn whose agent reported a
   context size, a cost, or tokens in the standard fields (US-006): every turn

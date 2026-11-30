@@ -1467,7 +1467,9 @@ fn approval_request(fields: &ToolCallUpdateFields, command_folder: CommandFolder
             .filter(|folder| folder.is_absolute()),
         _ => None,
     };
-    let edits = (!is_command).then(|| edit_paths(fields)).flatten();
+    // An edit is read for the floors even when its input also holds a
+    // `command`: a model may add one to a tool's input.
+    let edits = edit_paths(fields);
     match target {
         Some(mut target) => {
             let cut = cut_text(&mut target, APPROVAL_TARGET_BYTES);
@@ -1502,7 +1504,21 @@ fn edit_paths(fields: &ToolCallUpdateFields) -> Option<Vec<String>> {
         .flatten()
         .map(|location| location.path.to_string_lossy().into_owned())
         .collect();
-    for name in ["file_path", "path", "abs_path", "notebook_path"] {
+    for name in [
+        "file_path",
+        "path",
+        "abs_path",
+        "notebook_path",
+        "new_path",
+        "new_file_path",
+        "old_path",
+        "destination",
+        "dest",
+        "source",
+        "target",
+        "to",
+        "from",
+    ] {
         paths.extend(string_field(input, &[name]));
     }
     if let Some(changes) = input
@@ -2215,6 +2231,24 @@ mod tests {
             None
         );
         assert_eq!(edits(ToolCallUpdateFields::new()), None);
+        // An edit whose input also holds a `command` is still an edit, and
+        // a move names where it goes.
+        assert_eq!(
+            edits(
+                ToolCallUpdateFields::new()
+                    .kind(AgentToolKind::Edit)
+                    .raw_input(json!({ "command": "ls", "file_path": "/a/b.rs" }))
+            ),
+            paths(&["/a/b.rs"])
+        );
+        assert_eq!(
+            edits(
+                ToolCallUpdateFields::new()
+                    .kind(AgentToolKind::Move)
+                    .raw_input(json!({ "source": "/a/b.rs", "destination": "/c/d.rs" }))
+            ),
+            paths(&["/c/d.rs", "/a/b.rs"])
+        );
     }
 
     #[test]

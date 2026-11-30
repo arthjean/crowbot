@@ -178,11 +178,7 @@ impl Reading {
             ),
             _ => (Parsed::Opaque, Vec::new()),
         };
-        let edits = if request.command {
-            None
-        } else {
-            request.edits.clone()
-        };
+        let edits = request.edits.clone();
         Self {
             parsed,
             layers,

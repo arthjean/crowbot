@@ -43,8 +43,14 @@ const WRITE_PROGRAMS: [&str; 11] = [
 ];
 
 /// The programs whose options and operands decide what they destroy: a
-/// parameter among their words (`rm $FLAGS ~`) may be any of them.
-const PATH_PROGRAMS: [&str; 22] = [
+/// parameter among their words (`rm $FLAGS ~`, `kill $P`) may be any of
+/// them. `$$` and `$!` are process ids, never `-1`.
+const PATH_PROGRAMS: [&str; 27] = [
+    "kill",
+    "init",
+    "telinit",
+    "systemctl",
+    "loginctl",
     "rm",
     "remove-item",
     "ri",
@@ -2685,6 +2691,9 @@ mod tests {
             "for f in *.rs; do cp $f out; done",
             "(cd x && mv a b)",
             "chmod 600 $(ls)",
+            // A parameter may be `-1` or `poweroff`.
+            "kill -9 $P",
+            "systemctl $ACTION",
         ] {
             assert_eq!(verdict(text), Verdict::Unsure, "{text}");
         }
@@ -2697,6 +2706,10 @@ mod tests {
             "cat \"$F\"",
             "rm -rf ~/nothing*",
             "echo $1 > out.txt",
+            // A process id is never `-1`.
+            "kill $!",
+            "kill -TERM $$",
+            "echo x > /tmp/run.$$",
         ] {
             assert_eq!(verdict(text), Verdict::Clear, "{text}");
         }

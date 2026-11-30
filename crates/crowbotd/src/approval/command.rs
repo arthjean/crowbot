@@ -109,6 +109,8 @@ pub const ONE: char = '\u{E001}';
 pub const CLASS: char = '\u{E002}';
 /// A parameter (`$X`, `${X}`, `$1`): any text, any number of words.
 pub const UNKNOWN: char = '\u{E003}';
+/// `$$` or `$!`: a process id, a positive number the shell decides.
+pub const PID: char = '\u{E004}';
 
 /// Whether a word holds a part only the shell decides.
 pub fn is_marked(word: &str) -> bool {
@@ -121,10 +123,11 @@ pub fn is_pattern(word: &str) -> bool {
 }
 
 /// Consumes a parameter after a `$`: a name, `{name}`, or one of the
-/// special parameters. Whether there was one.
-fn parameter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+/// special parameters. Its mark: `PID` for `$$` and `$!`, else `UNKNOWN`.
+fn parameter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
     let mut ahead = chars.clone();
     let braced = ahead.next_if_eq(&'{').is_some();
+    let mut mark = UNKNOWN;
     match ahead.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {
             while ahead
@@ -136,14 +139,17 @@ fn parameter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
             if braced && first.is_ascii_digit() {
                 while ahead.next_if(char::is_ascii_digit).is_some() {}
             }
+            if matches!(first, '$' | '!') {
+                mark = PID;
+            }
         }
-        _ => return false,
+        _ => return None,
     }
     if braced && ahead.next_if_eq(&'}').is_none() {
-        return false;
+        return None;
     }
     *chars = ahead;
-    true
+    Some(mark)
 }
 
 /// How a POSIX command is read.
@@ -265,7 +271,7 @@ pub fn read_posix(text: &str, reader: Reader<'_>) -> Option<Words> {
         Reader::Floor { home } => home,
         Reader::Rule => None,
     };
-    if floor && is_marked(text) {
+    if floor && (is_marked(text) || text.contains(PID)) {
         return None;
     }
     let mut read = Words::default();
@@ -325,8 +331,8 @@ pub fn read_posix(text: &str, reader: Reader<'_>) -> Option<Words> {
                         Some('$') if floor && home_name(&mut chars) => {
                             word.push_str(home?);
                         }
-                        Some('$') if floor && parameter(&mut chars) => {
-                            word.push(UNKNOWN, true);
+                        Some('$') if floor && let Some(mark) = parameter(&mut chars) => {
+                            word.push(mark, true);
                         }
                         Some('$' | '`') | None => return None,
                         Some('\\') => match chars.next() {
@@ -350,13 +356,15 @@ pub fn read_posix(text: &str, reader: Reader<'_>) -> Option<Words> {
                     let before = word.text.len();
                     ansi_c(&mut chars, &mut word)?;
                     // `$'\ue000'` spells a mark: the word is not read.
-                    if floor && is_marked(&word.text[before..]) {
+                    if floor
+                        && (is_marked(&word.text[before..]) || word.text[before..].contains(PID))
+                    {
                         return None;
                     }
                 } else if floor && home_name(&mut chars) {
                     word.push_str(home?);
-                } else if floor && parameter(&mut chars) {
-                    word.push(UNKNOWN, false);
+                } else if floor && let Some(mark) = parameter(&mut chars) {
+                    word.push(mark, false);
                 } else {
                     return None;
                 }
