@@ -28,7 +28,7 @@
       "status": "IN_REVIEW",
       "priority": "P0",
       "stories_total": 5,
-      "stories_done": 2
+      "stories_done": 4
     },
     {
       "id": "EP-004",
@@ -167,13 +167,13 @@
       "id": "US-006",
       "title": "Floors read the home folder's names and redirections",
       "epic": "EP-003",
-      "status": "IN_REVIEW",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [
         "US-005"
       ],
       "started_at": "2026-11-30",
-      "completed_at": null,
+      "completed_at": "2026-11-30",
       "reviewed_at": "2026-11-30"
     },
     {
@@ -206,13 +206,13 @@
       "id": "US-009",
       "title": "File edits get floors",
       "epic": "EP-003",
-      "status": "IN_REVIEW",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [
         "US-005"
       ],
       "started_at": "2026-11-30",
-      "completed_at": null,
+      "completed_at": "2026-11-30",
       "reviewed_at": "2026-11-30"
     },
     {
