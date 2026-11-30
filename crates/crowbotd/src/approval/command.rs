@@ -109,7 +109,8 @@ pub const ONE: char = '\u{E001}';
 pub const CLASS: char = '\u{E002}';
 /// A parameter (`$X`, `${X}`, `$1`): any text, any number of words.
 pub const UNKNOWN: char = '\u{E003}';
-/// `$$` or `$!`: a process id, a positive number the shell decides.
+/// `$$`: the shell's process id, a positive number, never empty. (`$!` is
+/// empty before a job runs in the background, so it is `UNKNOWN`.)
 pub const PID: char = '\u{E004}';
 
 /// Whether a word holds a part only the shell decides.
@@ -123,7 +124,7 @@ pub fn is_pattern(word: &str) -> bool {
 }
 
 /// Consumes a parameter after a `$`: a name, `{name}`, or one of the
-/// special parameters. Its mark: `PID` for `$$` and `$!`, else `UNKNOWN`.
+/// special parameters. Its mark: `PID` for `$$`, else `UNKNOWN`.
 fn parameter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
     let mut ahead = chars.clone();
     let braced = ahead.next_if_eq(&'{').is_some();
@@ -139,7 +140,7 @@ fn parameter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<cha
             if braced && first.is_ascii_digit() {
                 while ahead.next_if(char::is_ascii_digit).is_some() {}
             }
-            if matches!(first, '$' | '!') {
+            if first == '$' {
                 mark = PID;
             }
         }

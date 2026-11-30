@@ -44,7 +44,7 @@ const WRITE_PROGRAMS: [&str; 11] = [
 
 /// The programs whose options and operands decide what they destroy: a
 /// parameter among their words (`rm $FLAGS ~`, `kill $P`) may be any of
-/// them. `$$` and `$!` are process ids, never `-1`.
+/// them. `$$` is the shell's process id, never `-1` and never empty.
 const PATH_PROGRAMS: [&str; 27] = [
     "kill",
     "init",
@@ -2694,6 +2694,9 @@ mod tests {
             // A parameter may be `-1` or `poweroff`.
             "kill -9 $P",
             "systemctl $ACTION",
+            // `$!` is empty before a job runs in the background.
+            "kill $!",
+            "rm -rf ~/$!",
         ] {
             assert_eq!(verdict(text), Verdict::Unsure, "{text}");
         }
@@ -2706,8 +2709,7 @@ mod tests {
             "cat \"$F\"",
             "rm -rf ~/nothing*",
             "echo $1 > out.txt",
-            // A process id is never `-1`.
-            "kill $!",
+            // The shell's process id is never `-1` nor empty.
             "kill -TERM $$",
             "echo x > /tmp/run.$$",
         ] {
