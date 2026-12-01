@@ -41,10 +41,10 @@
     {
       "id": "EP-005",
       "title": "Cron runs when Vixie cron would",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "stories_total": 2,
-      "stories_done": 0
+      "stories_done": 2
     },
     {
       "id": "EP-006",
@@ -252,23 +252,23 @@
       "id": "US-013",
       "title": "Day fields combine as Vixie cron combines them",
       "epic": "EP-005",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-014",
       "title": "A step that overflows or exceeds its field is refused",
       "epic": "EP-005",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-015",
