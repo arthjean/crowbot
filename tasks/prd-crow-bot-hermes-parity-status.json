@@ -33,10 +33,10 @@
     {
       "id": "EP-004",
       "title": "A bot finds what it kept",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "stories_total": 3,
-      "stories_done": 0
+      "stories_done": 3
     },
     {
       "id": "EP-005",
@@ -219,34 +219,34 @@
       "id": "US-010",
       "title": "The `memory` tool reports core usage and asks for few core entries",
       "epic": "EP-004",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-011",
       "title": "Recall reads short words and word forms, from a person's messages only",
       "epic": "EP-004",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-012",
       "title": "Session search falls back to word forms, then to any word",
       "epic": "EP-004",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-013",
