@@ -5,7 +5,7 @@ use crowbot_protocol::{Event, SEARCH_MESSAGE_TERM_LENGTH, TimedEvent, cut_text};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::store::{HistorySearch, HistoryWindow, SharedStore};
+use crate::store::{HistoryConversation, HistorySearch, HistoryWindow, SharedStore};
 use crate::tools::{ALL_KINDS, SessionKind, Tool, ToolContext, ToolFuture, TurnPermit, effect};
 
 /// How many events before and after an event `session_search` shows.
@@ -19,7 +19,8 @@ pub struct SessionSearch(pub SharedStore);
 #[serde(deny_unknown_fields)]
 pub struct SessionSearchInput {
     /// Words to find in your past messages, the user's, and your tool
-    /// calls. Every word must match.
+    /// calls. Hits hold every word, in any form of it; when none does, the
+    /// hits that hold some of the words come instead, and say so.
     #[serde(default)]
     query: Option<String>,
     /// With `event_id`: the conversation to read around that event.
@@ -34,7 +35,7 @@ impl Tool for SessionSearch {
     type Input = SessionSearchInput;
     type Effect = effect::Read;
     const NAME: &'static str = "session_search";
-    const DESCRIPTION: &'static str = "Searches your past conversations with the user: what was said and which tools ran. Give `query` to find messages and tool calls that hold every word of it; the hits come grouped by conversation, each with its event id. Give `conversation_id` and `event_id` to read the events around one hit. The conversation you are in is not searched.";
+    const DESCRIPTION: &'static str = "Searches your past conversations with the user: what was said and which tools ran. Give `query` to find messages and tool calls that hold every word of it, in any form (\"migration\" finds \"migrated\"); when none does, the ones that hold some of its words come instead, the best match first, and the result says so. The hits come grouped by conversation, each with its event id. Give `conversation_id` and `event_id` to read the events around one hit. The conversation you are in is not searched.";
     const KINDS: &'static [SessionKind] = ALL_KINDS;
 
     fn run(
@@ -73,7 +74,20 @@ fn search(store: &SharedStore, context: &ToolContext, query: &str) -> Result<Str
             ));
         }
         HistorySearch::Found(groups) => groups,
+        HistorySearch::SomeWords(groups) => {
+            let mut lines = vec![format!(
+                "No past message holds every word of \"{}\". These hold some of them, the best match first:",
+                query.trim()
+            )];
+            lines.extend(group_lines(groups));
+            return Ok(lines.join("\n"));
+        }
     };
+    Ok(group_lines(groups).join("\n"))
+}
+
+/// The hits of each conversation, under a line that names it.
+fn group_lines(groups: Vec<HistoryConversation>) -> Vec<String> {
     let mut lines = Vec::new();
     for group in groups {
         lines.push(format!(
@@ -92,7 +106,7 @@ fn search(store: &SharedStore, context: &ToolContext, query: &str) -> Result<Str
             ));
         }
     }
-    Ok(lines.join("\n"))
+    lines
 }
 
 fn window(

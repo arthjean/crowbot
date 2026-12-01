@@ -1159,7 +1159,7 @@ impl Actor {
     fn start_turn(&mut self, text: String, origin: TurnOrigin, retries: usize) {
         self.begin_turn(&text, origin);
         self.running.retries = retries;
-        let delivery = self.prepare(&text);
+        let delivery = self.prepare(&text, origin);
         let note = delivery.as_ref().ok().and_then(Delivery::note);
         let started = self.emit_id(Event::UserText(
             UserMessage::new(text.clone())
@@ -1585,11 +1585,16 @@ impl Actor {
 
     /// Reads how the next message reaches an agent, and what changed since
     /// that session saw the sections of its system prompt, followed by the
-    /// memory the message recalls. Another provider, new instructions, a new
-    /// model, a new reasoning level, or a new folder take a new provider
-    /// session: the one that runs keeps the old ones.
-    fn prepare(&mut self, text: &str) -> Result<Delivery, TurnFailure> {
-        let recalled = crate::memory::recall(&self.store, self.bot_id, text);
+    /// memory the message recalls. Only the words of a person, or of a
+    /// routine's prompt a person wrote, recall memory: a message the daemon
+    /// writes itself (a goal's, a delegation's, a review's, a budget's)
+    /// recalls nothing. Another provider, new instructions, a new model, a
+    /// new reasoning level, or a new folder take a new provider session: the
+    /// one that runs keeps the old ones.
+    fn prepare(&mut self, text: &str, origin: TurnOrigin) -> Result<Delivery, TurnFailure> {
+        let recalled = crate::memory::recalls(origin)
+            .then(|| crate::memory::recall(&self.store, self.bot_id, text))
+            .flatten();
         let mut delivery = self.prepare_session()?;
         let note = match &mut delivery {
             Delivery::Live { note, .. } => note,
@@ -2725,7 +2730,7 @@ impl Actor {
         {
             return self.queued_not_started(next.origin, cause);
         }
-        let delivery = self.prepare(&next.text);
+        let delivery = self.prepare(&next.text, next.origin);
         let note = delivery.as_ref().ok().and_then(Delivery::note);
         match self
             .store

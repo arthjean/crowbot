@@ -23,7 +23,7 @@ pub use harness::TurnEndKind;
 pub use memory::{MemoryWriter, OperationResult};
 pub use reviews::ReviewRow;
 pub use routines::{Fire, NewRoutine, RoutineRow, RunEnd};
-pub use search::{HistorySearch, HistoryWindow};
+pub use search::{HistoryConversation, HistorySearch, HistoryWindow};
 pub use sessions::{ProviderSession, ProviderSetting, session_fingerprint};
 pub use skills::{Expected, SkillPlan, SkillRow, SkillWriter, changed as skill_changed};
 pub use usage::{Reported, Tokens};
@@ -39,7 +39,7 @@ use crowbot_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 const TITLE_LENGTH: usize = 80;
 
 /// Streamed text waits at most this long in memory before it reaches the database.
@@ -529,6 +529,66 @@ CREATE TABLE goals (
 );
 ";
 
+/// Word forms (EP-004 of the parity PRD): the memory index is built again
+/// with SQLite's `porter` stemmer, so that a message recalls an entry by
+/// any form of its words, and `event_words` holds the words of messages and
+/// tool calls in the same forms, for the fallbacks of `session_search`.
+/// Both are filled from the rows already stored.
+const SCHEMA_V19: &str = "
+DROP TABLE memory_text;
+CREATE VIRTUAL TABLE memory_text USING fts5(
+    body,
+    tokenize = 'porter unicode61 remove_diacritics 2',
+    content = '',
+    contentless_delete = 1
+);
+INSERT INTO memory_text (rowid, body)
+    SELECT id, text FROM memory WHERE retired_at_ms IS NULL;
+CREATE VIRTUAL TABLE event_words USING fts5(
+    body,
+    tokenize = 'porter unicode61 remove_diacritics 2',
+    content = '',
+    contentless_delete = 1
+);
+CREATE TRIGGER event_words_insert AFTER INSERT ON events
+WHEN new.kind IN ('user_text', 'message_text', 'tool_call_started') AND json_valid(new.payload)
+BEGIN
+    INSERT INTO event_words (rowid, body) VALUES (new.id, CASE new.kind
+        WHEN 'tool_call_started' THEN
+            COALESCE(json_extract(new.payload, '$.data.title'), '') || ' ' ||
+            COALESCE(json_extract(new.payload, '$.data.input'), '')
+        ELSE COALESCE(json_extract(new.payload, '$.data.text'), json_extract(new.payload, '$.data'))
+    END);
+END;
+CREATE TRIGGER event_words_update AFTER UPDATE OF payload ON events
+WHEN new.kind IN ('user_text', 'message_text', 'tool_call_started')
+BEGIN
+    DELETE FROM event_words WHERE rowid = old.id;
+    INSERT INTO event_words (rowid, body)
+        SELECT new.id, CASE new.kind
+            WHEN 'tool_call_started' THEN
+                COALESCE(json_extract(new.payload, '$.data.title'), '') || ' ' ||
+                COALESCE(json_extract(new.payload, '$.data.input'), '')
+            ELSE COALESCE(json_extract(new.payload, '$.data.text'), json_extract(new.payload, '$.data'))
+        END
+        WHERE json_valid(new.payload);
+END;
+CREATE TRIGGER event_words_delete AFTER DELETE ON events
+WHEN old.kind IN ('user_text', 'message_text', 'tool_call_started')
+BEGIN
+    DELETE FROM event_words WHERE rowid = old.id;
+END;
+INSERT INTO event_words (rowid, body)
+    SELECT id, CASE kind
+        WHEN 'tool_call_started' THEN
+            COALESCE(json_extract(payload, '$.data.title'), '') || ' ' ||
+            COALESCE(json_extract(payload, '$.data.input'), '')
+        ELSE COALESCE(json_extract(payload, '$.data.text'), json_extract(payload, '$.data'))
+    END
+    FROM events
+    WHERE kind IN ('user_text', 'message_text', 'tool_call_started') AND json_valid(payload);
+";
+
 const UNFINISHED_TURNS: &str = "
 SELECT turn.conversation_id, turn.started
 FROM (
@@ -712,6 +772,9 @@ impl Store {
         }
         if version < 18 {
             transaction.execute_batch(SCHEMA_V18)?;
+        }
+        if version < 19 {
+            transaction.execute_batch(SCHEMA_V19)?;
         }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;

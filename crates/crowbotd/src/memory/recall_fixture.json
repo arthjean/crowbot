@@ -1,0 +1,25 @@
+{
+  "source": "Appendix B of tasks/prd-crow-bot-hermes-parity.md: each entry is kept without core, and each question must recall the entry it names (1-based).",
+  "entries": [
+    "Prod AWS uses the ed25519 SSH key stored in 1Password.",
+    "Arthur prefers pnpm over npm for JavaScript projects.",
+    "The staging database is Postgres 17 on Neon.",
+    "Deployments go through the deploy.sh script, never by hand.",
+    "Le client Acme veut ses rapports en PDF le lundi.",
+    "Bob is the release manager for the mobile app.",
+    "Use Go 1.24 for the CLI tools.",
+    "Préférence : réponses courtes, sans emoji."
+  ],
+  "questions": [
+    { "question": "Which SSH key for AWS?", "entry": 1 },
+    { "question": "How do we deploy the site?", "entry": 4 },
+    { "question": "Should I use npm or pnpm here?", "entry": 2 },
+    { "question": "What version of Go?", "entry": 7 },
+    { "question": "Who is Bob?", "entry": 6 },
+    { "question": "Envoie le rapport au client Acme", "entry": 5 },
+    { "question": "Quelles sont mes préférences de réponse ?", "entry": 8 },
+    { "question": "What database does staging use?", "entry": 3 },
+    { "question": "Is postgres the db for staging?", "entry": 3 },
+    { "question": "deploy the new build", "entry": 4 }
+  ]
+}

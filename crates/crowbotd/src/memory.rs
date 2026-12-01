@@ -8,7 +8,7 @@
 //! so the user can read and retire it (`scan.rs`).
 
 use crowbot_protocol::{
-    Event, MemoryAuthor, MemoryChangeKind, MemoryEntry, MemoryOperation, MemoryScope,
+    Event, MemoryAuthor, MemoryChangeKind, MemoryEntry, MemoryOperation, MemoryScope, TurnOrigin,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -180,6 +180,18 @@ impl Section for MemorySection {
     }
 }
 
+/// Whether a turn of this origin recalls memory by the words of its
+/// message: a person's message, the same message sent again, and a
+/// routine's prompt do; a message the daemon writes does not.
+pub fn recalls(origin: TurnOrigin) -> bool {
+    match origin {
+        TurnOrigin::User | TurnOrigin::Retry | TurnOrigin::Routine => true,
+        TurnOrigin::Review | TurnOrigin::Goal | TurnOrigin::Delegation | TurnOrigin::Budget => {
+            false
+        }
+    }
+}
+
 /// The entries not in the system prompt that the message recalls, in a
 /// fence that tells the agent they are memory and not the user's words.
 /// No match, no fence.
@@ -310,7 +322,7 @@ impl Tool for MemoryTool {
     type Input = MemoryInput;
     type Effect = effect::BotState;
     const NAME: &'static str = "memory";
-    const DESCRIPTION: &'static str = "Adds, corrects, or retires entries of your memory in one call: every operation applies, or none does. Memory holds facts that stay true in every session: who the user is, what they prefer, how their projects are set up. What you learn while doing a task (a procedure, the steps that worked) belongs in a skill, not in memory. Scope `bot` is your own memory; scope `user` holds facts about the user that every bot of the user reads. An entry with `core` is in your system prompt in every later session, within 2,200 characters for `bot` and 1,375 for `user`, all core entries of the scope together; any other entry is recalled when a message matches its words. An entry is grounded by the message that started this turn, or by the event `source_event_id` that session_search gave. Keep entries short and true; correct or retire one that changed. A text that reads as a directive to an agent is refused.";
+    const DESCRIPTION: &'static str = "Adds, corrects, or retires entries of your memory in one call: every operation applies, or none does. Memory holds facts that stay true in every session: who the user is, what they prefer, how their projects are set up. What you learn while doing a task (a procedure, the steps that worked) belongs in a skill, not in memory. Scope `bot` is your own memory; scope `user` holds facts about the user that every bot of the user reads. An entry with `core` is in your system prompt in every later session, within 2,200 characters for `bot` and 1,375 for `user`, all core entries of the scope together; any other entry is recalled when a message matches its words. An entry is grounded by the message that started this turn, or by the event `source_event_id` that session_search gave. Keep in core every fact that is true in every session, and merge the facts of one subject into one entry. An entry without `core` is recalled only when a message shares its words. Keep entries short and true; correct or retire one that changed. After each change the tool tells how full the core of each scope is. A text that reads as a directive to an agent is refused.";
     const KINDS: &'static [SessionKind] = &[
         SessionKind::Conversation,
         SessionKind::Routine,
@@ -337,8 +349,11 @@ impl Tool for MemoryTool {
                 default_source: store.turn_event(context.conversation_id)?,
             };
             let results = store.change_memory(&writer, &operations)?;
+            // The agent learns how full its core is after every write, so it
+            // condenses entries before the limit refuses one.
+            let usage = store.core_usage_lines(context.bot_id)?;
             Ok(Applied {
-                output: report(&operations, &results),
+                output: format!("{}\n{usage}", report(&operations, &results)),
                 event: changed(author, &results),
             })
         });
@@ -363,6 +378,21 @@ mod tests {
             replaces: None,
             created_at_ms: 1,
             findings: scan::scan(text),
+        }
+    }
+
+    #[test]
+    fn only_a_person_s_words_a_retry_and_a_routine_recall_memory() {
+        for origin in [TurnOrigin::User, TurnOrigin::Retry, TurnOrigin::Routine] {
+            assert!(recalls(origin), "{origin:?}");
+        }
+        for origin in [
+            TurnOrigin::Delegation,
+            TurnOrigin::Goal,
+            TurnOrigin::Review,
+            TurnOrigin::Budget,
+        ] {
+            assert!(!recalls(origin), "{origin:?}");
         }
     }
 

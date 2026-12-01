@@ -682,3 +682,139 @@ async fn session_search_finds_past_messages_and_tool_calls_of_the_bot_only() {
     assert_eq!(user_texts, ends);
     assert_eq!(client.open(past).await.events.len(), before);
 }
+
+// EP-004 of `tasks/prd-crow-bot-hermes-parity.md`.
+
+/// The text of a tool's answer, as the scripted agent reports it.
+fn call_text(reply: &str) -> &str {
+    reply
+        .strip_prefix("call=")
+        .and_then(|rest| rest.rsplit_once(" failed="))
+        .map_or(reply, |(text, _)| text)
+}
+
+#[tokio::test]
+async fn the_memory_tool_tells_how_full_the_core_of_each_scope_is() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (_, conversation) = bot(&mut client, "Counter").await;
+    let fact = "x".repeat(571);
+    let reply = call_memory(
+        &mut client,
+        conversation,
+        json!([{ "op": "add", "scope": "bot", "text": fact, "core": true }]),
+    )
+    .await;
+    assert!(reply.ends_with("failed=false"), "{reply}");
+    let usage = "Core memory, bot: 571 of 2,200 characters (25%).\nCore memory, user: 0 of 1,375 characters (0%).";
+    assert!(call_text(&reply).ends_with(usage), "{reply}");
+    // The same fact again changes nothing and still tells the usage.
+    let reply = call_memory(
+        &mut client,
+        conversation,
+        json!([{ "op": "add", "scope": "bot", "text": fact, "core": true }]),
+    )
+    .await;
+    assert!(call_text(&reply).contains("Already kept as #"), "{reply}");
+    assert!(call_text(&reply).ends_with(usage), "{reply}");
+    // A change the core limit refuses lists the entries and the usage.
+    let reply = call_memory(
+        &mut client,
+        conversation,
+        json!([{ "op": "add", "scope": "bot", "text": "y".repeat(1_700), "core": true }]),
+    )
+    .await;
+    assert!(reply.ends_with("failed=true"), "{reply}");
+    assert!(call_text(&reply).contains(&fact), "{reply}");
+    assert!(
+        call_text(&reply).ends_with("Core memory, bot: 571 of 2,200 characters (25%)."),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn the_memory_tool_asks_for_few_core_entries() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (_, conversation) = bot(&mut client, "Reader").await;
+    let reply = client
+        .ask(conversation, &format!("mcp tools/list {}", json!({})))
+        .await;
+    let listing: serde_json::Value =
+        serde_json::from_str(reply.strip_prefix("answer=").unwrap()).unwrap();
+    let tools = listing["result"]["tools"].as_array().unwrap();
+    let memory = tools.iter().find(|tool| tool["name"] == "memory").unwrap();
+    let description = memory["description"].as_str().unwrap();
+    for sentence in [
+        "Keep in core every fact that is true in every session, and merge the facts of one subject into one entry.",
+        "An entry without `core` is recalled only when a message shares its words.",
+    ] {
+        assert!(description.contains(sentence), "{description}");
+    }
+}
+
+/// The search corpus of the parity PRD (Appendix C).
+#[derive(serde::Deserialize)]
+struct SearchFixture {
+    messages: Vec<String>,
+    queries: Vec<SearchCase>,
+}
+
+#[derive(serde::Deserialize)]
+struct SearchCase {
+    query: String,
+    message: Option<usize>,
+}
+
+#[tokio::test]
+async fn session_search_finds_each_query_of_the_search_corpus() {
+    let fixture: SearchFixture =
+        serde_json::from_str(include_str!("../../src/history/search_fixture.json")).unwrap();
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, first) = bot(&mut client, "Finder").await;
+    // Each message in its own past conversation, as the bot's answer.
+    let mut pasts = vec![first];
+    for _ in 1..fixture.messages.len() {
+        pasts.push(another_conversation(&mut client, bot_id).await);
+    }
+    for (past, message) in pasts.iter().zip(&fixture.messages) {
+        client.ask(*past, &format!("say {message}")).await;
+    }
+    let running = another_conversation(&mut client, bot_id).await;
+    for case in &fixture.queries {
+        let arguments = json!({ "query": case.query });
+        let reply = client
+            .ask(running, &format!("mcpcall session_search {arguments}"))
+            .await;
+        assert!(reply.ends_with("failed=false"), "{reply}");
+        for (index, past) in pasts.iter().enumerate() {
+            let named = reply.contains(&format!("Conversation {past} "));
+            assert_eq!(
+                named,
+                case.message == Some(index + 1),
+                "{}: {reply}",
+                case.query
+            );
+        }
+        if case.message.is_none() {
+            assert!(reply.contains("No past conversation holds"), "{reply}");
+        }
+    }
+    // A query no message holds whole gives those that hold some of it, and
+    // says so.
+    let arguments = json!({ "query": "Paddle ostrich" });
+    let reply = client
+        .ask(running, &format!("mcpcall session_search {arguments}"))
+        .await;
+    assert!(
+        reply.contains(
+            "No past message holds every word of \"Paddle ostrich\". These hold some of them"
+        ),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(&format!("Conversation {} ", pasts[0])),
+        "{reply}"
+    );
+}

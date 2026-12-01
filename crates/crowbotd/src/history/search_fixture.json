@@ -1,0 +1,19 @@
+{
+  "source": "Appendix C of tasks/prd-crow-bot-hermes-parity.md: each message is in its own past conversation of the bot; each query expects the message it names (1-based), or none.",
+  "messages": [
+    "We migrated the billing service from Stripe to Paddle last week.",
+    "The flaky test was in tests/test_checkout.py, fixed by mocking the clock.",
+    "Arthur asked to rename the CLI from crow to crowbot."
+  ],
+  "queries": [
+    { "query": "Stripe Paddle migration", "message": 1 },
+    { "query": "billing", "message": 1 },
+    { "query": "flaky checkout test", "message": 2 },
+    { "query": "rename CLI", "message": 3 },
+    { "query": "what did we do about payments", "message": null },
+    { "query": "checkout tests", "message": 2 },
+    { "query": "Paddle", "message": 1 },
+    { "query": "migrating billing", "message": 1 },
+    { "query": "CLI", "message": 3 }
+  ]
+}

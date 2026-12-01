@@ -39,21 +39,37 @@ pub struct SectionChange {
 
 /// How many entries a turn's message recalls at most.
 pub const RECALLED_ENTRIES: i64 = 5;
-/// The shortest word of a message that recalls an entry, in characters.
-pub const RECALL_TERM_LENGTH: usize = 4;
+/// The shortest word of a message that recalls an entry, in characters:
+/// "Go", "db", and names such as "Bob" recall their facts.
+pub const RECALL_TERM_LENGTH: usize = 2;
 /// The most words of a message the recall searches with.
 const RECALL_TERMS: usize = 32;
 
-/// Words too common to recall anything by, in the languages the daemon
-/// expects most.
-const RECALL_STOP_WORDS: &[&str] = &[
+/// Words too common to recall anything by, or to find a past message by
+/// when only some words of a query match (`session_search`), in the
+/// languages the daemon expects most: words of 4 characters or more, then
+/// the English and the French words of 2 and 3 characters of Appendix B of
+/// `tasks/prd-crow-bot-hermes-parity.md`. Words a fact needs ("go", "db",
+/// "ssh", "key", "npm") are not here.
+pub(crate) const STOP_WORDS: &[&str] = &[
     "about", "after", "again", "also", "before", "been", "could", "does", "doing", "done", "each",
     "from", "have", "here", "into", "just", "like", "make", "more", "much", "must", "need", "only",
     "other", "please", "should", "some", "than", "that", "them", "then", "there", "these", "they",
     "this", "those", "very", "want", "were", "what", "when", "where", "which", "while", "will",
     "with", "would", "your", "avec", "dans", "elle", "être", "fait", "faire", "leur", "mais",
-    "nous", "pour", "sans", "sont", "tout", "vous",
+    "nous", "pour", "sans", "sont", "tout", "vous", "am", "an", "and", "any", "are", "as", "at",
+    "be", "but", "by", "can", "did", "do", "for", "get", "had", "has", "her", "him", "his", "how",
+    "if", "in", "is", "it", "its", "let", "me", "my", "no", "not", "of", "on", "or", "our", "out",
+    "she", "so", "the", "to", "too", "up", "us", "was", "we", "who", "why", "yes", "you", "au",
+    "aux", "ce", "ces", "de", "des", "du", "en", "est", "et", "il", "ils", "je", "la", "le", "les",
+    "ma", "mes", "mon", "ne", "ni", "nos", "ou", "où", "par", "pas", "qui", "que", "sa", "se",
+    "ses", "si", "son", "ta", "te", "tes", "tu", "un", "une", "vos",
 ];
+
+/// Whether a word, in lower case, is too common to search by.
+pub(crate) fn is_stop_word(word: &str) -> bool {
+    STOP_WORDS.contains(&word)
+}
 
 /// The text of an entry as duplicates are compared: compatibility forms
 /// folded, in lower case, its spaces collapsed, with no final period.
@@ -105,7 +121,7 @@ fn recall_query(text: &str) -> Option<String> {
         .split(|c: char| !c.is_alphanumeric())
     {
         if word.chars().count() < RECALL_TERM_LENGTH
-            || RECALL_STOP_WORDS.contains(&word)
+            || is_stop_word(word)
             || terms.iter().any(|term| term == word)
         {
             continue;
@@ -471,6 +487,29 @@ impl Store {
         Ok(texts.iter().map(|text| text.chars().count()).sum())
     }
 
+    /// How full the core entries of a scope are, as the `memory` tool tells
+    /// the agent: `Core memory, bot: 571 of 2,200 characters (25%).`
+    pub fn core_usage(&self, bot_id: i64, scope: MemoryScope) -> Result<String, StoreError> {
+        let used = self.core_characters(bot_id, scope)?;
+        let limit = scope.core_limit();
+        Ok(format!(
+            "Core memory, {}: {} of {} characters ({}%).",
+            scope_name(scope),
+            grouped(used),
+            grouped(limit),
+            used.saturating_mul(100) / limit.max(1)
+        ))
+    }
+
+    /// The usage of both scopes, one line each, the bot's first.
+    pub fn core_usage_lines(&self, bot_id: i64) -> Result<String, StoreError> {
+        Ok(format!(
+            "{}\n{}",
+            self.core_usage(bot_id, MemoryScope::Bot)?,
+            self.core_usage(bot_id, MemoryScope::User)?
+        ))
+    }
+
     fn core_limit_message(&self, bot_id: i64, scope: MemoryScope) -> Result<String, StoreError> {
         let entries = self.core_memory(bot_id, scope)?;
         let used = self.core_characters(bot_id, scope)?;
@@ -488,6 +527,8 @@ impl Store {
                 crate::memory::shown(entry)
             ));
         }
+        message.push('\n');
+        message.push_str(&self.core_usage(bot_id, scope)?);
         Ok(message)
     }
 
@@ -553,6 +594,19 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(entries)
     }
+}
+
+/// A count with a comma between each group of three digits: `2,200`.
+fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// An entry read from the columns of `ENTRY_COLUMNS` that start at `at`.
@@ -1056,5 +1110,110 @@ mod tests {
             entries[0].findings[0].category,
             ScanCategory::InstructionOverride
         );
+    }
+
+    /// The recall corpus of the parity PRD (Appendix B).
+    #[derive(serde::Deserialize)]
+    struct RecallFixture {
+        entries: Vec<String>,
+        questions: Vec<RecallCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RecallCase {
+        question: String,
+        entry: usize,
+    }
+
+    #[test]
+    fn every_question_of_the_recall_corpus_recalls_its_entry() {
+        let fixture: RecallFixture =
+            serde_json::from_str(include_str!("../memory/recall_fixture.json")).unwrap();
+        let store = store();
+        let (ada, event) = bot(&store, "Ada");
+        let operations: Vec<_> = fixture
+            .entries
+            .iter()
+            .map(|text| add(MemoryScope::Bot, text, false))
+            .collect();
+        let results = store
+            .change_memory(&writer(ada, event), &operations)
+            .unwrap();
+        for case in &fixture.questions {
+            let recalled: Vec<i64> = store
+                .recall(ada, &case.question)
+                .unwrap()
+                .iter()
+                .map(|entry| entry.id)
+                .collect();
+            assert!(
+                recalled.contains(&results[case.entry - 1].entry_id),
+                "{} recalled {recalled:?}",
+                case.question
+            );
+        }
+    }
+
+    #[test]
+    fn recall_reads_short_words_and_names_and_skips_common_ones() {
+        let store = store();
+        let (ada, event) = bot(&store, "Ada");
+        store
+            .change_memory(
+                &writer(ada, event),
+                &[
+                    add(
+                        MemoryScope::Bot,
+                        "Zoé is the user's co-founder and handles sales.",
+                        false,
+                    ),
+                    add(MemoryScope::Bot, "Zoé lives in Lyon.", true),
+                ],
+            )
+            .unwrap();
+        let recalled = store.recall(ada, "Who is Zoé?").unwrap();
+        assert_eq!(recalled.len(), 1, "a core entry is never recalled");
+        assert_eq!(
+            recalled[0].text,
+            "Zoé is the user's co-founder and handles sales."
+        );
+        assert_eq!(recalled_query("Who is it? I am, a b c"), None);
+        assert_eq!(recalled_query("Où est-ce que tu ?"), None);
+        assert_eq!(
+            recalled_query("What db for Go?").as_deref(),
+            Some("\"db\" OR \"go\"")
+        );
+    }
+
+    fn recalled_query(text: &str) -> Option<String> {
+        recall_query(text)
+    }
+
+    #[test]
+    fn the_usage_of_the_core_reads_as_characters_of_its_limit() {
+        let store = store();
+        let (ada, event) = bot(&store, "Ada");
+        store
+            .change_memory(
+                &writer(ada, event),
+                &[add(MemoryScope::Bot, &"x".repeat(571), true)],
+            )
+            .unwrap();
+        assert_eq!(
+            store.core_usage_lines(ada).unwrap(),
+            "Core memory, bot: 571 of 2,200 characters (25%).\nCore memory, user: 0 of 1,375 characters (0%)."
+        );
+        let message = refusal(store.change_memory(
+            &writer(ada, event),
+            &[add(MemoryScope::Bot, &"y".repeat(1_700), true)],
+        ));
+        assert!(
+            message.ends_with("\nCore memory, bot: 571 of 2,200 characters (25%)."),
+            "{message}"
+        );
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
     }
 }

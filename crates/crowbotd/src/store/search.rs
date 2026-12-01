@@ -39,6 +39,29 @@ fn match_expression(terms: &[&str]) -> String {
         .join(" ")
 }
 
+/// Where a word, or another form of it, first shows in a text in lower
+/// case: the word itself, else the longest start of it of 4 characters or
+/// more ("migrat" for "migration" in "migrated").
+fn find_form(lower: &str, term: &str) -> Option<usize> {
+    let characters: Vec<char> = term.chars().collect();
+    let shortest = characters.len().min(4);
+    (shortest..=characters.len())
+        .rev()
+        .find_map(|length| lower.find(&characters[..length].iter().collect::<String>()))
+}
+
+/// A query of any of these words, for the last pass of a history search;
+/// `None` when every word is too common to search by.
+fn any_word_expression(terms: &[&str]) -> Option<String> {
+    let words: Vec<String> = terms
+        .iter()
+        .map(|term| term.to_lowercase())
+        .filter(|term| !super::memory::is_stop_word(term))
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" OR "))
+}
+
 fn char_start(text: &str, characters: usize) -> usize {
     text.char_indices()
         .nth(characters)
@@ -49,7 +72,7 @@ fn snippet(text: &str, terms: &[&str]) -> String {
     let lower = text.to_lowercase();
     let found = terms
         .iter()
-        .filter_map(|term| lower.find(&term.to_lowercase()))
+        .filter_map(|term| find_form(&lower, &term.to_lowercase()))
         .min()
         .filter(|at| text.is_char_boundary(*at))
         .unwrap_or(0);
@@ -210,13 +233,34 @@ pub enum HistorySearch {
     /// No word of the query is as long as `SEARCH_MESSAGE_TERM_LENGTH`, so
     /// nothing was searched.
     TooShort,
+    /// Events that hold every word of the query, as written or in another
+    /// form of it.
     Found(Vec<HistoryConversation>),
+    /// No event holds every word: these hold some of them, the best match
+    /// first.
+    SomeWords(Vec<HistoryConversation>),
+}
+
+/// One pass of a history search: the index it reads, and how it orders
+/// what it finds.
+#[derive(Debug, Clone, Copy)]
+enum Pass {
+    /// Every word, as fragments of text (`event_text`, trigrams).
+    Fragments,
+    /// Every word, in any of its forms (`event_words`, porter).
+    Forms,
+    /// Any word but the common ones, in any form, the best match first.
+    AnyWord,
 }
 
 impl Store {
     /// Searches the messages and tool calls of a bot's conversations, except
-    /// `running`, by every word of the query, and groups the hits by
-    /// conversation, the most recent hit first. It reads the database only.
+    /// `running` and its reviews' conversations, and groups the hits by
+    /// conversation. It looks for every word of the query as fragments of
+    /// text, the most recent hit first; when nothing holds them all, for
+    /// every word in any of its forms; and when nothing does either, for
+    /// any word that is not a common one, the best match first. It reads
+    /// the database only.
     pub fn search_history(
         &self,
         bot_id: i64,
@@ -228,33 +272,62 @@ impl Store {
         if terms.is_empty() {
             return Ok(HistorySearch::TooShort);
         }
-        let mut statement = self.connection.prepare(
+        let every = match_expression(&terms);
+        let found = self.history_pass(bot_id, running, Pass::Fragments, &every, &terms)?;
+        if !found.is_empty() {
+            return Ok(HistorySearch::Found(found));
+        }
+        let found = self.history_pass(bot_id, running, Pass::Forms, &every, &terms)?;
+        if !found.is_empty() {
+            return Ok(HistorySearch::Found(found));
+        }
+        let Some(any) = any_word_expression(&terms) else {
+            return Ok(HistorySearch::Found(Vec::new()));
+        };
+        let found = self.history_pass(bot_id, running, Pass::AnyWord, &any, &terms)?;
+        Ok(if found.is_empty() {
+            HistorySearch::Found(found)
+        } else {
+            HistorySearch::SomeWords(found)
+        })
+    }
+
+    fn history_pass(
+        &self,
+        bot_id: i64,
+        running: i64,
+        pass: Pass,
+        expression: &str,
+        terms: &[&str],
+    ) -> Result<Vec<HistoryConversation>, StoreError> {
+        let (table, order) = match pass {
+            Pass::Fragments => ("event_text", "event_text.rowid DESC"),
+            Pass::Forms => ("event_words", "event_words.rowid DESC"),
+            Pass::AnyWord => ("event_words", "bm25(event_words), event_words.rowid DESC"),
+        };
+        let mut statement = self.connection.prepare(&format!(
             "SELECT e.id, e.conversation_id, e.payload, e.created_at_ms, c.title,
                 (SELECT MAX(created_at_ms) FROM events WHERE conversation_id = c.id)
-             FROM event_text
-             JOIN events e ON e.id = event_text.rowid
+             FROM {table}
+             JOIN events e ON e.id = {table}.rowid
              JOIN conversations c ON c.id = e.conversation_id
-             WHERE event_text MATCH ?1 AND c.bot_id = ?2 AND c.id != ?3
+             WHERE {table} MATCH ?1 AND c.bot_id = ?2 AND c.id != ?3
                 AND e.kind IN ('user_text', 'message_text', 'tool_call_started')
-                -- The prompt of a review quotes work found where it was done.
-                AND NOT (e.kind = 'user_text'
-                    AND EXISTS (SELECT 1 FROM reviews r WHERE r.conversation_id = c.id))
-             ORDER BY event_text.rowid DESC LIMIT ?4",
-        )?;
+                -- A review quotes and restates work found where it was done.
+                AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.conversation_id = c.id)
+             ORDER BY {order} LIMIT ?4"
+        ))?;
         let rows = statement
-            .query_map(
-                params![match_expression(&terms), bot_id, running, HISTORY_ROWS],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, Option<i64>>(5)?,
-                    ))
-                },
-            )?
+            .query_map(params![expression, bot_id, running, HISTORY_ROWS], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut found: Vec<HistoryConversation> = Vec::new();
         for (event_id, conversation_id, payload, at_ms, title, last) in rows {
@@ -292,11 +365,11 @@ impl Store {
                     event_id,
                     at_ms,
                     author,
-                    snippet: snippet(&text, &terms),
+                    snippet: snippet(&text, terms),
                 });
             }
         }
-        Ok(HistorySearch::Found(found))
+        Ok(found)
     }
 
     /// The events around `event_id` in a conversation of the bot: up to
@@ -357,7 +430,8 @@ mod tests {
 
     use super::super::{
         EventsWindow, NewBot, SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
-        SCHEMA_V7, SCHEMA_V8, SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_VERSION,
+        SCHEMA_V7, SCHEMA_V8, SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13,
+        SCHEMA_V14, SCHEMA_V15, SCHEMA_V16, SCHEMA_V17, SCHEMA_V18, SCHEMA_VERSION,
     };
     use super::*;
 
@@ -1037,5 +1111,230 @@ mod tests {
         }
         assert_eq!(found(&store, "pterodactyl"), 1);
         assert_eq!(found(&store, "sparrow"), 20);
+    }
+
+    /// The search corpus of the parity PRD (Appendix C).
+    #[derive(serde::Deserialize)]
+    struct SearchFixture {
+        messages: Vec<String>,
+        queries: Vec<SearchCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SearchCase {
+        query: String,
+        message: Option<usize>,
+    }
+
+    fn hit_events(search: &HistorySearch) -> Vec<i64> {
+        match search {
+            HistorySearch::TooShort => Vec::new(),
+            HistorySearch::Found(groups) | HistorySearch::SomeWords(groups) => groups
+                .iter()
+                .flat_map(|group| group.hits.iter().map(|hit| hit.event_id))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn every_query_of_the_search_corpus_finds_what_it_expects() {
+        let fixture: SearchFixture =
+            serde_json::from_str(include_str!("../history/search_fixture.json")).unwrap();
+        let store = store();
+        let (ada, running) = bot(&store, "Ada", "");
+        let mut events = Vec::new();
+        for message in &fixture.messages {
+            let past = store.new_conversation(ada).unwrap().unwrap().id;
+            events.push(
+                store
+                    .append(past, &Event::user_text(message.clone()))
+                    .unwrap(),
+            );
+        }
+        for case in &fixture.queries {
+            let found = hit_events(&store.search_history(ada, running, &case.query).unwrap());
+            let expected: Vec<i64> = case.message.map(|at| events[at - 1]).into_iter().collect();
+            assert_eq!(found, expected, "{}", case.query);
+        }
+    }
+
+    #[test]
+    fn a_history_search_tries_fragments_then_word_forms_then_any_word() {
+        let store = store();
+        let (ada, running) = bot(&store, "Ada", "");
+        let (_, rival) = bot(&store, "Rival", "");
+        let past = store.new_conversation(ada).unwrap().unwrap().id;
+        let (asked, answered) = turn(
+            &store,
+            past,
+            "We migrated the billing service",
+            "The pelican flew home",
+        );
+        let tool = tool_call(&store, past, "Run the deployments", "deploy.sh");
+        turn(&store, rival, "We migrated the billing service", "ok");
+        // Fragments come first, as before: "migrat" is inside "migrated".
+        assert_eq!(
+            hit_events(
+                &store
+                    .search_history(ada, running, "migrat billing")
+                    .unwrap()
+            ),
+            [asked]
+        );
+        // Word forms find what fragments miss, tool calls included.
+        let forms = store
+            .search_history(ada, running, "migrations billed")
+            .unwrap();
+        assert!(matches!(forms, HistorySearch::Found(_)), "{forms:?}");
+        assert_eq!(hit_events(&forms), [asked]);
+        assert_eq!(
+            hit_events(&store.search_history(ada, running, "deployment").unwrap()),
+            [tool]
+        );
+        // No message holds every word: those that hold some come, the best
+        // first, and common words count for nothing.
+        let some = store
+            .search_history(ada, running, "pelican billing ostrich")
+            .unwrap();
+        assert!(matches!(some, HistorySearch::SomeWords(_)), "{some:?}");
+        let mut hits = hit_events(&some);
+        hits.sort_unstable();
+        assert_eq!(hits, [asked, answered]);
+        assert_eq!(
+            store
+                .search_history(ada, running, "what about ostrich")
+                .unwrap(),
+            HistorySearch::Found(Vec::new())
+        );
+        // The running conversation and a review's prompt stay out of every
+        // pass.
+        assert_eq!(
+            store.search_history(ada, past, "pelican ostrich").unwrap(),
+            HistorySearch::Found(Vec::new())
+        );
+        assert_eq!(
+            store.search_history(ada, running, "ab cd").unwrap(),
+            HistorySearch::TooShort
+        );
+    }
+
+    #[test]
+    fn a_review_s_conversation_is_left_out_of_every_pass() {
+        let store = store();
+        let (ada, running) = bot(&store, "Ada", "");
+        let review = store.new_conversation(ada).unwrap().unwrap().id;
+        let (asked, answered) = turn(
+            &store,
+            review,
+            "Review: we migrated billing",
+            "Kept: billing migrated to Paddle",
+        );
+        let tool = tool_call(&store, review, "memory billing", "migrated");
+        store
+            .connection
+            .execute(
+                "INSERT INTO reviews (conversation_id, bot_id, reviewed_conversation_id,
+                    after_event_id, skills, memory, created_at_ms)
+                 VALUES (?2, ?1, ?2, 0, 1, 1, 1)",
+                params![ada, review],
+            )
+            .unwrap();
+        // Fragments, word forms, then any word: none reaches the review.
+        for query in [
+            "migrated billing",
+            "migrations billed",
+            "migrations ostrich",
+        ] {
+            let found = hit_events(&store.search_history(ada, running, query).unwrap());
+            for event in [asked, answered, tool] {
+                assert!(!found.contains(&event), "{query}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_18_database_indexes_its_stored_words_in_their_forms() {
+        let connection = Connection::open_in_memory().unwrap();
+        for schema in [
+            SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+            SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15,
+            SCHEMA_V16, SCHEMA_V17, SCHEMA_V18,
+        ] {
+            connection.execute_batch(schema).unwrap();
+        }
+        connection.pragma_update(None, "user_version", 18).unwrap();
+        connection
+            .execute_batch(
+                r##"INSERT INTO bots (name, avatar_color, avatar_glyph, provider, workspace, created_at_ms)
+                    VALUES ('Atlas', '#3b82f6', 'A', 'claude', '/work', 5);
+                 INSERT INTO conversations (bot_id, provider, cwd, created_at_ms)
+                    VALUES (1, 'claude', '/work', 6), (1, 'claude', '/work', 6);
+                 UPDATE bots SET current_conversation_id = 2;
+                 INSERT INTO events (conversation_id, kind, payload, created_at_ms) VALUES
+                    (1, 'user_text', '{"type":"user_text","data":"We migrated the billing service"}', 7),
+                    (1, 'message_text', '{"type":"message_text","data":"Deployments go through"}', 8),
+                    (1, 'tool_call_started', '{"type":"tool_call_started","data":{"id":"t","title":"Ran the checkouts","input":"make"}}', 9),
+                    (1, 'turn_ended', '{"type":"turn_ended","data":"completed"}', 10);
+                 INSERT INTO memory (scope, bot_id, text, normalized, author, created_at_ms)
+                    VALUES ('bot', 1, 'Préférence : réponses courtes', 'p', 'bot', 11),
+                        ('bot', 1, 'A retired preference', 'r', 'bot', 12);
+                 UPDATE memory SET retired_at_ms = 13 WHERE id = 2;"##,
+            )
+            .unwrap();
+        let store = Store::from_connection(connection).unwrap();
+        let version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        for table in ["memory_text", "event_words"] {
+            let sql: String = store
+                .connection
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                sql.contains("tokenize = 'porter unicode61 remove_diacritics 2'"),
+                "{sql}"
+            );
+        }
+        for (query, event) in [("migrations", 1), ("deploy", 2), ("checkout", 3)] {
+            assert_eq!(
+                hit_events(&store.search_history(1, 2, query).unwrap()),
+                [event],
+                "{query}"
+            );
+        }
+        // Every memory entry stays readable, and the active one is recalled
+        // by another form of its words.
+        assert_eq!(store.memory(1).unwrap().len(), 1);
+        let recalled = store.recall(1, "mes préférences de réponse").unwrap();
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].text, "Préférence : réponses courtes");
+        assert!(store.recall(1, "retired").unwrap().is_empty());
+        // What is stored from now on is indexed in the same transaction.
+        let later = store
+            .append(2, &Event::MessageText("The ostriches ran".to_owned()))
+            .unwrap();
+        assert_eq!(
+            hit_events(&store.search_history(1, 1, "ostrich").unwrap()),
+            [later]
+        );
+        store
+            .connection
+            .execute("DELETE FROM events WHERE id = ?1", params![later])
+            .unwrap();
+        let left: i64 = store
+            .connection
+            .query_row(
+                "SELECT count(*) FROM event_words WHERE event_words MATCH 'ostrich'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

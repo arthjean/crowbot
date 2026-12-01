@@ -415,7 +415,12 @@ async fn a_version_4_database_migrates_and_its_older_events_still_load() {
 
     let database = rusqlite::Connection::open(daemon.database()).unwrap();
     let count = |sql: &str| -> i64 { database.query_row(sql, [], |row| row.get(0)).unwrap() };
-    assert_eq!(count("PRAGMA user_version"), 18);
+    assert_eq!(count("PRAGMA user_version"), 19);
+    // The words of the stored messages are indexed in their forms.
+    assert_eq!(
+        count("SELECT COUNT(*) FROM event_words WHERE event_words MATCH 'planning trips'"),
+        1
+    );
     assert_eq!(count("SELECT COUNT(*) FROM goals"), 0);
     assert_eq!(count("SELECT COUNT(*) FROM delegations"), 0);
     assert_eq!(count("SELECT COUNT(*) FROM checkpoints"), 0);

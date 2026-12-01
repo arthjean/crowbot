@@ -18,6 +18,7 @@ mod memory;
 mod prompt;
 mod providers;
 mod queue;
+mod recall;
 mod recovery;
 mod routines;
 mod runtimes;
