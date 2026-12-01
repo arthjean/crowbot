@@ -14,9 +14,10 @@ use jiff::civil::{Date, DateTime};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 
 /// How many days a search for the next occurrence of a cron expression
-/// looks ahead: nine years cover the 29th of February of any leap year,
-/// around a century that skips one.
-const SEARCH_DAYS: u32 = 366 * 9;
+/// looks ahead: the Gregorian calendar repeats every 400 years, days of the
+/// week included, so a day that the fields allow comes within one cycle or
+/// never. The 29th of February on a Monday can be 40 years away.
+const SEARCH_DAYS: u32 = 146_097 + 366;
 
 const FIELDS: [Field; 5] = [
     Field {
@@ -69,10 +70,9 @@ pub struct Cron {
     days: u32,
     months: u16,
     weekdays: u8,
-    /// The day of the month, or the day of the week, was written `*`: the
-    /// other field alone then decides the day, and with neither every day
-    /// is one. Two restricted fields allow a day either one allows, as cron
-    /// does.
+    /// The day of the month, or the day of the week, starts with `*` (`*`,
+    /// `*/2`). As in Vixie cron, a day must then be allowed by both fields;
+    /// when neither starts with `*`, a day either field allows is one.
     any_day: bool,
     any_weekday: bool,
 }
@@ -102,7 +102,7 @@ pub fn parse_cron(expression: &str) -> Result<Cron, String> {
         any_day: fields[2].starts_with('*'),
         any_weekday: fields[4].starts_with('*'),
     };
-    if cron.any_weekday && !cron.any_day && !cron.some_month_has_a_day() {
+    if (cron.any_day || cron.any_weekday) && !cron.some_month_has_a_day() {
         return Err(format!(
             "The day of the month field `{}` names no day that its months have, so the routine would never run.",
             fields[2]
@@ -121,6 +121,14 @@ fn parse_field(text: &str, field: &Field) -> Result<u64, String> {
                     .map_err(|_| format!("has a step `{step}` that is not a number."))?;
                 if step == 0 {
                     return Err("has a step of 0.".to_owned());
+                }
+                // A step past the field's span would allow its first value
+                // alone, and a huge one overflows the walk below.
+                let span = field.high - field.low + 1;
+                if step > span {
+                    return Err(format!(
+                        "has a step of {step}, more than the {span} values of the field."
+                    ));
                 }
                 (range, step)
             }
@@ -141,7 +149,10 @@ fn parse_field(text: &str, field: &Field) -> Result<u64, String> {
         let mut at = low;
         while at <= high {
             bits |= 1 << at;
-            at += step;
+            let Some(next) = at.checked_add(step) else {
+                break;
+            };
+            at = next;
         }
     }
     Ok(bits)
@@ -183,11 +194,10 @@ impl Cron {
         }
         let day = self.days & (1 << date.day()) != 0;
         let weekday = self.weekdays & (1 << date.weekday().to_sunday_zero_offset()) != 0;
-        match (self.any_day, self.any_weekday) {
-            (true, true) => true,
-            (true, false) => weekday,
-            (false, true) => day,
-            (false, false) => day || weekday,
+        if self.any_day || self.any_weekday {
+            day && weekday
+        } else {
+            day || weekday
         }
     }
 
@@ -514,6 +524,234 @@ mod tests {
         let leap = cron("0 0 29 2 *", "UTC");
         let next = leap.next_after(at("2026-11-24T00:00:00Z")).unwrap();
         assert_eq!(shown(next, "UTC"), "2028-02-29T00:00+00:00");
+    }
+
+    /// The first `count` occurrences after `start`, on the clock of `zone`.
+    fn occurrences(expression: &str, zone: &str, start: &str, count: usize) -> Vec<String> {
+        cron(expression, zone)
+            .upcoming(at(start), count)
+            .iter()
+            .map(|ms| shown(*ms, zone))
+            .collect()
+    }
+
+    #[test]
+    fn day_fields_combine_as_vixie_cron_combines_them() {
+        // A field that starts with `*` makes both day fields apply.
+        let start = "2026-12-01T00:00:00Z";
+        assert_eq!(
+            occurrences("0 0 */2 * *", "UTC", start, 4),
+            [
+                "2026-12-03T00:00+00:00",
+                "2026-12-05T00:00+00:00",
+                "2026-12-07T00:00+00:00",
+                "2026-12-09T00:00+00:00",
+            ]
+        );
+        assert_eq!(
+            occurrences("0 0 */31 2 *", "UTC", start, 4),
+            [
+                "2027-02-01T00:00+00:00",
+                "2028-02-01T00:00+00:00",
+                "2029-02-01T00:00+00:00",
+                "2030-02-01T00:00+00:00",
+            ]
+        );
+        // Odd days that are Mondays.
+        assert_eq!(
+            occurrences("0 0 */2 * 1", "UTC", start, 4),
+            [
+                "2026-12-07T00:00+00:00",
+                "2026-12-21T00:00+00:00",
+                "2027-01-11T00:00+00:00",
+                "2027-01-25T00:00+00:00",
+            ]
+        );
+        // Neither starts with `*`: a day either field allows.
+        assert_eq!(
+            occurrences("0 0 1,15 * 1", "UTC", start, 3),
+            [
+                "2026-12-07T00:00+00:00",
+                "2026-12-14T00:00+00:00",
+                "2026-12-15T00:00+00:00",
+            ]
+        );
+        // The 1st of February on a Monday: 11 years apart, past the nine
+        // years a search once looked ahead.
+        assert_eq!(
+            occurrences("0 0 */31 2 1", "UTC", start, 2),
+            ["2027-02-01T00:00+00:00", "2038-02-01T00:00+00:00"]
+        );
+        // A day of the month that no month of the field has never runs.
+        let never = parse_cron("0 0 30 2 *").unwrap_err();
+        assert!(never.contains("The day of the month field"), "{never}");
+        assert!(never.contains("never run"), "{never}");
+    }
+
+    #[test]
+    fn the_agreed_cases_of_the_parity_corpus_keep_their_instants() {
+        // Appendix D of `tasks/prd-crow-bot-hermes-parity.md`, table
+        // "Agreed": the first four occurrences strictly after the start.
+        let cases: [(&str, &str, &str, [&str; 4]); 10] = [
+            (
+                "30 2 * * *",
+                "Europe/Paris",
+                "2026-10-24T12:00:00Z",
+                [
+                    "2026-10-25T02:30+02:00",
+                    "2026-10-26T02:30+01:00",
+                    "2026-10-27T02:30+01:00",
+                    "2026-10-28T02:30+01:00",
+                ],
+            ),
+            (
+                "*/15 * * * *",
+                "America/New_York",
+                "2026-03-08T06:50:00Z",
+                [
+                    "2026-03-08T03:00-04:00",
+                    "2026-03-08T03:15-04:00",
+                    "2026-03-08T03:30-04:00",
+                    "2026-03-08T03:45-04:00",
+                ],
+            ),
+            (
+                "0 0 1 * fri",
+                "UTC",
+                "2026-11-24T00:00:00Z",
+                [
+                    "2026-11-27T00:00+00:00",
+                    "2026-12-01T00:00+00:00",
+                    "2026-12-04T00:00+00:00",
+                    "2026-12-11T00:00+00:00",
+                ],
+            ),
+            (
+                "0 9 * * MON-FRI",
+                "Asia/Kolkata",
+                "2026-11-27T10:00:00Z",
+                [
+                    "2026-11-30T09:00+05:30",
+                    "2026-12-01T09:00+05:30",
+                    "2026-12-02T09:00+05:30",
+                    "2026-12-03T09:00+05:30",
+                ],
+            ),
+            (
+                "0 0 29 2 *",
+                "UTC",
+                "2026-11-24T00:00:00Z",
+                [
+                    "2028-02-29T00:00+00:00",
+                    "2032-02-29T00:00+00:00",
+                    "2036-02-29T00:00+00:00",
+                    "2040-02-29T00:00+00:00",
+                ],
+            ),
+            (
+                "5/20 * * * *",
+                "UTC",
+                "2026-11-24T00:00:00Z",
+                [
+                    "2026-11-24T00:05+00:00",
+                    "2026-11-24T00:25+00:00",
+                    "2026-11-24T00:45+00:00",
+                    "2026-11-24T01:05+00:00",
+                ],
+            ),
+            (
+                "0 0 * * 7",
+                "UTC",
+                "2026-11-28T00:00:00Z",
+                [
+                    "2026-11-29T00:00+00:00",
+                    "2026-12-06T00:00+00:00",
+                    "2026-12-13T00:00+00:00",
+                    "2026-12-20T00:00+00:00",
+                ],
+            ),
+            (
+                "0 1 * * *",
+                "Australia/Lord_Howe",
+                "2026-10-03T12:00:00Z",
+                [
+                    "2026-10-04T01:00+10:30",
+                    "2026-10-05T01:00+11:00",
+                    "2026-10-06T01:00+11:00",
+                    "2026-10-07T01:00+11:00",
+                ],
+            ),
+            (
+                "0 0 * JAN-MAR/2 *",
+                "Pacific/Apia",
+                "2026-11-30T00:00:00Z",
+                [
+                    "2027-01-01T00:00+13:00",
+                    "2027-01-02T00:00+13:00",
+                    "2027-01-03T00:00+13:00",
+                    "2027-01-04T00:00+13:00",
+                ],
+            ),
+            (
+                "0 9 1-7 * 1",
+                "UTC",
+                "2026-11-30T00:00:00Z",
+                [
+                    "2026-11-30T09:00+00:00",
+                    "2026-12-01T09:00+00:00",
+                    "2026-12-02T09:00+00:00",
+                    "2026-12-03T09:00+00:00",
+                ],
+            ),
+        ];
+        for (expression, zone, start, expected) in cases {
+            assert_eq!(
+                occurrences(expression, zone, start, 4),
+                expected,
+                "{expression} in {zone} after {start}"
+            );
+        }
+        assert!(parse_cron("@daily").unwrap_err().contains("five fields"));
+        // Kept as Vixie reads it: a step from a day of the week runs to the
+        // end of the field, where 7 is Sunday.
+        assert_eq!(
+            occurrences("0 12 * * 1/2", "UTC", "2026-11-30T00:00:00Z", 4),
+            [
+                "2026-11-30T12:00+00:00",
+                "2026-12-02T12:00+00:00",
+                "2026-12-04T12:00+00:00",
+                "2026-12-06T12:00+00:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_step_that_exceeds_its_field_is_refused_and_named() {
+        for (expression, field) in [
+            ("1/4294967295 * * * *", "minute"),
+            ("59/4294967295 * * * *", "minute"),
+            ("*/61 * * * *", "minute"),
+            ("0 0 */32 * *", "day of the month"),
+            ("0 */25 * * *", "hour"),
+            ("0 0 * */13 *", "month"),
+            ("0 0 * * */9", "day of the week"),
+            ("1/99999999999 * * * *", "minute"),
+        ] {
+            let error = parse_cron(expression).unwrap_err();
+            assert!(
+                error.contains(&format!("The {field} field")),
+                "{expression}: {error}"
+            );
+        }
+        // A step of the whole field allows its first value alone.
+        assert_eq!(
+            occurrences("*/60 * * * *", "UTC", "2026-12-01T00:00:00Z", 3),
+            [
+                "2026-12-01T01:00+00:00",
+                "2026-12-01T02:00+00:00",
+                "2026-12-01T03:00+00:00",
+            ]
+        );
     }
 
     #[test]

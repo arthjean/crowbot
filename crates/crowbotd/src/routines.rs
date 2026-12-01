@@ -101,8 +101,9 @@ pub fn decide(row: &RoutineRow, now: i64) -> Option<Decision> {
         let checked = match schedule::check(&routine.schedule) {
             Ok(checked) => checked,
             Err(message) => {
-                // A zone the system no longer knows: the routine waits for
-                // a person, who reads why.
+                // A zone the system no longer knows, or an expression an
+                // earlier daemon stored and this one refuses (a step past
+                // its field): the routine waits for a person, who reads why.
                 return Some(Decision {
                     fire: Fire {
                         state: RoutineState::Paused,

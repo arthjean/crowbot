@@ -870,6 +870,99 @@ async fn a_proposed_prompt_with_a_scan_finding_shows_it_to_the_person() {
     );
 }
 
+/// EP-005 of the parity PRD: a step past its field is refused with the
+/// field it is in, from a client and from a bot, and the connection keeps
+/// answering.
+const OVERFLOW: &str = "1/4294967295 * * * *";
+
+#[tokio::test]
+async fn a_cron_step_that_overflows_is_refused_and_the_connection_answers() {
+    let daemon = Daemon::start_with_clock(start(), None);
+    let mut client = daemon.client().await;
+    let (bot_id, _) = bot(&mut client, "Ada").await;
+    limit(&mut client, bot_id, true).await;
+    let schedule = Schedule::Cron {
+        expression: OVERFLOW.to_owned(),
+        zone: "UTC".to_owned(),
+    };
+    client
+        .send(ClientMessage::CreateRoutine {
+            bot_id,
+            draft: draft("Overflow", schedule, "say hi"),
+        })
+        .await;
+    let (field, message) = client
+        .until(|message| match message {
+            ServerMessage::InvalidField { field, message } => Some((field, message)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(field, "schedule");
+    assert!(message.contains("The minute field"), "{message}");
+    // The same connection answers the next message.
+    assert!(routines(&mut client, bot_id).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_bot_s_cron_step_that_overflows_fails_the_call_before_any_request() {
+    let daemon = Daemon::start_with_clock(start(), None);
+    let mut client = daemon.client().await;
+    let (bot_id, conversation) = bot(&mut client, "Ada").await;
+    limit(&mut client, bot_id, false).await;
+    let arguments = json!({
+        "action": "create",
+        "name": "Overflow",
+        "cron": OVERFLOW,
+        "zone": "UTC",
+        "prompt": "say hi",
+    });
+    client
+        .say(conversation, &format!("mcpcall schedule {arguments}"))
+        .await;
+    let mut asked = false;
+    let mut reply = String::new();
+    loop {
+        match event_of(client.next().await, conversation) {
+            Some(Event::ApprovalRequested { .. }) => asked = true,
+            Some(Event::MessageText(text)) => reply.push_str(&text),
+            Some(event) if event.ends_turn() => break,
+            _ => {}
+        }
+    }
+    assert!(!asked);
+    assert!(reply.contains("The minute field"), "{reply}");
+    assert!(routines(&mut client, bot_id).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_bot_s_routine_every_two_days_shows_occurrences_two_days_apart() {
+    // 2026-12-01T00:00Z on the test clock: 01:00 in Paris.
+    let t0 = 1_796_083_200_000;
+    let daemon = Daemon::start_with_clock(t0, None);
+    let mut client = daemon.client().await;
+    let (bot_id, conversation) = bot(&mut client, "Ada").await;
+    limit(&mut client, bot_id, false).await;
+    let arguments = json!({
+        "action": "create",
+        "name": "Every other day",
+        "cron": "0 8 */2 * *",
+        "zone": "Europe/Paris",
+        "prompt": "say hi",
+    });
+    client
+        .say(conversation, &format!("mcpcall schedule {arguments}"))
+        .await;
+    let (_, target) = until_request(&mut client, conversation).await;
+    let next = target
+        .lines()
+        .find(|line| line.starts_with("Next occurrences:"))
+        .unwrap();
+    assert_eq!(
+        next,
+        "Next occurrences: 2026-12-01 08:00 CET (Europe/Paris); 2026-12-03 08:00 CET (Europe/Paris); 2026-12-05 08:00 CET (Europe/Paris)."
+    );
+}
+
 #[tokio::test]
 async fn a_client_creates_pauses_resumes_runs_and_deletes_a_routine() {
     let t0 = start();
