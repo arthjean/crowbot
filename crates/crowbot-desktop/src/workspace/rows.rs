@@ -223,7 +223,11 @@ pub(super) fn notice_text(notice: &Notice) -> String {
             exit_code,
         } => goal_checked_text(command, *outcome, *exit_code),
         Notice::GoalEnded { end, turns } => goal_ended_text(*end, *turns),
-        Notice::GoalPaused { cause, turns } => goal_paused_text(*cause, *turns),
+        Notice::GoalPaused {
+            cause,
+            turns,
+            check,
+        } => goal_paused_text(*cause, *turns, check.as_deref()),
         Notice::GoalResumed => {
             "You resumed the goal. The bot works toward it again, with its count of turns at zero."
                 .to_owned()
@@ -291,7 +295,7 @@ fn goal_ended_text(end: GoalEnd, turns: u32) -> String {
 }
 
 /// Why Crow Bot paused the goal, and what a person may do.
-fn goal_paused_text(cause: GoalPause, turns: u32) -> String {
+fn goal_paused_text(cause: GoalPause, turns: u32, check: Option<&str>) -> String {
     let why = match cause {
         GoalPause::TurnLimit => format!("it worked through its {}", turns_text(turns)),
         GoalPause::TurnFailed => "a turn of it failed".to_owned(),
@@ -299,6 +303,10 @@ fn goal_paused_text(cause: GoalPause, turns: u32) -> String {
         GoalPause::TurnInterrupted => "a turn of it was interrupted".to_owned(),
         GoalPause::NoVerdict => "the bot ended a turn without saying whether it is met".to_owned(),
         GoalPause::CheckDeclined => "a check was not allowed to run".to_owned(),
+        GoalPause::CheckFailing => match check {
+            Some(check) => format!("the check {check} kept failing, turn after turn"),
+            None => "a check kept failing, turn after turn".to_owned(),
+        },
         GoalPause::NotStarted => "the turn that would continue it did not start".to_owned(),
         GoalPause::DaemonRestarted => "Crow Bot restarted".to_owned(),
         GoalPause::Other => "this version of Crow Bot does not know the reason".to_owned(),
@@ -1588,8 +1596,17 @@ mod tests {
             notice_text(&Notice::GoalPaused {
                 cause: GoalPause::TurnLimit,
                 turns: 20,
+                check: None,
             }),
             "Crow Bot paused the goal: it worked through its 20 turns. Resume it to go on."
+        );
+        assert_eq!(
+            notice_text(&Notice::GoalPaused {
+                cause: GoalPause::CheckFailing,
+                turns: 4,
+                check: Some("cargo test".to_owned()),
+            }),
+            "Crow Bot paused the goal: the check cargo test kept failing, turn after turn. Resume it to go on."
         );
         assert_eq!(
             notice_text(&Notice::GoalResumed),

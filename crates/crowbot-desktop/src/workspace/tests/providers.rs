@@ -793,8 +793,9 @@ fn a_goal_opens_as_notices_its_turns_and_a_waiting_check(cx: &mut TestAppContext
                 exit_code: Some(101),
             },
             Event::GoalPaused {
-                cause: GoalPause::NoVerdict,
-                turns: 1,
+                cause: GoalPause::CheckFailing,
+                turns: 4,
+                check: Some("cargo test".to_owned()),
             },
             Event::GoalResumed,
             Event::GoalEnded {
@@ -838,6 +839,15 @@ fn a_goal_opens_as_notices_its_turns_and_a_waiting_check(cx: &mut TestAppContext
         goal_notices,
         ["set", "checked", "paused", "resumed", "ended"]
     );
+    // The pause names the check that kept failing.
+    assert!(rows.iter().any(|row| matches!(
+        &row.kind,
+        RowKind::Notice(crate::transcript::Notice::GoalPaused {
+            cause: GoalPause::CheckFailing,
+            check: Some(check),
+            ..
+        }) if check == "cargo test"
+    )));
     assert_eq!(
         rows.iter()
             .filter(|row| matches!(

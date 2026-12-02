@@ -161,6 +161,43 @@ impl Store {
         Ok(turns)
     }
 
+    /// Records how the check at `index` of the goal ended, and returns how
+    /// many times in a row it failed: 0 when it passed. A pass ends the
+    /// streak of that check; a failure of another check starts its own.
+    /// A turn whose checks did not run leaves the streak as it was.
+    pub fn record_check(
+        &self,
+        goal_id: i64,
+        index: usize,
+        passed: bool,
+    ) -> Result<u32, StoreError> {
+        let index = i64::try_from(index).unwrap_or(i64::MAX);
+        if passed {
+            self.connection.execute(
+                "UPDATE goals SET failing_check = NULL, check_failures = 0
+                 WHERE id = ?1 AND failing_check = ?2",
+                params![goal_id, index],
+            )?;
+            return Ok(0);
+        }
+        self.connection.execute(
+            "UPDATE goals SET
+                 check_failures = CASE WHEN failing_check = ?2 THEN check_failures + 1 ELSE 1 END,
+                 failing_check = ?2
+             WHERE id = ?1",
+            params![goal_id, index],
+        )?;
+        let failures = self
+            .connection
+            .query_row(
+                "SELECT check_failures FROM goals WHERE id = ?1",
+                params![goal_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(failures.unwrap_or(1))
+    }
+
     /// Keeps what the bot said of the conversation's active goal; a later
     /// call of the same turn replaces it. `false` when no goal is active.
     pub fn set_goal_verdict(
@@ -215,11 +252,13 @@ impl Store {
         Ok(deleted > 0)
     }
 
-    /// Makes a paused goal active again, with its count of turns at zero.
+    /// Makes a paused goal active again, with its count of turns and the
+    /// failures of its checks at zero.
     /// `false` when the conversation has no paused goal.
     pub fn resume_goal(&self, conversation_id: i64) -> Result<bool, StoreError> {
         let changed = self.connection.execute(
-            "UPDATE goals SET state = 'active', turns = 0, verdict = NULL, reason = NULL
+            "UPDATE goals SET state = 'active', turns = 0, verdict = NULL, reason = NULL,
+                 failing_check = NULL, check_failures = 0
              WHERE conversation_id = ?1 AND state = 'paused'",
             params![conversation_id],
         )?;
@@ -271,6 +310,7 @@ impl Store {
                 &Event::GoalPaused {
                     cause: GoalPause::DaemonRestarted,
                     turns,
+                    check: None,
                 },
             )?;
         }
@@ -343,6 +383,26 @@ mod tests {
     }
 
     #[test]
+    fn a_check_s_failures_count_in_a_row_until_it_passes_or_the_goal_resumes() {
+        let (store, bot, conversation) = store_with_conversation();
+        store.set_goal(conversation, bot, "ship", &[]).unwrap();
+        let id = store.goal(conversation).unwrap().unwrap().id;
+        assert_eq!(store.record_check(id, 0, false).unwrap(), 1);
+        assert_eq!(store.record_check(id, 0, false).unwrap(), 2);
+        // A pass of another check leaves the streak as it was.
+        assert_eq!(store.record_check(id, 1, true).unwrap(), 0);
+        assert_eq!(store.record_check(id, 0, false).unwrap(), 3);
+        assert_eq!(store.record_check(id, 0, true).unwrap(), 0);
+        assert_eq!(store.record_check(id, 0, false).unwrap(), 1);
+        // Another check that fails starts its own streak.
+        assert_eq!(store.record_check(id, 1, false).unwrap(), 1);
+        assert_eq!(store.record_check(id, 1, false).unwrap(), 2);
+        store.set_goal_state(id, GoalState::Paused).unwrap();
+        assert!(store.resume_goal(conversation).unwrap());
+        assert_eq!(store.record_check(id, 1, false).unwrap(), 1);
+    }
+
+    #[test]
     fn a_goal_that_stops_takes_its_queued_messages_and_leaves_a_person_s() {
         let (store, bot, conversation) = store_with_conversation();
         store.set_goal(conversation, bot, "ship", &[]).unwrap();
@@ -378,6 +438,7 @@ mod tests {
             == Event::GoalPaused {
                 cause: GoalPause::DaemonRestarted,
                 turns: 1,
+                check: None,
             }));
     }
 }

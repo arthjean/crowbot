@@ -179,6 +179,8 @@ pub enum Notice {
     GoalPaused {
         cause: GoalPause,
         turns: u32,
+        /// The check that kept failing, when that is the cause.
+        check: Option<String>,
     },
     /// A person resumed the paused goal.
     GoalResumed,
@@ -905,9 +907,19 @@ impl Transcript {
             Event::GoalEnded { end, turns } => {
                 self.notice(seq, at_ms, Notice::GoalEnded { end, turns })
             }
-            Event::GoalPaused { cause, turns } => {
-                self.notice(seq, at_ms, Notice::GoalPaused { cause, turns })
-            }
+            Event::GoalPaused {
+                cause,
+                turns,
+                check,
+            } => self.notice(
+                seq,
+                at_ms,
+                Notice::GoalPaused {
+                    cause,
+                    turns,
+                    check,
+                },
+            ),
             Event::GoalResumed => self.notice(seq, at_ms, Notice::GoalResumed),
             // A later daemon's event, or one whose content this client no
             // longer reads: the conversation still opens, and the row says so.

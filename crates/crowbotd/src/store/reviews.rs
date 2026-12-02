@@ -721,7 +721,10 @@ mod tests {
         store
             .connection
             .execute_batch(
-                "DROP TABLE review_marks; DROP TABLE memory_proposals; PRAGMA user_version = 19;",
+                "DROP TABLE review_marks; DROP TABLE memory_proposals;
+                 ALTER TABLE goals DROP COLUMN failing_check;
+                 ALTER TABLE goals DROP COLUMN check_failures;
+                 PRAGMA user_version = 19;",
             )
             .unwrap();
         assert_eq!(store.review_due(bot).ok(), None);

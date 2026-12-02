@@ -52,6 +52,8 @@ pub enum GoalPause {
     NoVerdict,
     /// A person declined to run a check, or a rule refused it.
     CheckDeclined,
+    /// The same check failed at the end of too many turns in a row.
+    CheckFailing,
     /// The turn that would continue the goal did not start: the daemon was
     /// paused, the `goal` switch was off, or a daily limit was reached.
     NotStarted,
@@ -108,6 +110,33 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&GoalPause::TurnLimit).unwrap(),
             r#""turn_limit""#
+        );
+    }
+
+    #[test]
+    fn a_pause_stored_before_it_named_a_check_reads_with_none() {
+        let event: crate::Event = serde_json::from_str(
+            r#"{"type":"goal_paused","data":{"cause":"no_verdict","turns":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            event,
+            crate::Event::GoalPaused {
+                cause: GoalPause::NoVerdict,
+                turns: 2,
+                check: None,
+            }
+        );
+        let failing = crate::Event::GoalPaused {
+            cause: GoalPause::CheckFailing,
+            turns: 4,
+            check: Some("cargo test".to_owned()),
+        };
+        let text = serde_json::to_string(&failing).unwrap();
+        assert!(text.contains(r#""cause":"check_failing""#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<crate::Event>(&text).unwrap(),
+            failing
         );
     }
 

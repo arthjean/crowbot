@@ -196,6 +196,9 @@ pub enum Event {
         cause: GoalPause,
         #[serde(default)]
         turns: u32,
+        /// The check that kept failing, for `GoalPause::CheckFailing`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check: Option<String>,
     },
     /// A person resumed the paused goal, with its count of turns at zero.
     GoalResumed,

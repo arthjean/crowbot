@@ -40,7 +40,7 @@ use crowbot_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 const TITLE_LENGTH: usize = 80;
 
 /// Streamed text waits at most this long in memory before it reaches the database.
@@ -626,6 +626,14 @@ CREATE TABLE memory_proposals (
 CREATE INDEX memory_proposals_by_bot ON memory_proposals(bot_id, state);
 ";
 
+/// Goals that stop (EP-008 of the parity PRD): the check whose failures
+/// run in a row, by its place in the goal's list, and how many times it
+/// failed since it last passed or the goal was resumed.
+const SCHEMA_V21: &str = "
+ALTER TABLE goals ADD COLUMN failing_check INTEGER;
+ALTER TABLE goals ADD COLUMN check_failures INTEGER NOT NULL DEFAULT 0;
+";
+
 const UNFINISHED_TURNS: &str = "
 SELECT turn.conversation_id, turn.started
 FROM (
@@ -815,6 +823,9 @@ impl Store {
         }
         if version < 20 {
             transaction.execute_batch(SCHEMA_V20)?;
+        }
+        if version < 21 {
+            transaction.execute_batch(SCHEMA_V21)?;
         }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;

@@ -19,7 +19,7 @@ use crate::checkpoints::{self, Moment, RestoreRequest};
 use crate::daemon::Daemon;
 use crate::delegation::schema::Schema;
 use crate::delegation::{self, CORRECTIONS, Outcome, REPLY_CHARACTERS};
-use crate::goals::{self, CheckEnd, Edits, GOAL_TURN_LIMIT};
+use crate::goals::{self, CheckEnd, Edits, GOAL_CHECK_FAILURES, GOAL_TURN_LIMIT};
 use crate::guard::{
     self, BUDGET_SUMMARY, INACTIVITY_LIMIT, INACTIVITY_TOOL_LIMIT, Progress, RETRY_DELAYS,
     SUMMARY_REFUSAL, StopNote,
@@ -239,6 +239,9 @@ struct Checking {
     next: usize,
     /// The turns of the goal so far, the one just ended included.
     turns: u32,
+    /// What the bot said of the turn just ended, read once every check
+    /// passed: never `not_met`, which runs no check.
+    verdict: Option<Verdict>,
     /// The run of the check that runs: a result of an earlier one is not read.
     run: u64,
     /// Dropped to end the check that runs.
@@ -3251,9 +3254,10 @@ impl Actor {
     }
 
     /// The turn that began under the goal `goal_id` ended. A turn that did
-    /// not complete pauses the goal; one that completed starts its checks,
-    /// or, with none, lets the bot's verdict decide. `true` while checks
-    /// run: they hold the queue.
+    /// not complete pauses the goal; one that completed with `not_met`
+    /// continues it with no check run; any other starts its checks, or,
+    /// with none, lets the bot's verdict decide. `true` while checks run:
+    /// they hold the queue.
     fn end_goal_turn(&mut self, goal_id: i64, end: &Event, stop_asked: bool) -> bool {
         let Some(row) = self.active_goal().filter(|row| row.id == goal_id) else {
             return false;
@@ -3276,9 +3280,22 @@ impl Actor {
             self.pause_goal(goal_id, cause, turns);
             return false;
         }
+        // The verdict speaks of this turn only, so it is taken now; a store
+        // that cannot give it reads as no verdict.
+        let verdict = match self.store.with(|store| store.take_goal_verdict(goal_id)) {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                self.report_store(Err::<(), _>(error));
+                None
+            }
+        };
         let GoalRow { goal, .. } = row;
-        if goal.checks.is_empty() {
-            self.decide_goal(goal_id, &goal.text, false, turns);
+        // The bot says work is left: its checks would tell what it knows,
+        // at the price of their approvals.
+        let not_met = matches!(verdict, Some(Verdict::NotMet(_)));
+        if not_met || goal.checks.is_empty() {
+            let skipped = !goal.checks.is_empty();
+            self.decide_goal(goal_id, &goal.text, verdict, skipped, turns);
             return false;
         }
         self.checking = Some(Checking {
@@ -3287,6 +3304,7 @@ impl Actor {
             checks: goal.checks,
             next: 0,
             turns,
+            verdict,
             run: 0,
             _cancel: None,
         });
@@ -3295,13 +3313,17 @@ impl Actor {
         self.checking.is_some()
     }
 
-    /// Every check passed, or the goal has none: the bot's verdict for the
-    /// turn decides.
-    fn decide_goal(&mut self, goal_id: i64, text: &str, checked: bool, turns: u32) {
-        let verdict = match self.store.with(|store| store.take_goal_verdict(goal_id)) {
-            Ok(verdict) => verdict,
-            Err(error) => return self.report_store(Err::<(), _>(error)),
-        };
+    /// Every check passed, the goal has none, or the bot said it is not
+    /// met (`skipped` when its checks did not run then): the bot's verdict
+    /// for the turn decides.
+    fn decide_goal(
+        &mut self,
+        goal_id: i64,
+        text: &str,
+        verdict: Option<Verdict>,
+        skipped: bool,
+        turns: u32,
+    ) {
         match verdict {
             Some(Verdict::Met) => {
                 let met = self
@@ -3319,7 +3341,7 @@ impl Actor {
                 self.continue_goal(
                     goal_id,
                     turns,
-                    &goals::not_met_text(text, &reason, checked, turns),
+                    &goals::not_met_text(text, &reason, skipped, turns),
                 );
             }
             None => self.pause_goal(goal_id, GoalPause::NoVerdict, turns),
@@ -3336,11 +3358,20 @@ impl Actor {
     }
 
     fn pause_goal(&mut self, goal_id: i64, cause: GoalPause, turns: u32) {
+        self.pause_goal_at(goal_id, cause, turns, None);
+    }
+
+    /// Pauses the goal, naming the check that caused it when one did.
+    fn pause_goal_at(&mut self, goal_id: i64, cause: GoalPause, turns: u32, check: Option<String>) {
         let paused = self
             .store
             .with(|store| store.set_goal_state(goal_id, GoalState::Paused));
         self.report_store(paused);
-        self.emit(Event::GoalPaused { cause, turns });
+        self.emit(Event::GoalPaused {
+            cause,
+            turns,
+            check,
+        });
         self.broadcast_goal();
         self.broadcast_queue();
     }
@@ -3357,7 +3388,7 @@ impl Actor {
                 return;
             };
             self.sync();
-            self.decide_goal(done.goal_id, &done.text, true, done.turns);
+            self.decide_goal(done.goal_id, &done.text, done.verdict, false, done.turns);
             return self.after_checks();
         };
         let workspace = match self.store.with(|store| store.bot(self.bot_id)) {
@@ -3405,8 +3436,9 @@ impl Actor {
     }
 
     /// A check ended: one that passed leads to the next, one that failed
-    /// continues the goal with its output, and one that was declined pauses
-    /// the goal.
+    /// continues the goal with its output, or pauses it when that check
+    /// failed `GOAL_CHECK_FAILURES` times in a row before, and one that was
+    /// declined pauses the goal.
     fn check_ended(&mut self, run: u64, result: CheckResult) {
         let Some(checking) = self
             .checking
@@ -3415,11 +3447,8 @@ impl Actor {
         else {
             return;
         };
-        let command = checking
-            .checks
-            .get(checking.next)
-            .cloned()
-            .unwrap_or_default();
+        let (goal_id, index) = (checking.goal_id, checking.next);
+        let command = checking.checks.get(index).cloned().unwrap_or_default();
         let end = match result {
             CheckResult::Ended(end) => end,
             CheckResult::Declined => {
@@ -3458,7 +3487,18 @@ impl Actor {
             outcome,
             exit_code,
         });
-        if outcome == GoalCheckOutcome::Passed {
+        let passed = outcome == GoalCheckOutcome::Passed;
+        let failures = match self
+            .store
+            .with(|store| store.record_check(goal_id, index, passed))
+        {
+            Ok(failures) => failures,
+            Err(error) => {
+                self.report_store(Err::<(), _>(error));
+                u32::from(!passed)
+            }
+        };
+        if passed {
             if let Some(checking) = &mut self.checking {
                 checking.next += 1;
                 checking._cancel = None;
@@ -3469,16 +3509,22 @@ impl Actor {
             return;
         };
         self.sync();
-        // What the bot said of a turn whose check failed is not read.
-        let cleared = self
-            .store
-            .with(|store| store.take_goal_verdict(done.goal_id));
-        self.report_store(cleared);
-        self.continue_goal(
-            done.goal_id,
-            done.turns,
-            &goals::failed_check_text(&done.text, &command, &end, done.turns),
-        );
+        // What the bot said of a turn whose check failed is not read: it
+        // goes with `done`.
+        if failures > GOAL_CHECK_FAILURES {
+            self.pause_goal_at(
+                done.goal_id,
+                GoalPause::CheckFailing,
+                done.turns,
+                Some(command),
+            );
+        } else {
+            self.continue_goal(
+                done.goal_id,
+                done.turns,
+                &goals::failed_check_text(&done.text, &command, &end, done.turns, failures),
+            );
+        }
         self.after_checks();
     }
 

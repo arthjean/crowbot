@@ -6,6 +6,10 @@ use std::time::Duration;
 /// The turns a goal works through before the daemon pauses it (Hermes
 /// Agent's `DEFAULT_MAX_TURNS`).
 pub const GOAL_TURN_LIMIT: u32 = 20;
+/// The times in a row one check may fail again after its first failure
+/// before the daemon pauses the goal: its fourth failure in a row pauses it
+/// (Hermes Agent's `DEFAULT_GATE_MAX_RETRIES`).
+pub const GOAL_CHECK_FAILURES: u32 = 3;
 /// The checks one goal may hold.
 pub const GOAL_CHECKS: usize = 10;
 /// The text of a goal, in bytes.

@@ -415,7 +415,7 @@ async fn a_version_4_database_migrates_and_its_older_events_still_load() {
 
     let database = rusqlite::Connection::open(daemon.database()).unwrap();
     let count = |sql: &str| -> i64 { database.query_row(sql, [], |row| row.get(0)).unwrap() };
-    assert_eq!(count("PRAGMA user_version"), 20);
+    assert_eq!(count("PRAGMA user_version"), 21);
     assert_eq!(count("SELECT COUNT(*) FROM review_marks"), 0);
     assert_eq!(count("SELECT COUNT(*) FROM memory_proposals"), 0);
     // The words of the stored messages are indexed in their forms.

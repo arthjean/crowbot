@@ -7,10 +7,13 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use super::{CHECK_OUTPUT_CHARACTERS, CHECK_READ_BYTES, CHECK_TIMEOUT};
 
@@ -44,29 +47,73 @@ fn shell() -> (&'static str, &'static [&'static str]) {
     }
 }
 
-/// Reads the stream to its end and keeps its last `CHECK_READ_BYTES`. The
-/// pipe stays open until the check closes it: a check that prints much
-/// (a verbose test run) ends as it would in a terminal, and its end, where
-/// a failure is told, is what comes back to the bot.
-async fn read_tail(stream: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
-    let mut output = Vec::new();
-    let Some(mut stream) = stream else {
-        return output;
+/// What a reader of one output stream kept so far: the reader writes it as
+/// it reads, so that a check ended before its streams closed still gives
+/// what it printed.
+type Kept = Arc<Mutex<Vec<u8>>>;
+
+/// Reads the stream to its end in a task of its own and keeps its last
+/// `CHECK_READ_BYTES`. The pipe stays open until the check closes it: a
+/// check that prints much (a verbose test run) ends as it would in a
+/// terminal, and its end, where a failure is told, is what comes back to
+/// the bot. Aborting the task drops the pipe, even one that a process the
+/// daemon could not end still holds open.
+fn read_tail(stream: Option<impl AsyncRead + Unpin + Send + 'static>) -> (Kept, JoinHandle<()>) {
+    let kept = Kept::default();
+    let writer = Arc::clone(&kept);
+    let task = tokio::spawn(async move {
+        let Some(mut stream) = stream else {
+            return;
+        };
+        let mut chunk = vec![0; 64 << 10];
+        loop {
+            let read = match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            let mut output = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            output.extend_from_slice(&chunk[..read]);
+            if output.len() > CHECK_READ_BYTES * 2 {
+                let excess = output.len() - CHECK_READ_BYTES;
+                output.drain(..excess);
+            }
+        }
+    });
+    (kept, task)
+}
+
+/// What the check printed so far: its standard output, then its standard
+/// error, each cut to its last `CHECK_READ_BYTES`.
+fn printed(out: &Kept, err: &Kept) -> String {
+    let last = |kept: &Kept| {
+        let bytes = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = bytes.len().saturating_sub(CHECK_READ_BYTES);
+        String::from_utf8_lossy(&bytes[start..]).into_owned()
     };
-    let mut chunk = vec![0; 64 << 10];
-    loop {
-        match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => output.extend_from_slice(&chunk[..read]),
+    let mut output = last(out);
+    let err = last(err);
+    if !err.trim().is_empty() {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
         }
-        if output.len() > CHECK_READ_BYTES * 2 {
-            output.drain(..output.len() - CHECK_READ_BYTES);
-        }
-    }
-    if output.len() > CHECK_READ_BYTES {
-        output.drain(..output.len() - CHECK_READ_BYTES);
+        output.push_str(&err);
     }
     output
+}
+
+/// The end of what a check printed before it ran too long, then the line
+/// that says so (Hermes Agent's timed-out gate keeps its tail too).
+fn timed_out(output: &str, limit: Duration) -> String {
+    let line = format!(
+        "[The check ran longer than {} seconds, so Crow Bot ended it.]",
+        limit.as_secs()
+    );
+    let kept = tail(output);
+    if kept.is_empty() {
+        line
+    } else {
+        format!("{kept}\n{line}")
+    }
 }
 
 /// The end of the output, cut at a character, with a line that says so.
@@ -87,6 +134,16 @@ pub fn tail(output: &str) -> String {
 
 /// Runs the check, or ends it when `cancel` fires: `None` then.
 pub async fn run(command: &str, folder: &Path, cancel: oneshot::Receiver<()>) -> Option<CheckEnd> {
+    run_within(command, folder, cancel, crate::guard::scaled(CHECK_TIMEOUT)).await
+}
+
+/// Runs the check for `limit` at most.
+async fn run_within(
+    command: &str,
+    folder: &Path,
+    cancel: oneshot::Receiver<()>,
+    limit: Duration,
+) -> Option<CheckEnd> {
     let (program, before) = shell();
     let mut args: Vec<String> = before.iter().map(|arg| (*arg).to_owned()).collect();
     args.push(command.to_owned());
@@ -115,38 +172,38 @@ pub async fn run(command: &str, folder: &Path, cancel: oneshot::Receiver<()>) ->
         }
     };
     let group = child.id();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let finished = async {
-        let (out, err) = tokio::join!(read_tail(stdout), read_tail(stderr));
-        let mut output = String::from_utf8_lossy(&out).into_owned();
-        let err = String::from_utf8_lossy(&err);
-        if !err.trim().is_empty() {
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str(&err);
-        }
-        (child.wait().await, output)
-    };
-    let limit = crate::guard::scaled(CHECK_TIMEOUT);
-    let ended = tokio::select! {
-        ended = tokio::time::timeout(limit, finished) => ended,
-        _ = cancel => {
-            end_group(group);
-            return None;
+    let (out, mut out_task) = read_tail(child.stdout.take());
+    let (err, mut err_task) = read_tail(child.stderr.take());
+    // The check ends when its process ended and both streams closed: a
+    // process it left behind that holds a stream keeps it running, as in a
+    // terminal, until its limit.
+    let ended = {
+        let finished = async {
+            let status = child.wait().await;
+            let _ = (&mut out_task).await;
+            let _ = (&mut err_task).await;
+            status
+        };
+        tokio::select! {
+            ended = tokio::time::timeout(limit, finished) => Some(ended),
+            _ = cancel => None,
         }
     };
-    let Ok((status, output)) = ended else {
+    // A reader still running holds a pipe that no process of the group
+    // closes: what it read so far is kept, and the pipe goes with it.
+    out_task.abort();
+    err_task.abort();
+    let Some(ended) = ended else {
+        end_group(group);
+        return None;
+    };
+    let Ok(status) = ended else {
         end_group(group);
         return Some(CheckEnd::TimedOut {
-            output: format!(
-                "[The check ran longer than {} seconds, so Crow Bot ended it.]",
-                limit.as_secs()
-            ),
+            output: timed_out(&printed(&out, &err), limit),
         });
     };
-    let output = tail(&output);
+    let output = tail(&printed(&out, &err));
     Some(match status {
         Ok(status) if status.success() => CheckEnd::Passed { output },
         Ok(status) => CheckEnd::Failed {
@@ -216,6 +273,87 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(running.await.unwrap(), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_timed_out_check_keeps_the_end_of_its_output_then_says_so() {
+        let limit = Duration::from_secs(300);
+        let line = "[The check ran longer than 300 seconds, so Crow Bot ended it.]";
+        assert_eq!(timed_out("", limit), line);
+        assert_eq!(timed_out("  \n", limit), line);
+        assert_eq!(timed_out("started\n", limit), format!("started\n{line}"));
+        let long = format!("{}end", "x".repeat(CHECK_OUTPUT_CHARACTERS * 2));
+        let kept = timed_out(&long, limit);
+        assert!(kept.starts_with("[The output was longer"), "{kept}");
+        assert!(kept.ends_with(&format!("xend\n{line}")), "{kept}");
+        let printed = kept.lines().nth(1).unwrap();
+        assert_eq!(printed.chars().count(), CHECK_OUTPUT_CHARACTERS);
+        assert!(printed.ends_with("end"));
+    }
+
+    /// A check that runs past its limit is ended with what it printed so
+    /// far, or with the line that says so alone when it printed nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_past_its_limit_keeps_what_it_printed() {
+        let folder = std::env::temp_dir();
+        let limit = Duration::from_secs(1);
+        let line = "[The check ran longer than 1 seconds, so Crow Bot ended it.]";
+        let (_keep, cancel) = oneshot::channel();
+        assert_eq!(
+            run_within(
+                "echo started; echo trouble >&2; sleep 30",
+                &folder,
+                cancel,
+                limit
+            )
+            .await,
+            Some(CheckEnd::TimedOut {
+                output: format!("started\ntrouble\n{line}")
+            })
+        );
+        let (_keep, cancel) = oneshot::channel();
+        assert_eq!(
+            run_within("sleep 30", &folder, cancel, limit).await,
+            Some(CheckEnd::TimedOut {
+                output: line.to_owned()
+            })
+        );
+        let (_keep, cancel) = oneshot::channel();
+        let much = CHECK_OUTPUT_CHARACTERS * 3;
+        let command = format!("head -c {much} /dev/zero | tr '\\0' x; echo; echo last; sleep 30");
+        match run_within(&command, &folder, cancel, limit).await {
+            Some(CheckEnd::TimedOut { output }) => {
+                assert!(output.starts_with("[The output was longer"), "{output}");
+                assert!(output.ends_with(&format!("x\nlast\n{line}")), "{output}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A process the check left behind in a session of its own, out of the
+    /// group the daemon ends, keeps its standard output open: the check
+    /// still ends at its limit, with what was read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_check_whose_child_holds_a_pipe_ends_at_its_limit() {
+        let folder = std::env::temp_dir();
+        let limit = Duration::from_secs(1);
+        let (_keep, cancel) = oneshot::channel();
+        let started = std::time::Instant::now();
+        let ended = run_within("echo before; setsid sleep 4 &", &folder, cancel, limit).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            ended,
+            Some(CheckEnd::TimedOut {
+                output: "before\n[The check ran longer than 1 seconds, so Crow Bot ended it.]"
+                    .to_owned()
+            })
+        );
     }
 
     /// A check that prints more than the daemon keeps still passes, and
