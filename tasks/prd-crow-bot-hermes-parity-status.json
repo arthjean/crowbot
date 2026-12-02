@@ -65,10 +65,10 @@
     {
       "id": "EP-008",
       "title": "Goals stop where Hermes Agent stops",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "stories_total": 2,
-      "stories_done": 0
+      "stories_done": 2
     },
     {
       "id": "EP-009",
@@ -380,23 +380,23 @@
       "id": "US-024",
       "title": "A check that keeps failing pauses the goal, and `not_met` skips the checks",
       "epic": "EP-008",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-02",
+      "completed_at": "2026-12-02",
+      "reviewed_at": "2026-12-02"
     },
     {
       "id": "US-025",
       "title": "A check that times out keeps the end of its output",
       "epic": "EP-008",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-02",
+      "completed_at": "2026-12-02",
+      "reviewed_at": "2026-12-02"
     },
     {
       "id": "US-026",
