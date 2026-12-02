@@ -1615,3 +1615,156 @@ async fn real_providers_list_no_skill_of_the_users_own_tools() {
     }
     assert!(leaks.is_empty(), "skills reached a bot: {leaks:?}");
 }
+
+// US-015 of the parity PRD: the output of Codex's shell commands.
+
+/// The outputs of the stored `ToolCallUpdated` events of the conversation
+/// that end a call, in order.
+async fn ended_outputs(client: &mut Client, conversation: i64) -> Vec<Option<String>> {
+    let snapshot = client.open(conversation).await;
+    support::events(&snapshot)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::ToolCallUpdated {
+                status: Some(crowbot_protocol::ToolStatus::Completed),
+                output,
+                ..
+            } => Some(output),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_codex_shell_call_stores_what_it_printed_and_other_providers_ignore_the_field() {
+    let daemon = daemon();
+    let mut client = daemon.client().await;
+    let exit = Some(r#"{"exit_code":0}"#.to_owned());
+    for provider in [CODEX, CLAUDE, GROK] {
+        ready(&daemon, &mut client, provider).await;
+        let (_, conversation) = conversation_on(&mut client, provider).await;
+        client.say(conversation, r"printed 1 a\nb\n,#,c\n").await;
+        client.until_reply("printed done").await;
+        client.say(conversation, "printed 1 _").await;
+        client.until_reply("printed done").await;
+        let expected = if provider == CODEX {
+            vec![Some("a\nb\nc\n".to_owned()), exit.clone()]
+        } else {
+            vec![exit.clone(), exit.clone()]
+        };
+        assert_eq!(
+            ended_outputs(&mut client, conversation).await,
+            expected,
+            "{provider}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_guard_reads_a_codex_shell_call_by_what_it_printed() {
+    let daemon = daemon();
+    let mut client = daemon.client().await;
+    ready(&daemon, &mut client, CODEX).await;
+    let (_, conversation) = conversation_on(&mut client, CODEX).await;
+    client.say(conversation, r"printed 8 out{n}\n").await;
+    assert_eq!(
+        client.until_turn_ends().await,
+        Event::TurnEnded(TurnEnd::Completed)
+    );
+    client.say(conversation, r"printed 8 same\n").await;
+    assert_eq!(
+        client.until_turn_ends().await,
+        Event::TurnInterrupted {
+            cause: crowbot_protocol::Interruption::NoProgress
+        }
+    );
+}
+
+// EP-006 of the parity PRD: a review reads the work of every conversation,
+// with what each tool returned.
+
+#[tokio::test]
+async fn a_review_holds_the_tool_outputs_of_two_conversations_and_a_codex_shell_output() {
+    let daemon = daemon();
+    let mut client = daemon.client().await;
+    ready(&daemon, &mut client, CODEX).await;
+    let (bot, first) = conversation_on(&mut client, CODEX).await;
+    let bot_id = bot.bot.id;
+    let settings = crowbot_protocol::HarnessSettings {
+        switches: crowbot_protocol::TurnSwitches {
+            review: true,
+            ..crowbot_protocol::TurnSwitches::default()
+        },
+        daily_turn_limit: Some(5),
+        ..crowbot_protocol::HarnessSettings::default()
+    };
+    client
+        .send(ClientMessage::SetHarnessSettings { bot_id, settings })
+        .await;
+    client
+        .until(|message| matches!(message, ServerMessage::HarnessSettings { .. }).then_some(()))
+        .await;
+
+    client.say(first, r"printed 6 shell{n}\n").await;
+    client.until_reply("printed done").await;
+    client.until_turn_ends().await;
+    client.send(ClientMessage::NewConversation { bot_id }).await;
+    let second = client
+        .until(|message| match message {
+            ServerMessage::ConversationCreated(summary) => Some(summary.id),
+            _ => None,
+        })
+        .await;
+    client.open(second).await;
+    client
+        .say(second, "calls 4 a,b,c,d read1,read2,read3,read4")
+        .await;
+    client.until_turn_ends().await;
+
+    let review = client
+        .until(|message| match message {
+            ServerMessage::ConversationChanged(summary)
+                if summary.bot_id == bot_id && ![first, second].contains(&summary.id) =>
+            {
+                Some(summary.id)
+            }
+            _ => None,
+        })
+        .await;
+    let mut events = support::events(&client.open(review).await);
+    while !events.iter().any(Event::ends_turn) {
+        if let ServerMessage::ConversationEvent {
+            conversation_id,
+            event,
+            ..
+        } = client.next().await
+            && conversation_id == review
+        {
+            events.push(event);
+        }
+    }
+    let Some(Event::UserText(asked)) = events.first() else {
+        panic!("{events:?}")
+    };
+    let text = &asked.text;
+    for shown in [
+        "Tool call: Run\nInput: /usr/bin/zsh -lc print\nOutput: shell0\n",
+        "Output: shell5\n",
+        "Tool call: Read\nInput: a\nOutput: read1",
+        "Tool call: Read\nInput: d\nOutput: read4",
+    ] {
+        assert!(text.contains(shown), "{shown:?} not in {text}");
+    }
+    assert!(!text.contains("exit_code"), "{text}");
+    // The scripted review keeps nothing: no change is told.
+    assert_eq!(events.last(), Some(&Event::TurnEnded(TurnEnd::Completed)));
+    for conversation in [first, second] {
+        let stored = support::events(&client.open(conversation).await);
+        assert!(
+            !stored
+                .iter()
+                .any(|event| matches!(event, Event::ReviewApplied { .. })),
+            "{stored:?}"
+        );
+    }
+}

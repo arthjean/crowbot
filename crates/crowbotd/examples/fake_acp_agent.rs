@@ -40,6 +40,12 @@
 //!   `Read`, each completed at once, whose inputs and outputs go round the
 //!   comma-separated lists (`_` sends no output), then answer `calls done`.
 //!   A cancel ends it between two calls.
+//! - `printed <count> <chunks>`: run `count` shell calls titled `Run`, as
+//!   Codex sends them (`docs/harness-providers.md`, A6): each sends the
+//!   comma-separated chunks one update at a time in
+//!   `_meta.terminal_output_delta.data` (`{n}` is the call's number, `\n` a
+//!   new line, `#` a delta that is not text, `_` no delta), then completes
+//!   with `rawOutput` `{"exit_code": 0}`; then answer `printed done`.
 //! - `sample <interval ms>`: answer with a Markdown text that holds every kind
 //!   of block, one word per interval, and end as cancelled when a cancel arrives.
 //! - `deaf`: never end the turn, and ignore the cancel and the end of stdin;
@@ -1066,6 +1072,54 @@ impl Agent {
                 }
                 if !self.cancelled.load(Ordering::SeqCst) {
                     self.say(session, "calls done");
+                }
+            }
+            "printed" => {
+                let (count, chunks) = rest.split_once(' ').unwrap_or((rest, "_"));
+                let count: usize = count.parse().unwrap_or(1);
+                for index in 0..count {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let call = self.start_tool(
+                        session,
+                        json!({
+                            "title": "Run",
+                            "kind": "execute",
+                            "status": "in_progress",
+                            "rawInput": { "command": "/usr/bin/zsh -lc print" }
+                        }),
+                    );
+                    for chunk in chunks.split(',') {
+                        let data = match chunk {
+                            "_" => continue,
+                            "#" => json!(42),
+                            text => {
+                                json!(text.replace("{n}", &index.to_string()).replace("\\n", "\n"))
+                            }
+                        };
+                        self.update(
+                            session,
+                            json!({
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": call,
+                                "_meta": { "terminal_output_delta": { "data": data, "terminal_id": call } }
+                            }),
+                        );
+                    }
+                    self.update(
+                        session,
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": call,
+                            "status": "completed",
+                            "rawOutput": { "exit_code": 0 }
+                        }),
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !self.cancelled.load(Ordering::SeqCst) {
+                    self.say(session, "printed done");
                 }
             }
             "sample" => {

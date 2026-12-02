@@ -63,6 +63,10 @@ pub struct AgentProfile {
     pub removed: Vec<PathBuf>,
     /// Where a permission request names the folder its command runs in.
     pub command_folder: CommandFolder,
+    /// The agent sends what a shell command prints in the
+    /// `_meta.terminal_output_delta.data` of its updates, one append at a
+    /// time, and not in `content` (ChatGPT, `docs/harness-providers.md` A6).
+    pub printed_output: bool,
 }
 
 /// Where an agent names the folder of a command it asks to run, in a field
@@ -94,6 +98,7 @@ impl AgentProfile {
             files: Vec::new(),
             removed: Vec::new(),
             command_folder: CommandFolder::RequestCwd,
+            printed_output: false,
         }
     }
 
@@ -874,6 +879,9 @@ pub async fn run_session(
     let update_events = events.clone();
     let approval_events = events.clone();
     let command_folder = agent.command_folder;
+    let printed = agent
+        .printed_output
+        .then(|| Arc::new(Mutex::new(Printed::default())));
     // The tool calls that name a daemon tool, by their id: ChatGPT's
     // permission request names only the id (`docs/harness-providers.md`).
     let daemon_calls = Arc::new(Mutex::new(HashMap::<String, String>::new()));
@@ -938,9 +946,19 @@ pub async fn run_session(
                         })
                         .ok();
                 }
+                let shown = printed.as_ref().and_then(|printed| {
+                    printed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .read(&notification.update)
+                });
                 if let Some(mut event) = translate(notification.update) {
                     if let (Event::ToolCallStarted { effect, .. }, Some(tool)) = (&mut event, &tool) {
                         *effect = tools.effect(tool);
+                    }
+                    if let (Event::ToolCallUpdated { output, .. }, Some(shown)) = (&mut event, shown)
+                    {
+                        *output = Some(shown);
                     }
                     update_events.send(AgentEvent::Event(event)).ok();
                 }
@@ -1426,6 +1444,56 @@ fn content_text(content: &ToolCallContent) -> Option<String> {
         },
         ToolCallContent::Diff(diff) => Some(format!("{}\n{}", diff.path.display(), diff.new_text)),
         _ => None,
+    }
+}
+
+/// What the shell commands of an agent with `printed_output` printed, by
+/// tool call, joined from the `_meta.terminal_output_delta.data` of their
+/// updates. Each delta is the text printed since the one before it.
+#[derive(Default)]
+struct Printed {
+    calls: HashMap<String, String>,
+}
+
+impl Printed {
+    /// Adds the update's delta to its call, and gives the call's whole
+    /// printed text, cut at `TOOL_OUTPUT_BYTES`, once the update ends the
+    /// call. A call that printed nothing gives nothing, so its output is read
+    /// as any other's. A delta that is not text is skipped.
+    fn read(&mut self, update: &SessionUpdate) -> Option<String> {
+        let (id, meta, status) = match update {
+            SessionUpdate::ToolCall(call) => {
+                (&call.tool_call_id, call.meta.as_ref(), Some(call.status))
+            }
+            SessionUpdate::ToolCallUpdate(update) => (
+                &update.tool_call_id,
+                update.meta.as_ref(),
+                update.fields.status,
+            ),
+            _ => return None,
+        };
+        let id = id.0.as_ref();
+        let delta = meta
+            .and_then(|meta| meta.get("terminal_output_delta"))
+            .and_then(|delta| delta.get("data"))
+            .and_then(Value::as_str)
+            .filter(|delta| !delta.is_empty());
+        if let Some(delta) = delta {
+            let text = self.calls.entry(id.to_owned()).or_default();
+            // Past the limit nothing more is kept, as the cut keeps the start.
+            if text.len() <= TOOL_OUTPUT_BYTES {
+                text.push_str(delta);
+            }
+        }
+        if !matches!(
+            status,
+            Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
+        ) {
+            return None;
+        }
+        let mut text = self.calls.remove(id)?;
+        cut_text(&mut text, TOOL_OUTPUT_BYTES);
+        Some(text)
     }
 }
 
@@ -2097,6 +2165,95 @@ mod tests {
         assert_eq!(tool_output(&[], Some(&json!(""))), None);
         assert_eq!(tool_output(&nothing, None), None);
         assert_eq!(tool_output(&[], None), None);
+    }
+
+    fn shell_update(id: &str, status: Option<&str>, delta: Option<Value>) -> SessionUpdate {
+        let mut update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+        });
+        if let Some(status) = status {
+            update["status"] = json!(status);
+            update["rawOutput"] = json!({ "exit_code": 0 });
+        }
+        if let Some(data) = delta {
+            update["_meta"] =
+                json!({ "terminal_output_delta": { "data": data, "terminal_id": id } });
+        }
+        serde_json::from_value(update).unwrap()
+    }
+
+    /// What reaches the store for each update, read as the session reads
+    /// it: the printed text of an agent with `printed_output`, then the
+    /// update itself.
+    fn shown(printed: &mut Printed, update: SessionUpdate) -> Option<Event> {
+        let shown = printed.read(&update);
+        let mut event = translate(update);
+        if let (Some(Event::ToolCallUpdated { output, .. }), Some(shown)) = (&mut event, shown) {
+            *output = Some(shown);
+        }
+        event
+    }
+
+    fn output_of(event: Option<Event>) -> Option<String> {
+        match event {
+            Some(Event::ToolCallUpdated { output, .. }) => output,
+            other => panic!("not an update: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_printed_output_is_the_deltas_joined_in_order_and_cut() {
+        let mut printed = Printed::default();
+        assert_eq!(
+            shown(&mut printed, shell_update("c1", None, Some(json!("a\n")))),
+            None
+        );
+        assert_eq!(
+            shown(&mut printed, shell_update("c2", None, Some(json!("other")))),
+            None
+        );
+        // A delta that is not text is skipped; the others are kept.
+        assert_eq!(
+            shown(&mut printed, shell_update("c1", None, Some(json!(42)))),
+            None
+        );
+        assert_eq!(
+            shown(&mut printed, shell_update("c1", None, Some(json!("b\n")))),
+            None
+        );
+        let done = shown(
+            &mut printed,
+            shell_update("c1", Some("completed"), Some(json!("c\n"))),
+        );
+        assert_eq!(output_of(done).as_deref(), Some("a\nb\nc\n"));
+        assert!(!printed.calls.contains_key("c1"));
+        let failed = shown(&mut printed, shell_update("c2", Some("failed"), None));
+        assert_eq!(output_of(failed).as_deref(), Some("other"));
+
+        // A call that printed nothing keeps `rawOutput`.
+        let silent = shown(&mut printed, shell_update("c3", Some("completed"), None));
+        assert_eq!(output_of(silent).as_deref(), Some(r#"{"exit_code":0}"#));
+
+        let long = "é".repeat(TOOL_OUTPUT_BYTES);
+        shown(&mut printed, shell_update("c4", None, Some(json!(long))));
+        shown(&mut printed, shell_update("c4", None, Some(json!("more"))));
+        let cut = output_of(shown(
+            &mut printed,
+            shell_update("c4", Some("completed"), None),
+        ))
+        .unwrap();
+        assert_eq!(cut.len(), TOOL_OUTPUT_BYTES);
+        assert!(long.starts_with(&cut));
+    }
+
+    #[test]
+    fn without_printed_output_the_delta_is_ignored() {
+        let update = shell_update("c1", Some("completed"), Some(json!("printed")));
+        assert_eq!(
+            output_of(translate(update)).as_deref(),
+            Some(r#"{"exit_code":0}"#)
+        );
     }
 
     #[test]

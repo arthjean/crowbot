@@ -369,8 +369,17 @@ impl Store {
         )?;
         self.connection
             .execute("DELETE FROM skill_turns WHERE bot_id = ?1", params![bot_id])?;
+        self.connection.execute(
+            "DELETE FROM review_marks WHERE review_id IN
+                (SELECT conversation_id FROM reviews WHERE bot_id = ?1)",
+            params![bot_id],
+        )?;
         self.connection
             .execute("DELETE FROM reviews WHERE bot_id = ?1", params![bot_id])?;
+        self.connection.execute(
+            "DELETE FROM memory_proposals WHERE bot_id = ?1",
+            params![bot_id],
+        )?;
         Ok(())
     }
 

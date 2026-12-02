@@ -120,6 +120,29 @@ pub struct MemoryChange {
     pub core: bool,
 }
 
+/// A change of memory that a review proposed and that waits for a person:
+/// a batch that corrects or retires an entry, which a review may not apply
+/// on its own (EP-006 of the parity PRD). Accepted, it applies whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryProposal {
+    pub id: i64,
+    /// The conversation of the review that proposed it.
+    pub review_conversation_id: i64,
+    /// The conversation the review was started for, which records the
+    /// proposal.
+    pub conversation_id: i64,
+    pub operations: Vec<MemoryOperation>,
+    pub created_at_ms: i64,
+}
+
+/// What a person decides about a proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalDecision {
+    Accept,
+    Decline,
+}
+
 /// What a text the daemon injects into a prompt tries to make a bot do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

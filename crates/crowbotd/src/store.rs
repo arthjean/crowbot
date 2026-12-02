@@ -6,6 +6,7 @@ mod goals;
 mod harness;
 mod memory;
 mod preferences;
+mod proposals;
 mod reviews;
 mod routines;
 mod rules;
@@ -21,7 +22,7 @@ pub use figures::SkillUse;
 pub use goals::{GoalRow, Verdict};
 pub use harness::TurnEndKind;
 pub use memory::{MemoryWriter, OperationResult};
-pub use reviews::ReviewRow;
+pub use reviews::{ReviewChanges, ReviewMark, ReviewRow, Work, WorkEvent};
 pub use routines::{Fire, NewRoutine, RoutineRow, RunEnd};
 pub use search::{HistoryConversation, HistorySearch, HistoryWindow};
 pub use sessions::{ProviderSession, ProviderSetting, session_fingerprint};
@@ -39,7 +40,7 @@ use crowbot_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 const TITLE_LENGTH: usize = 80;
 
 /// Streamed text waits at most this long in memory before it reaches the database.
@@ -589,6 +590,42 @@ INSERT INTO event_words (rowid, body)
     WHERE kind IN ('user_text', 'message_text', 'tool_call_started') AND json_valid(payload);
 ";
 
+/// Reviews read every conversation of the bot (EP-006 of the parity PRD):
+/// `review_marks` holds, for each review, the events it read of each
+/// conversation, as spans: every work event `from_event_id < id <=
+/// until_event_id`. A span from 0 says that the review read all the work of
+/// the conversation up to its end, so it acts as a mark; a later span says
+/// that older work was left out and waits for the next review. The reviews
+/// already stored read, from 0, up to their old mark, `after_event_id`, on
+/// every conversation of their bot, so that the next review counts as
+/// before. `memory_proposals` holds the batches of the `memory` tool that a
+/// review may not apply on its own and that wait for a person.
+const SCHEMA_V20: &str = "
+CREATE TABLE review_marks (
+    review_id INTEGER NOT NULL REFERENCES reviews(conversation_id),
+    conversation_id INTEGER NOT NULL,
+    from_event_id INTEGER NOT NULL,
+    until_event_id INTEGER NOT NULL,
+    PRIMARY KEY (review_id, conversation_id, from_event_id)
+);
+CREATE INDEX review_marks_by_conversation ON review_marks(conversation_id);
+INSERT INTO review_marks (review_id, conversation_id, from_event_id, until_event_id)
+    SELECT r.conversation_id, c.id, 0, r.after_event_id
+    FROM reviews r JOIN conversations c ON c.bot_id = r.bot_id
+    WHERE NOT EXISTS (SELECT 1 FROM reviews x WHERE x.conversation_id = c.id);
+CREATE TABLE memory_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id INTEGER NOT NULL REFERENCES bots(id),
+    review_id INTEGER NOT NULL,
+    conversation_id INTEGER NOT NULL,
+    operations TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    resolved_at_ms INTEGER
+);
+CREATE INDEX memory_proposals_by_bot ON memory_proposals(bot_id, state);
+";
+
 const UNFINISHED_TURNS: &str = "
 SELECT turn.conversation_id, turn.started
 FROM (
@@ -775,6 +812,9 @@ impl Store {
         }
         if version < 19 {
             transaction.execute_batch(SCHEMA_V19)?;
+        }
+        if version < 20 {
+            transaction.execute_batch(SCHEMA_V20)?;
         }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
@@ -1327,6 +1367,7 @@ fn kind(event: &Event) -> &'static str {
         Event::GoalEnded { .. } => "goal_ended",
         Event::GoalPaused { .. } => "goal_paused",
         Event::GoalResumed => "goal_resumed",
+        Event::MemoryChangeProposed { .. } => "memory_change_proposed",
         Event::Unsupported(_) => "unsupported",
     }
 }

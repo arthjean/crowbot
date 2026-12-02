@@ -4,9 +4,9 @@ use chrono::{Local, NaiveDate, TimeZone};
 use crowbot_protocol::{
     ApprovalClosure, ApprovalDecision, ApprovalReason, CheckpointCause, CheckpointMoment,
     ConversationSnapshot, Event, FailureCause, GoalCheckOutcome, GoalEnd, GoalPause, Interruption,
-    LeftFile, MemoryAuthor, MemoryChange, RoutineChangeKind, RoutinePause, RuleCommand,
-    SkillAuthor, SkillChange, TimedEvent, ToolEffect, ToolKind, ToolStatus, TurnEnd, TurnOrigin,
-    TurnRefusal, UnsupportedEvent, UserMessage,
+    LeftFile, MemoryAuthor, MemoryChange, MemoryOperation, RoutineChangeKind, RoutinePause,
+    RuleCommand, SkillAuthor, SkillChange, TimedEvent, ToolEffect, ToolKind, ToolStatus, TurnEnd,
+    TurnOrigin, TurnRefusal, UnsupportedEvent, UserMessage,
 };
 
 pub const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -113,6 +113,13 @@ pub enum Notice {
         review_conversation_id: i64,
         memory: Vec<MemoryChange>,
         skills: Vec<SkillChange>,
+    },
+    /// A review of the bot's work, in the conversation it names, proposed
+    /// a change of memory that waits for the person.
+    MemoryChangeProposed {
+        proposal_id: i64,
+        review_conversation_id: i64,
+        operations: Vec<MemoryOperation>,
     },
     /// A person allowed a routine the bot proposed, or a change of it.
     RoutineChanged {
@@ -806,6 +813,19 @@ impl Transcript {
                     review_conversation_id,
                     memory,
                     skills,
+                },
+            ),
+            Event::MemoryChangeProposed {
+                proposal_id,
+                review_conversation_id,
+                operations,
+            } => self.notice(
+                seq,
+                at_ms,
+                Notice::MemoryChangeProposed {
+                    proposal_id,
+                    review_conversation_id,
+                    operations,
                 },
             ),
             Event::RoutineChanged {

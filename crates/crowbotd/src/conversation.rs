@@ -30,8 +30,8 @@ use crate::provider::acp::{
 use crate::routines::RUN_RETRY_DELAYS;
 use crate::store::{
     BotRow, Conversation, DelegationRow, EventsPage, GoalRow, MemoryWriter, ProviderSession,
-    Recorder, Reported, ReviewRow, RunEnd, SharedStore, SkillPlan, SkillWriter, StoreError, Tokens,
-    TurnEndKind, Verdict, session_fingerprint,
+    Recorder, Reported, ReviewChanges, ReviewRow, RunEnd, SharedStore, SkillPlan, SkillWriter,
+    StoreError, Tokens, TurnEndKind, Verdict, session_fingerprint,
 };
 use crate::tools::{Outputs, SessionKind, SkillUses, ToolContext, TurnGate};
 
@@ -114,6 +114,17 @@ pub enum Command {
     ChangeMemory {
         operations: Vec<MemoryOperation>,
         sink: Sink,
+    },
+    /// A person accepts a change of memory a review proposed; it applies
+    /// whole, recorded in this conversation with the review as its author.
+    AcceptProposal {
+        proposal_id: i64,
+        sink: Sink,
+    },
+    /// A review of the bot proposed changes of memory: this conversation,
+    /// the one the review was started for, records each proposal.
+    RecordProposals {
+        events: Vec<Event>,
     },
     /// A person, or the curator, changes the bot's skills; the change is
     /// recorded in this conversation, in its place among the events.
@@ -738,6 +749,16 @@ impl Actor {
             Command::ResumeQueue { sink } => self.resume_queue(&sink),
             Command::StandingChanged => self.review_approvals(),
             Command::ChangeMemory { operations, sink } => self.change_memory(&operations, &sink),
+            Command::AcceptProposal { proposal_id, sink } => {
+                self.accept_proposal(proposal_id, &sink);
+            }
+            Command::RecordProposals { events } => {
+                let closed = self.recorder.close();
+                self.report_store(closed);
+                for event in events {
+                    self.emit(event);
+                }
+            }
             Command::ChangeSkills {
                 plans,
                 author,
@@ -815,6 +836,43 @@ impl Actor {
             }
             Err(error) => report(sink, error.to_string()),
         }
+    }
+
+    /// Applies a proposal of a review that a person accepted, whole, with
+    /// the event that records it, after the text still in memory. A refusal
+    /// goes back to the person, and every client gets the proposals left.
+    fn accept_proposal(&mut self, proposal_id: i64, sink: &Sink) {
+        let closed = self.recorder.close();
+        self.report_store(closed);
+        let writer = MemoryWriter {
+            author: MemoryAuthor::Review,
+            bot_id: self.bot_id,
+            default_source: None,
+        };
+        let id = self.id;
+        let accepted = self
+            .store
+            .with(|store| store.accept_proposal(id, &writer, proposal_id));
+        let changes = match accepted {
+            Ok(Some(event)) => {
+                let changes = match &event {
+                    Event::MemoryChanged { changes, .. } => changes.clone(),
+                    _ => Vec::new(),
+                };
+                self.broadcast(ServerMessage::ConversationEvent {
+                    conversation_id: self.id,
+                    event,
+                    at_ms: at_ms(),
+                });
+                changes
+            }
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                report(sink, error.to_string());
+                Vec::new()
+            }
+        };
+        self.daemon.publish_memory(self.bot_id, &changes);
     }
 
     /// Applies a change of the bot's skills by a person or the curator, all
@@ -1354,7 +1412,7 @@ impl Actor {
             || !self.start_admitted(text, TurnOrigin::Review, 0)
         {
             self.daemon
-                .review_ended(self.bot_id, self.id, reviewed, Vec::new(), Vec::new());
+                .review_ended(self.bot_id, self.id, reviewed, ReviewChanges::default());
         }
     }
 
@@ -1990,6 +2048,8 @@ impl Actor {
                         if let Some(event) = applied.event {
                             let memory = match &event {
                                 Event::MemoryChanged { changes, .. } => Some(changes.clone()),
+                                // A proposal waits on the memory page.
+                                Event::MemoryChangeProposed { .. } => Some(Vec::new()),
                                 _ => None,
                             };
                             let skills = matches!(event, Event::SkillChanged { .. });
@@ -2516,17 +2576,16 @@ impl Actor {
             let marked = self.store.with(|store| store.mark_read(self.id));
             self.report_store(marked);
             match self.store.with(|store| store.review_changes(self.id)) {
-                Ok((memory, skills)) => {
+                Ok(changes) => {
                     self.daemon
-                        .review_ended(self.bot_id, self.id, reviewed, memory, skills);
+                        .review_ended(self.bot_id, self.id, reviewed, changes);
                 }
                 Err(error) => {
                     self.daemon.review_ended(
                         self.bot_id,
                         self.id,
                         reviewed,
-                        Vec::new(),
-                        Vec::new(),
+                        ReviewChanges::default(),
                     );
                     self.report_store(Err::<(), _>(error));
                 }

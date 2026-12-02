@@ -38,6 +38,7 @@ async fn memory(client: &mut Client, bot_id: i64) -> Vec<MemoryEntry> {
             ServerMessage::Memory {
                 bot_id: about,
                 entries,
+                ..
             } if about == bot_id => Some(entries),
             _ => None,
         })
@@ -57,6 +58,7 @@ async fn change(
             ServerMessage::Memory {
                 bot_id: about,
                 entries,
+                ..
             } if about == bot_id => Some(entries),
             ServerMessage::Error { message } => panic!("the change was refused: {message}"),
             _ => None,
@@ -448,7 +450,9 @@ async fn a_change_of_the_users_entries_reaches_the_memory_of_every_bot() {
         .await;
     let entries = client
         .until(|message| match message {
-            ServerMessage::Memory { bot_id, entries } if bot_id == reader => Some(entries),
+            ServerMessage::Memory {
+                bot_id, entries, ..
+            } if bot_id == reader => Some(entries),
             ServerMessage::Error { message } => panic!("the change was refused: {message}"),
             _ => None,
         })

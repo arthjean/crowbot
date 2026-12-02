@@ -342,12 +342,37 @@ impl Tool for MemoryTool {
         } else {
             MemoryAuthor::Bot
         };
+        // A review adds entries on its own, but only proposes a batch that
+        // corrects or retires one: a person decides it (PD6 of the parity
+        // PRD).
+        let proposes = context.kind == SessionKind::Review
+            && operations
+                .iter()
+                .any(|operation| !matches!(operation, MemoryOperation::Add { .. }));
         let mutation = permit.mutation(move |store| {
             let writer = MemoryWriter {
                 author,
                 bot_id: context.bot_id,
                 default_source: store.turn_event(context.conversation_id)?,
             };
+            if proposes {
+                let reviewed = store
+                    .review(context.conversation_id)?
+                    .map_or(context.conversation_id, |row| row.reviewed_conversation_id);
+                let proposal =
+                    store.propose_memory(&writer, context.conversation_id, reviewed, &operations)?;
+                return Ok(Applied {
+                    output: format!(
+                        "Nothing changed yet: this batch corrects or retires an entry, so it waits for the person as proposal {}, whole. They accept or decline it; do not send it again.",
+                        proposal.id
+                    ),
+                    event: Some(Event::MemoryChangeProposed {
+                        proposal_id: proposal.id,
+                        review_conversation_id: context.conversation_id,
+                        operations: proposal.operations,
+                    }),
+                });
+            }
             let results = store.change_memory(&writer, &operations)?;
             // The agent learns how full its core is after every write, so it
             // condenses entries before the limit refuses one.

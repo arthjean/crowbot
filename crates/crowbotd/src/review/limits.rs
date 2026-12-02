@@ -11,3 +11,9 @@ pub const REVIEW_TOOL_CALLS: u32 = 10;
 pub const REVIEW_USER_TURNS: u32 = 10;
 /// How every review prompt opens.
 pub const REVIEW_OPENING: &str = "You are reviewing your recent work for Crow Bot.";
+/// How much of a tool call's input a review prompt shows, in characters.
+pub const REVIEW_INPUT_CHARACTERS: usize = 500;
+/// How much of a tool call's output a review prompt shows, in characters
+/// (`hermes-agent/agent/background_review.py:426-430` cuts older turns to 300
+/// and 200).
+pub const REVIEW_OUTPUT_CHARACTERS: usize = 1_000;

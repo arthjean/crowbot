@@ -119,6 +119,38 @@ command with the command's text, which the model writes.
 | ChatGPT | MCP tools: `rawOutput.result.content`. Shell commands: no `content` and no text in `rawOutput` (`{"exit_code": 0}`); the text is in `_meta.terminal_output_delta.data` |
 | Grok | yes: `content` text and `rawOutput` (`output_for_prompt` for shell commands, `output.OkayOutput` for MCP tools) |
 
+The deltas of ChatGPT are incremental (A14 of the parity PRD): each
+`_meta.terminal_output_delta` is `{"data": <text>, "terminal_id": <id>}` and
+carries only the text printed since the previous one. `codex-acp` 2.6.0
+documents it as "the client ... appends the output chunks" and sends a
+command's output once, as chunks or else in `rawOutput`
+(`dist/index.js`, `terminalOutputKey`). The daemon joins the deltas of a
+call in order and stores them as the output of the update that ends it
+(`Printed` in `provider/acp.rs`, `AgentProfile::printed_output`); a call
+that printed nothing keeps `rawOutput`, and Claude and Grok never read the
+field.
+
+Observed on 2026-12-01 on a signed-in Codex bot (`codex-acp` 2.6.0, Codex
+0.166.0) running `printf 'a\nb\n'; sleep 1; printf 'c\n'`, twice, with the
+ACP traffic recorded: the deltas are incremental (no delta repeats earlier
+text), but the agent sent one delta, `c\n`, and never `a\nb\n`, although
+Codex's own session record holds the whole output `a\nb\nc\n`. The loss is
+in Codex: `UnifiedExecProcess::from_spawned` starts sending the output on a
+broadcast channel as soon as the command runs, and waits up to 150 ms
+(`EARLY_EXIT_GRACE_PERIOD`) before `start_streaming_output` subscribes to
+it (`codex-rs/core/src/unified_exec/process.rs`, `process_manager.rs`), so
+what the command prints in that window never becomes a delta. Codex's fix
+#47665 ("Preserve early unified exec output in completion events") keeps
+that text in the completion's `aggregatedOutput` only. Once a command sent a
+delta, `codex-acp` (2.6.0 and 2.13.0 alike) does not send that whole output
+at its end (`commandEndMeta`, `streamed`), so the daemon stored `c\n`. A
+command that ends within the window sends no delta and its output whole,
+and one silent at first loses nothing; one that prints at once and keeps
+running loses its first output. No client capability other than AIR's makes
+`codex-acp` send the whole output instead. US-015 is blocked until Codex
+streams the output printed before its subscription (openai/codex#64542,
+open, still present on `main` at `76d282ae2e` on 2026-12-02).
+
 ## A7: usage
 
 | Provider | `UsageUpdate` | Tokens per turn in the prompt response | Cost |

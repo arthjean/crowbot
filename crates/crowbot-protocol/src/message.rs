@@ -5,7 +5,7 @@ use crate::checkpoint::{RestoreRefusal, TurnChanges};
 use crate::event::{ApprovalDecision, Event, TurnOrigin, TurnUsage};
 use crate::goal::Goal;
 use crate::harness::{BotSkillFigures, Consumption, HarnessSettings, SkillFigures};
-use crate::memory::{MemoryEntry, MemoryOperation};
+use crate::memory::{MemoryEntry, MemoryOperation, MemoryProposal, ProposalDecision};
 use crate::preferences::{Preferences, PreferencesPatch};
 use crate::provider::{DaemonInfo, ProviderModels, ProviderStatus};
 use crate::routine::{Routine, RoutineDraft, RoutineStateChange};
@@ -13,7 +13,7 @@ use crate::rules::{ApprovalRule, RuleDraft};
 use crate::search::SearchResults;
 use crate::skill::{SkillFinding, SkillStateChange, SkillSummary, SkillVersion};
 
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 pub const MESSAGE_LENGTH: usize = 100_000;
 
@@ -209,6 +209,15 @@ pub enum ClientMessage {
     ChangeMemory {
         bot_id: i64,
         operations: Vec<MemoryOperation>,
+    },
+    /// Accepts or declines a change of memory a review proposed. An accepted
+    /// one applies whole, recorded in the bot's current conversation; a
+    /// proposal that names an entry retired or corrected since is refused
+    /// and stays stale.
+    ResolveMemoryProposal {
+        bot_id: i64,
+        proposal_id: i64,
+        decision: ProposalDecision,
     },
     /// Asks for the skills of a bot, active and archived.
     ListSkills {
@@ -441,6 +450,10 @@ pub enum ServerMessage {
     Memory {
         bot_id: i64,
         entries: Vec<MemoryEntry>,
+        /// The changes reviews proposed that wait for a person, the oldest
+        /// first.
+        #[serde(default)]
+        proposals: Vec<MemoryProposal>,
     },
     /// The skills of a bot, by name. Answers `ListSkills`, and every
     /// attached client receives it after the skills change.

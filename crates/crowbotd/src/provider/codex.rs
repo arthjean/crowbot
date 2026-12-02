@@ -86,6 +86,9 @@ pub fn profile(home: &Path, skill_files: &[PathBuf]) -> AgentProfile {
         // No permission request of this provider names the folder of a
         // command (`docs/harness-providers.md`, A9).
         command_folder: CommandFolder::Unnamed,
+        // A shell command's output comes in `_meta.terminal_output_delta`
+        // (`docs/harness-providers.md`, A6).
+        printed_output: true,
         ..AgentProfile::generic()
     }
 }

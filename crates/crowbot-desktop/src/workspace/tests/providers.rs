@@ -532,6 +532,47 @@ fn a_conversation_with_a_memory_change_opens_and_shows_it(cx: &mut TestAppContex
     )));
 }
 
+/// A conversation that holds a change of memory a review proposed opens,
+/// and the proposal shows as a notice (US-018 of the parity PRD).
+#[gpui::test]
+fn a_conversation_with_a_memory_proposal_opens_and_shows_it(cx: &mut TestAppContext) {
+    use crowbot_protocol::MemoryOperation;
+
+    let (workspace, daemon, cx) = open(cx);
+    daemon_connected(&daemon, cx);
+    click(cx, "bot-1");
+    daemon.tell(
+        ServerMessage::ConversationOpened(snapshot(
+            10,
+            1,
+            vec![
+                Event::user_text("calls 10"),
+                Event::TurnEnded(TurnEnd::Completed),
+                Event::MemoryChangeProposed {
+                    proposal_id: 3,
+                    review_conversation_id: 11,
+                    operations: vec![MemoryOperation::Retire { id: 2 }],
+                },
+            ],
+        )),
+        cx,
+    );
+    let notices = notice_keys(&workspace, cx);
+    assert_eq!(notices.len(), 1);
+    assert!(shown(cx, notices[0]), "{}", notices[0]);
+    let rows = workspace.read_with(cx, |this, _| {
+        this.open.as_ref().unwrap().transcript.rows().to_vec()
+    });
+    assert!(rows.iter().any(|row| matches!(
+        &row.kind,
+        RowKind::Notice(crate::transcript::Notice::MemoryChangeProposed {
+            proposal_id: 3,
+            review_conversation_id: 11,
+            ..
+        })
+    )));
+}
+
 /// A conversation that holds a change of the bot's skills and a skill left
 /// out of a session opens, and each shows as a notice (EP-005 of the
 /// harness PRD).

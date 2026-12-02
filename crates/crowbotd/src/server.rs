@@ -230,6 +230,11 @@ impl ClientState {
             ClientMessage::ChangeMemory { bot_id, operations } => {
                 daemon.change_memory(bot_id, operations, sink.clone())
             }
+            ClientMessage::ResolveMemoryProposal {
+                bot_id,
+                proposal_id,
+                decision,
+            } => daemon.resolve_memory_proposal(bot_id, proposal_id, decision, sink.clone()),
             ClientMessage::ListSkills { bot_id } => daemon.skill_list(bot_id).map(reply),
             ClientMessage::ListSkillHistory { bot_id, name } => {
                 daemon.skill_history(bot_id, &name).map(reply)

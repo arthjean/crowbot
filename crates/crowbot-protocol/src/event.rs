@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::checkpoint::{CheckpointCause, CheckpointMoment, LeftFile};
 use crate::goal::{GoalCheckOutcome, GoalEnd, GoalPause};
 use crate::harness::TurnRefusal;
-use crate::memory::{MemoryAuthor, MemoryChange};
+use crate::memory::{MemoryAuthor, MemoryChange, MemoryOperation};
 use crate::routine::{RoutineChangeKind, RoutinePause};
 use crate::rules::RuleCommand;
 use crate::skill::{SkillAuthor, SkillChange};
@@ -211,6 +211,14 @@ pub enum Event {
         /// The files the restore covered and left as they are.
         #[serde(default)]
         left: Vec<LeftFile>,
+    },
+    /// A review of the bot's work, which ran in the conversation
+    /// `review_conversation_id`, proposed a change of memory that waits for
+    /// a person: the proposal `proposal_id`, with its operations.
+    MemoryChangeProposed {
+        proposal_id: i64,
+        review_conversation_id: i64,
+        operations: Vec<MemoryOperation>,
     },
     /// An event this build cannot read: a kind a later daemon added, or a
     /// known kind whose content it no longer understands. No daemon writes

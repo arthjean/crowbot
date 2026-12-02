@@ -55,6 +55,7 @@ async fn keep(client: &mut Client, bot_id: i64, texts: &[&str]) -> Vec<i64> {
             ServerMessage::Memory {
                 bot_id: about,
                 entries,
+                ..
             } if about == bot_id => Some(entries),
             ServerMessage::Error { message } => panic!("the change was refused: {message}"),
             _ => None,

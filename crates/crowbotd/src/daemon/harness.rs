@@ -2,17 +2,19 @@
 //! it, the check every daemon-started turn passes before it starts, what the
 //! turns of each origin consumed, and the reviews of the bot's work.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use crowbot_protocol::{
-    DAILY_TOKEN_LIMIT_MAX, DAILY_TURN_LIMIT_MAX, HarnessSettings, MemoryChange, ServerMessage,
-    SkillChange, TurnOrigin, TurnRefusal,
+    DAILY_TOKEN_LIMIT_MAX, DAILY_TURN_LIMIT_MAX, HarnessSettings, ServerMessage, TurnOrigin,
+    TurnRefusal,
 };
 
 use super::{Daemon, Refusal, ReviewSlot, invalid, missing_bot};
 use crate::conversation::Command;
 use crate::review::{self, Focus};
-use crate::store::StoreError;
+use crate::store::{ReviewChanges, StoreError};
 
 impl Daemon {
     pub fn harness_settings(&self, bot_id: i64) -> Result<ServerMessage, Refusal> {
@@ -261,7 +263,7 @@ impl Daemon {
             }
         };
         self.publish_conversation(review_id);
-        let text = match self.review_prompt(review_id, &reviewed, focus) {
+        let text = match self.review_prompt(bot_id, review_id, focus) {
             Ok(text) => text,
             Err(error) => {
                 eprintln!("[crowbotd] bot {bot_id}: cannot read the work to review: {error}");
@@ -293,25 +295,37 @@ impl Daemon {
         self.state().reviews.get(&bot_id) == Some(&ReviewSlot::Starting { stop: true })
     }
 
+    /// The prompt of a review, built from the work of every conversation of
+    /// the bot it reads, and the mark of each one it holds, stored with it.
     fn review_prompt(
         &self,
+        bot_id: i64,
         review_id: i64,
-        title: &str,
         focus: Focus,
     ) -> Result<String, StoreError> {
         self.store.with(|store| {
             let row = store
                 .review(review_id)?
                 .ok_or(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
-            let reviewed = row.reviewed_conversation_id;
-            let after = store.reviewed_until(reviewed, review_id)?;
-            let events = store.work_events(
-                reviewed,
-                after,
+            let work = store.review_work(
+                bot_id,
                 row.after_event_id,
                 review::REVIEW_CHARACTERS,
+                review::weight,
             )?;
-            Ok(review::prompt(focus, title, &events))
+            let mut titles = HashMap::new();
+            for event in &work.events {
+                if let Entry::Vacant(entry) = titles.entry(event.conversation_id)
+                    && let Some(title) = store
+                        .summary(event.conversation_id)?
+                        .and_then(|summary| summary.title)
+                {
+                    entry.insert(title);
+                }
+            }
+            let reviewed = review::prompt(focus, &titles, &work);
+            store.mark_review(review_id, &reviewed.marks)?;
+            Ok(reviewed.text)
         })
     }
 
@@ -339,8 +353,7 @@ impl Daemon {
         bot_id: i64,
         review_id: i64,
         reviewed: i64,
-        memory: Vec<MemoryChange>,
-        skills: Vec<SkillChange>,
+        changes: ReviewChanges,
     ) {
         {
             let mut state = self.state();
@@ -348,15 +361,27 @@ impl Daemon {
                 state.reviews.remove(&bot_id);
             }
         }
-        if memory.is_empty() && skills.is_empty() {
+        let ReviewChanges {
+            memory,
+            skills,
+            proposals,
+        } = changes;
+        if memory.is_empty() && skills.is_empty() && proposals.is_empty() {
             return;
         }
         match self.conversation(reviewed) {
-            Ok(handle) => handle.send(Command::RecordReview {
-                review_conversation_id: review_id,
-                memory,
-                skills,
-            }),
+            Ok(handle) => {
+                if !memory.is_empty() || !skills.is_empty() {
+                    handle.send(Command::RecordReview {
+                        review_conversation_id: review_id,
+                        memory,
+                        skills,
+                    });
+                }
+                if !proposals.is_empty() {
+                    handle.send(Command::RecordProposals { events: proposals });
+                }
+            }
             Err(message) => {
                 eprintln!("[crowbotd] review {review_id}: cannot tell its conversation: {message}");
             }

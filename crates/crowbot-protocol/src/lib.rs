@@ -44,7 +44,7 @@ pub use harness::{
 pub use memory::{
     CORE_MEMORY_BOT_CHARACTERS, CORE_MEMORY_USER_CHARACTERS, MEMORY_ENTRY_CHARACTERS,
     MEMORY_OPERATIONS, MemoryAuthor, MemoryChange, MemoryChangeKind, MemoryEntry, MemoryOperation,
-    MemoryScope, ScanCategory, ScanFinding, ScanSeverity,
+    MemoryProposal, MemoryScope, ProposalDecision, ScanCategory, ScanFinding, ScanSeverity,
 };
 pub use message::{
     ClientMessage, ConversationSnapshot, ConversationSummary, MESSAGE_LENGTH, PROTOCOL_VERSION,

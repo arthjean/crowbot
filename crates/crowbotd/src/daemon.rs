@@ -19,9 +19,9 @@ use crowbot_protocol::{
     BOT_MODEL_LENGTH as MODEL_LENGTH, BOT_NAME_LENGTH, BOT_TITLE_LENGTH as TITLE_LENGTH, BotDraft,
     BotPatch, BotState, BotSummary, ConversationSummary, DaemonInfo, MemoryChange, MemoryOperation,
     MemoryScope, PROTOCOL_VERSION, PermissionLevel, Preferences, PreferencesPatch,
-    RULE_ARGUMENT_BYTES, RULE_ARGUMENTS, RULE_PROGRAM_BYTES, RuleDraft, SIDEBAR_WIDTH_LIMIT,
-    ServerMessage, SkillAuthor, SkillChangeKind, SkillState, SkillStateChange, TOOL_CALL_LIMIT_MAX,
-    mascot_at,
+    ProposalDecision, RULE_ARGUMENT_BYTES, RULE_ARGUMENTS, RULE_PROGRAM_BYTES, RuleDraft,
+    SIDEBAR_WIDTH_LIMIT, ServerMessage, SkillAuthor, SkillChangeKind, SkillState, SkillStateChange,
+    TOOL_CALL_LIMIT_MAX, mascot_at,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -666,7 +666,43 @@ impl Daemon {
             .store
             .with(|store| store.bot(bot_id)?.map(|_| store.memory(bot_id)).transpose())?;
         let entries = entries.ok_or_else(|| Refusal::Other(missing_bot(bot_id)))?;
-        Ok(ServerMessage::Memory { bot_id, entries })
+        let proposals = self.store.with(|store| store.memory_proposals(bot_id))?;
+        Ok(ServerMessage::Memory {
+            bot_id,
+            entries,
+            proposals,
+        })
+    }
+
+    /// A person's decision on a change of memory a review proposed. An
+    /// accepted one is applied by the bot's current conversation, which
+    /// records it; a declined one changes no entry. Every attached client
+    /// then gets the memory and the proposals left.
+    pub fn resolve_memory_proposal(
+        self: &Arc<Self>,
+        bot_id: i64,
+        proposal_id: i64,
+        decision: ProposalDecision,
+        sink: Sink,
+    ) -> Result<(), Refusal> {
+        let row = self
+            .store
+            .with(|store| store.bot(bot_id))?
+            .ok_or_else(|| Refusal::Other(missing_bot(bot_id)))?;
+        if decision == ProposalDecision::Decline {
+            self.store
+                .with(|store| store.decline_proposal(bot_id, proposal_id))?;
+            self.publish_memory(bot_id, &[]);
+            return Ok(());
+        }
+        let conversation_id = if row.current_conversation_id > 0 {
+            row.current_conversation_id
+        } else {
+            self.new_conversation(bot_id).map_err(Refusal::Other)?.id
+        };
+        let handle = self.conversation(conversation_id).map_err(Refusal::Other)?;
+        handle.send(Command::AcceptProposal { proposal_id, sink });
+        Ok(())
     }
 
     /// Hands a person's change of a bot's memory to the bot's current

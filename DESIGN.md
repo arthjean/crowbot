@@ -695,7 +695,14 @@ a header of 39 that holds, in this order, a 28 slot, the title centered in
   `danger_soft`; Missed, Unused, a scan finding, and a request that waits
   are `warning_text` on `warning_soft`; any other is `text_secondary` on
   `badge`.
-- Memory: one card of entries, each padded 12: its stored text in
+- Memory: when a review proposed changes that wait for the person, the
+  group Waiting for you comes first: a card of proposals, each padded 12,
+  one line per operation in `text::MD` with the text of the entry it changes
+  between quotation marks (Keep, Correct … to …, Forget), then "Proposed
+  by a review" and the day in `text::SM` `text_muted`, then Accept and
+  Decline (Raised); the group Remembered then holds the entries. Without
+  a proposal the page is the card of entries alone. Memory: one card of
+  entries, each padded 12: its stored text in
   `text::MD` (an entry the scan flags shows its text too, with a pill that
   names the category the prompt leaves out), its pills (This bot or All
   bots, In every session for a core entry), then who wrote it and when in

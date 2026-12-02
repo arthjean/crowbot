@@ -10,10 +10,10 @@
 use chrono::{DateTime, Local, TimeZone};
 use crowbot_protocol::{
     ApprovalRule, ClientMessage, Consumption, Cost, HarnessSettings, MemoryAuthor, MemoryEntry,
-    MemoryOperation, MemoryScope, OriginConsumption, Routine, RoutineRun, RoutineState,
-    RoutineStateChange, RuleCommand, RuleDraft, RuleKind, RunOutcome, Schedule, ServerMessage,
-    SkillAuthor, SkillChangeKind, SkillState, SkillStateChange, SkillSummary, SkillVersion,
-    TurnOrigin, TurnSwitches,
+    MemoryOperation, MemoryProposal, MemoryScope, OriginConsumption, ProposalDecision, Routine,
+    RoutineRun, RoutineState, RoutineStateChange, RuleCommand, RuleDraft, RuleKind, RunOutcome,
+    Schedule, ServerMessage, SkillAuthor, SkillChangeKind, SkillState, SkillStateChange,
+    SkillSummary, SkillVersion, TurnOrigin, TurnSwitches,
 };
 use gpui::{
     AnyElement, Context, Div, Focusable, FontWeight, Hsla, Role, SharedString, Stateful, Styled,
@@ -104,6 +104,8 @@ pub(super) struct PageRefusal {
 #[derive(Default)]
 pub(super) struct PageData {
     pub memory: Option<Vec<MemoryEntry>>,
+    /// The changes of memory reviews proposed, which wait for the person.
+    pub proposals: Vec<MemoryProposal>,
     pub skills: Option<Vec<SkillSummary>>,
     /// The versions of one skill, the oldest first.
     pub history: Option<(String, Vec<SkillVersion>)>,
@@ -403,6 +405,37 @@ fn ends<E: Styled>(row: E, index: usize, count: usize) -> E {
     }
 }
 
+/// What each operation of a proposal would do, with the text of the entry
+/// it changes; an entry no longer in memory is named by its number.
+pub(super) fn proposal_lines(
+    operations: &[MemoryOperation],
+    entries: &[MemoryEntry],
+) -> Vec<String> {
+    let text_of = |id: i64| {
+        entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map_or_else(|| format!("#{id}"), |entry| quoted(&entry.text))
+    };
+    operations
+        .iter()
+        .map(|operation| match operation {
+            MemoryOperation::Add { text, .. } => format!("Keep {}", quoted(text)),
+            MemoryOperation::Correct { id, text, core } => match (text, core) {
+                (Some(text), _) => format!("Correct {} to {}", text_of(*id), quoted(text)),
+                (None, Some(true)) => format!("Put {} in every session", text_of(*id)),
+                (None, _) => format!("Take {} out of every session", text_of(*id)),
+            },
+            MemoryOperation::Retire { id } => format!("Forget {}", text_of(*id)),
+        })
+        .collect()
+}
+
+/// A text a person wrote or a bot kept, between quotation marks.
+fn quoted(text: &str) -> String {
+    format!("\u{201c}{}\u{201d}", text.trim())
+}
+
 fn group(heading: &'static str, body: impl IntoElement, theme: &Theme) -> Div {
     div()
         .flex()
@@ -660,8 +693,13 @@ impl Workspace {
         let data = &mut self.panel.data;
         let mut ask = None;
         match message {
-            ServerMessage::Memory { bot_id, entries } if ours(bot_id) => {
+            ServerMessage::Memory {
+                bot_id,
+                entries,
+                proposals,
+            } if ours(bot_id) => {
                 data.memory = Some(entries);
+                data.proposals = proposals;
                 data.answered(&Awaited::Memory);
             }
             ServerMessage::Skills { bot_id, skills } if ours(bot_id) => {
@@ -756,6 +794,26 @@ impl Workspace {
             vec![ClientMessage::ChangeMemory {
                 bot_id,
                 operations: vec![MemoryOperation::Retire { id }],
+            }],
+            Awaited::Memory,
+        );
+        cx.notify();
+    }
+
+    fn resolve_proposal(
+        &mut self,
+        proposal_id: i64,
+        decision: ProposalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot_id) = self.panel.bot_id else {
+            return;
+        };
+        self.page_action(
+            vec![ClientMessage::ResolveMemoryProposal {
+                bot_id,
+                proposal_id,
+                decision,
             }],
             Awaited::Memory,
         );
@@ -1149,6 +1207,115 @@ impl Workspace {
         let Some(entries) = self.panel.data.memory.as_ref() else {
             return loading("memory-loading", theme).into_any_element();
         };
+        let proposals = &self.panel.data.proposals;
+        if proposals.is_empty() {
+            return self.render_entries(entries, theme, cx);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::S4)
+            .child(group(
+                "Waiting for you",
+                self.render_proposals(proposals, entries, theme, cx),
+                theme,
+            ))
+            .when(!entries.is_empty(), |page| {
+                page.child(group(
+                    "Remembered",
+                    self.render_entries(entries, theme, cx),
+                    theme,
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// The changes reviews proposed: each operation with the text it would
+    /// change, who proposed it and when, and Accept and Decline.
+    fn render_proposals(
+        &self,
+        proposals: &[MemoryProposal],
+        entries: &[MemoryEntry],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let live = self.live();
+        let kind = |kind: ButtonKind| if live { kind } else { ButtonKind::Disabled };
+        let rows = proposals
+            .iter()
+            .enumerate()
+            .map(|(index, proposal)| {
+                let id = proposal.id;
+                let lines = proposal_lines(&proposal.operations, entries)
+                    .into_iter()
+                    .map(|line| {
+                        div()
+                            .text_size(text::MD.size)
+                            .line_height(text::MD.leading)
+                            .child(SharedString::from(line))
+                    });
+                let proposed = Local
+                    .timestamp_millis_opt(proposal.created_at_ms)
+                    .single()
+                    .map(|at| at.format("%b %-d").to_string())
+                    .unwrap_or_default();
+                div()
+                    .debug_selector(move || format!("memory-proposal-{id}"))
+                    .p(space::S3)
+                    .flex()
+                    .flex_col()
+                    .gap(space::S1_5)
+                    .children(lines)
+                    .child(secondary(
+                        format!("Proposed by a review · {proposed}"),
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(space::S2)
+                            .child(
+                                ui::button(
+                                    ("memory-accept", index),
+                                    "Accept",
+                                    kind(ButtonKind::Raised),
+                                    theme,
+                                )
+                                .debug_selector(move || format!("memory-accept-{id}"))
+                                .when(live, |button| {
+                                    button.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_proposal(id, ProposalDecision::Accept, cx);
+                                    }))
+                                }),
+                            )
+                            .child(
+                                ui::button(
+                                    ("memory-decline", index),
+                                    "Decline",
+                                    kind(ButtonKind::Raised),
+                                    theme,
+                                )
+                                .debug_selector(move || format!("memory-decline-{id}"))
+                                .when(live, |button| {
+                                    button.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_proposal(id, ProposalDecision::Decline, cx);
+                                    }))
+                                }),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        rows_card(rows, theme).into_any_element()
+    }
+
+    fn render_entries(
+        &self,
+        entries: &[MemoryEntry],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if entries.is_empty() {
             return empty_state(
                 "memory-empty",

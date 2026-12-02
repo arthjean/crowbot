@@ -4,9 +4,9 @@ use std::time::Instant;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use crowbot_protocol::{
     ApprovalDecision, ApprovalReason, CheckpointMoment, FailureCause, GoalCheckOutcome, GoalEnd,
-    GoalPause, LeftCause, LeftFile, MemoryAuthor, MemoryChange, MemoryChangeKind, ProviderState,
-    RoutineChangeKind, RoutinePause, RuleKind, SkillAuthor, SkillChange, SkillChangeKind,
-    TurnOrigin, TurnRefusal,
+    GoalPause, LeftCause, LeftFile, MemoryAuthor, MemoryChange, MemoryChangeKind, MemoryOperation,
+    ProviderState, RoutineChangeKind, RoutinePause, RuleKind, SkillAuthor, SkillChange,
+    SkillChangeKind, TurnOrigin, TurnRefusal,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Hsla, Role, SharedString,
@@ -200,6 +200,7 @@ pub(super) fn notice_text(notice: &Notice) -> String {
         }
         Notice::TurnNotStarted { origin, cause } => not_started_text(*origin, *cause),
         Notice::ReviewApplied { memory, skills, .. } => review_text(memory, skills),
+        Notice::MemoryChangeProposed { operations, .. } => proposal_text(operations),
         Notice::RoutineChanged { name, kind, .. } => routine_changed_text(name, *kind),
         Notice::RoutineMissed {
             missed, caught_up, ..
@@ -460,6 +461,32 @@ fn review_text(memory: &[MemoryChange], skills: &[SkillChange]) -> String {
         "{} The review is a conversation of the bot.",
         parts.join(" ")
     )
+}
+
+/// What a review proposed to change in memory, in the words of the person
+/// who decides it.
+fn proposal_text(operations: &[MemoryOperation]) -> String {
+    format!(
+        "The bot's review proposed a change of its memory that waits for you: {}. Accept or decline it on the bot's Memory page.",
+        operations_text(operations)
+    )
+}
+
+/// The operations of a change of memory, as one clause.
+fn operations_text(operations: &[MemoryOperation]) -> String {
+    operations
+        .iter()
+        .map(|operation| match operation {
+            MemoryOperation::Add { text, .. } => format!("keep \u{201c}{text}\u{201d}"),
+            MemoryOperation::Correct { id, text, core } => match (text, core) {
+                (Some(text), _) => format!("correct #{id} to \u{201c}{text}\u{201d}"),
+                (None, Some(true)) => format!("put #{id} in the core"),
+                (None, _) => format!("take #{id} out of the core"),
+            },
+            MemoryOperation::Retire { id } => format!("retire #{id}"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// What a change of memory did, in the words of the person who reads it.
@@ -1458,6 +1485,22 @@ mod tests {
                 }],
             }),
             "The bot's review changed its skills: wrote deploy. The review is a conversation of the bot."
+        );
+        assert_eq!(
+            notice_text(&Notice::MemoryChangeProposed {
+                proposal_id: 4,
+                review_conversation_id: 9,
+                operations: vec![
+                    MemoryOperation::Add {
+                        scope: MemoryScope::Bot,
+                        text: "Moved to Nantes".to_owned(),
+                        core: false,
+                        source_event_id: Some(3),
+                    },
+                    MemoryOperation::Retire { id: 2 },
+                ],
+            }),
+            "The bot's review proposed a change of its memory that waits for you: keep \u{201c}Moved to Nantes\u{201d}; retire #2. Accept or decline it on the bot's Memory page."
         );
         assert_eq!(
             notice_text(&Notice::RoutineMissed {

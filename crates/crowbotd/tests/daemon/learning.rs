@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use crowbot_protocol::{
     ApprovalReason, BotPatch, BotSkillFigures, ClientMessage, Consumption, Event, Figure,
-    HarnessSettings, Interruption, MemoryAuthor, OriginConsumption, ServerMessage, SkillAuthor,
-    SkillChangeKind, SkillFigures, TurnEnd, TurnOrigin, TurnRefusal, TurnSwitches, UserMessage,
+    HarnessSettings, Interruption, MemoryAuthor, MemoryEntry, MemoryOperation, MemoryProposal,
+    MemoryScope, OriginConsumption, ProposalDecision, ServerMessage, SkillAuthor, SkillChangeKind,
+    SkillFigures, TurnEnd, TurnOrigin, TurnRefusal, TurnSwitches, UserMessage,
 };
 use serde_json::json;
 
@@ -20,7 +21,10 @@ use crate::support::{self, Client, Daemon};
 #[path = "../../src/review/limits.rs"]
 mod limits;
 
-use limits::{REVIEW_OPENING, REVIEW_TOOL_CALLS, REVIEW_USER_TURNS};
+use limits::{
+    REVIEW_INPUT_CHARACTERS, REVIEW_OPENING, REVIEW_OUTPUT_CHARACTERS, REVIEW_TOOL_CALLS,
+    REVIEW_USER_TURNS,
+};
 
 /// A daemon whose guards wait a hundred times less: a retry waits 150 ms.
 const FAST: u32 = 100;
@@ -536,7 +540,11 @@ async fn a_review_after_ten_tool_calls_writes_a_skill_in_the_open() {
     assert_eq!(asked.origin, TurnOrigin::Review);
     assert!(asked.text.starts_with(REVIEW_OPENING), "{}", asked.text);
     assert!(asked.text.contains("Skills:"), "{}", asked.text);
-    assert!(asked.text.contains("(used a tool: Read)"), "{}", asked.text);
+    assert!(
+        asked.text.contains("Tool call: Read\nInput: a\nOutput: 1"),
+        "{}",
+        asked.text
+    );
     assert!(events.iter().any(|event| matches!(
         event,
         Event::SkillChanged {
@@ -570,6 +578,55 @@ async fn a_review_after_ten_tool_calls_writes_a_skill_in_the_open() {
     assert_eq!(
         of(&consumption(&mut client, bot_id).await, TurnOrigin::Review).turns,
         1
+    );
+}
+
+// US-017 of the parity PRD: what a review reads of a tool call.
+
+#[tokio::test]
+async fn a_review_shows_each_tool_input_and_output_cut() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, work) = bot(&mut client, "Reader").await;
+    allow(&mut client, bot_id, with(&[TurnOrigin::Review], 5)).await;
+    let inputs: Vec<String> = (0..5)
+        .map(|index| format!("{index}{}", "i".repeat(REVIEW_INPUT_CHARACTERS + 50)))
+        .collect();
+    let outputs: Vec<String> = (0..REVIEW_TOOL_CALLS)
+        .map(|index| format!("{index}{}", "o".repeat(REVIEW_OUTPUT_CHARACTERS + 50)))
+        .collect();
+    let prompt = format!(
+        "calls {REVIEW_TOOL_CALLS} {} {}",
+        inputs.join(","),
+        outputs.join(",")
+    );
+    assert_eq!(client.ask(work, &prompt).await, "calls done");
+    let review = until_review_starts(&mut client, bot_id, &[work]).await;
+    let events = first_turn(&mut client, review).await;
+    let Some(Event::UserText(asked)) = events.first() else {
+        panic!("{events:?}")
+    };
+    let input: String = inputs[0].chars().take(REVIEW_INPUT_CHARACTERS).collect();
+    let output: String = outputs[9].chars().take(REVIEW_OUTPUT_CHARACTERS).collect();
+    assert!(
+        asked.text.contains(&format!(
+            "Tool call: Read\nInput: {input}[\u{2026}]\nOutput: "
+        )),
+        "{}",
+        asked.text
+    );
+    assert!(asked.text.contains(&format!("Output: {output}[\u{2026}]")));
+    assert!(!asked.text.contains(&format!("Input: {}", inputs[0])));
+    assert!(!asked.text.contains(&format!("Output: {}", outputs[9])));
+    // The review called no tool: no change is told.
+    assert_eq!(events.last(), Some(&Event::TurnEnded(TurnEnd::Completed)));
+    assert!(
+        arrives_within(&mut client, work, QUIET, |event| matches!(
+            event,
+            Event::ReviewApplied { .. }
+        ))
+        .await
+        .is_none()
     );
 }
 
@@ -707,7 +764,7 @@ async fn a_person_s_message_stops_a_review_and_their_turn_starts() {
         panic!("{events:?}")
     };
     assert_eq!(asked.origin, TurnOrigin::Review);
-    assert!(asked.text.contains("(used a tool: "), "{}", asked.text);
+    assert!(asked.text.contains("Tool call: Read"), "{}", asked.text);
     assert_eq!(events.last(), Some(&Event::TurnEnded(TurnEnd::Completed)));
 }
 
@@ -961,4 +1018,215 @@ async fn the_turns_that_load_a_skill_are_counted_per_version() {
         .await
         .unwrap_err();
     assert!(missing.contains("no skill named nothing"), "{missing}");
+}
+
+// US-018 and US-019 of the parity PRD: a review proposes what it corrects
+// or retires, and a person decides.
+
+/// The memory of a bot once `count` proposals wait.
+async fn until_proposals(
+    client: &mut Client,
+    bot_id: i64,
+    count: usize,
+) -> (Vec<MemoryEntry>, Vec<MemoryProposal>) {
+    client.send(ClientMessage::ListMemory { bot_id }).await;
+    loop {
+        let (entries, proposals) = until_memory(client, bot_id).await;
+        if proposals.len() == count {
+            return (entries, proposals);
+        }
+    }
+}
+
+async fn until_memory(client: &mut Client, bot_id: i64) -> (Vec<MemoryEntry>, Vec<MemoryProposal>) {
+    client
+        .until(|message| match message {
+            ServerMessage::Memory {
+                bot_id: about,
+                entries,
+                proposals,
+            } if about == bot_id => Some((entries, proposals)),
+            _ => None,
+        })
+        .await
+}
+
+/// Sends a person's decision, and returns the memory once the proposal
+/// left the list.
+async fn resolve(
+    client: &mut Client,
+    bot_id: i64,
+    proposal_id: i64,
+    decision: ProposalDecision,
+) -> (Vec<MemoryEntry>, Vec<MemoryProposal>) {
+    client
+        .send(ClientMessage::ResolveMemoryProposal {
+            bot_id,
+            proposal_id,
+            decision,
+        })
+        .await;
+    client
+        .until(|message| match message {
+            ServerMessage::Memory {
+                bot_id: about,
+                entries,
+                proposals,
+            } if about == bot_id && proposals.iter().all(|proposal| proposal.id != proposal_id) => {
+                Some((entries, proposals))
+            }
+            ServerMessage::Error { message } => panic!("refused: {message}"),
+            _ => None,
+        })
+        .await
+}
+
+/// Sends a person's decision, and returns the daemon's refusal.
+async fn refused(
+    client: &mut Client,
+    bot_id: i64,
+    proposal_id: i64,
+    decision: ProposalDecision,
+) -> String {
+    client
+        .send(ClientMessage::ResolveMemoryProposal {
+            bot_id,
+            proposal_id,
+            decision,
+        })
+        .await;
+    client
+        .until(|message| match message {
+            ServerMessage::Error { message } => Some(message),
+            _ => None,
+        })
+        .await
+}
+
+fn kept(text: &str) -> MemoryOperation {
+    MemoryOperation::Add {
+        scope: MemoryScope::Bot,
+        text: text.to_owned(),
+        core: false,
+        source_event_id: None,
+    }
+}
+
+/// Runs a review of the bot whose agent calls `memory` with the
+/// operations, and returns the review and what its call answered.
+async fn review_calling_memory(
+    daemon: &Daemon,
+    client: &mut Client,
+    bot_id: i64,
+    work: i64,
+    known: &[i64],
+    operations: serde_json::Value,
+) -> (i64, String) {
+    review_script(daemon, &format!("mcpcall memory {operations}"));
+    client.ask(work, &calls(REVIEW_TOOL_CALLS)).await;
+    let review = until_review_starts(client, bot_id, known).await;
+    let events = first_turn(client, review).await;
+    assert_eq!(events.last(), Some(&Event::TurnEnded(TurnEnd::Completed)));
+    (review, reply_of(&events))
+}
+
+#[tokio::test]
+async fn a_review_proposes_a_retirement_and_a_person_accepts_or_declines_it() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, work) = bot(&mut client, "Careful").await;
+    allow(&mut client, bot_id, with(&[TurnOrigin::Review], 5)).await;
+    client
+        .send(ClientMessage::ChangeMemory {
+            bot_id,
+            operations: vec![kept("Lives in Lyon."), kept("Drinks tea.")],
+        })
+        .await;
+    let (entries, _) = until_memory(&mut client, bot_id).await;
+    let (lyon, tea) = (entries[0].id, entries[1].id);
+
+    // A batch that retires an entry changes nothing and waits, whole.
+    let operations = json!({ "operations": [
+        { "op": "add", "scope": "bot", "text": "Moved to Nantes.", "core": false },
+        { "op": "retire", "id": lyon }
+    ] });
+    let (review, answer) =
+        review_calling_memory(&daemon, &mut client, bot_id, work, &[work], operations).await;
+    assert!(answer.contains("waits for the person"), "{answer}");
+    let (entries, proposals) = until_proposals(&mut client, bot_id, 1).await;
+    assert_eq!(entries.len(), 2);
+    let proposal = &proposals[0];
+    assert_eq!(proposal.review_conversation_id, review);
+    assert_eq!(proposal.conversation_id, work);
+    assert_eq!(proposal.operations.len(), 2);
+    assert!(matches!(
+        proposal.operations[1],
+        MemoryOperation::Retire { id } if id == lyon
+    ));
+    let recorded = support::events(&client.open(work).await);
+    assert!(recorded.iter().any(|event| matches!(
+        event,
+        Event::MemoryChangeProposed { proposal_id, review_conversation_id, .. }
+            if *proposal_id == proposal.id && *review_conversation_id == review
+    )));
+    assert!(
+        !recorded
+            .iter()
+            .any(|event| matches!(event, Event::ReviewApplied { .. }))
+    );
+
+    // Accepted, it applies whole, as the review's change.
+    let (entries, proposals) =
+        resolve(&mut client, bot_id, proposal.id, ProposalDecision::Accept).await;
+    let texts: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
+    assert_eq!(texts, ["Drinks tea.", "Moved to Nantes."]);
+    assert!(proposals.is_empty());
+    let current = support::events(&client.open(work).await);
+    assert!(current.iter().any(|event| matches!(
+        event,
+        Event::MemoryChanged { author: MemoryAuthor::Review, changes } if changes.len() == 2
+    )));
+    let again = refused(&mut client, bot_id, proposal.id, ProposalDecision::Accept).await;
+    assert!(again.contains("already resolved"), "{again}");
+    let missing = refused(&mut client, bot_id, 9_999, ProposalDecision::Decline).await;
+    assert!(missing.contains("9999"), "{missing}");
+
+    // A proposal on an entry a person retired since is stale; a declined
+    // one changes nothing.
+    let known = [work, review];
+    let operations =
+        json!({ "operations": [{ "op": "correct", "id": tea, "text": "Drinks coffee." }] });
+    let (second, _) =
+        review_calling_memory(&daemon, &mut client, bot_id, work, &known, operations).await;
+    let operations = json!({ "operations": [{ "op": "retire", "id": tea }] });
+    let (_, _) = review_calling_memory(
+        &daemon,
+        &mut client,
+        bot_id,
+        work,
+        &[work, review, second],
+        operations,
+    )
+    .await;
+    let (_, proposals) = until_proposals(&mut client, bot_id, 2).await;
+    let (stale, declined) = (proposals[0].id, proposals[1].id);
+    let (entries, proposals) =
+        resolve(&mut client, bot_id, declined, ProposalDecision::Decline).await;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(proposals.len(), 1);
+    client
+        .send(ClientMessage::ChangeMemory {
+            bot_id,
+            operations: vec![MemoryOperation::Retire { id: tea }],
+        })
+        .await;
+    until_memory(&mut client, bot_id).await;
+    let refusal = refused(&mut client, bot_id, stale, ProposalDecision::Accept).await;
+    assert!(
+        refusal.contains(&format!("Entry #{tea}")) && refusal.contains("stale"),
+        "{refusal}"
+    );
+    // The stale proposal leaves the list; the entries stay as they were.
+    let (entries, _) = until_proposals(&mut client, bot_id, 0).await;
+    assert_eq!(entries.len(), 1);
 }

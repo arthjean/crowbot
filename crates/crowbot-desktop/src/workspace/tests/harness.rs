@@ -5,14 +5,14 @@
 
 use crowbot_protocol::{
     ApprovalReason, ApprovalRule, Consumption, Cost, DaemonInfo, HarnessSettings, MemoryAuthor,
-    MemoryEntry, MemoryOperation, MemoryScope, OriginConsumption, Routine, RoutineRun,
-    RoutineState, RoutineStateChange, RuleCommand, RuleDraft, RuleKind, RunOutcome, ScanCategory,
-    ScanFinding, ScanSeverity, Schedule, SkillAuthor, SkillChangeKind, SkillState,
-    SkillStateChange, SkillSummary, SkillVersion, TurnOrigin, TurnSwitches,
+    MemoryEntry, MemoryOperation, MemoryProposal, MemoryScope, OriginConsumption, ProposalDecision,
+    Routine, RoutineRun, RoutineState, RoutineStateChange, RuleCommand, RuleDraft, RuleKind,
+    RunOutcome, ScanCategory, ScanFinding, ScanSeverity, Schedule, SkillAuthor, SkillChangeKind,
+    SkillState, SkillStateChange, SkillSummary, SkillVersion, TurnOrigin, TurnSwitches,
 };
 
 use super::*;
-use crate::workspace::bot_pages::{PanelPage, usage_detail};
+use crate::workspace::bot_pages::{PanelPage, proposal_lines, usage_detail};
 
 const BOT: i64 = 1;
 
@@ -148,6 +148,7 @@ fn the_memory_page_shows_each_entry_with_its_scope_and_opens_its_source(cx: &mut
     daemon.tell(
         ServerMessage::Memory {
             bot_id: BOT,
+            proposals: Vec::new(),
             entries: vec![learned, flagged],
         },
         cx,
@@ -206,6 +207,7 @@ fn retiring_an_entry_removes_it_once_the_daemon_has_retired_it(cx: &mut TestAppC
     daemon.tell(
         ServerMessage::Memory {
             bot_id: BOT,
+            proposals: Vec::new(),
             entries: vec![entry(4, MemoryScope::Bot, "Prefers short answers")],
         },
         cx,
@@ -223,6 +225,7 @@ fn retiring_an_entry_removes_it_once_the_daemon_has_retired_it(cx: &mut TestAppC
     daemon.tell(
         ServerMessage::Memory {
             bot_id: BOT,
+            proposals: Vec::new(),
             entries: Vec::new(),
         },
         cx,
@@ -230,6 +233,173 @@ fn retiring_an_entry_removes_it_once_the_daemon_has_retired_it(cx: &mut TestAppC
     assert!(!shown(cx, "memory-entry-4"));
     assert!(shown(cx, "memory-empty"));
     assert_eq!(refusal(&workspace, cx), None);
+}
+
+// US-020 of the parity PRD: the changes a review proposed.
+
+fn proposal(id: i64, operations: Vec<MemoryOperation>) -> MemoryProposal {
+    MemoryProposal {
+        id,
+        review_conversation_id: 11,
+        conversation_id: 10,
+        operations,
+        created_at_ms: NOON,
+    }
+}
+
+fn texts_of(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+    workspace.read_with(cx, |this, _| {
+        this.panel
+            .data
+            .memory
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn the_memory_page_lists_a_proposal_and_accepts_or_declines_it(cx: &mut TestAppContext) {
+    let (workspace, mut daemon, cx) = panel(cx);
+    click(cx, "panel-page-memory");
+    daemon.sent();
+    let entries = vec![
+        entry(4, MemoryScope::Bot, "Lives in Lyon"),
+        entry(5, MemoryScope::Bot, "Drinks tea"),
+    ];
+    let retire = proposal(
+        7,
+        vec![
+            MemoryOperation::Add {
+                scope: MemoryScope::Bot,
+                text: "Moved to Nantes".to_owned(),
+                core: false,
+                source_event_id: Some(3),
+            },
+            MemoryOperation::Retire { id: 4 },
+        ],
+    );
+    let correct = proposal(
+        8,
+        vec![MemoryOperation::Correct {
+            id: 5,
+            text: Some("Drinks coffee".to_owned()),
+            core: None,
+        }],
+    );
+    daemon.tell(
+        ServerMessage::Memory {
+            bot_id: BOT,
+            entries: entries.clone(),
+            proposals: vec![retire, correct.clone()],
+        },
+        cx,
+    );
+    for selector in [
+        "memory-proposal-7",
+        "memory-accept-7",
+        "memory-decline-7",
+        "memory-proposal-8",
+        "memory-entry-4",
+        "memory-entry-5",
+    ] {
+        assert!(shown(cx, selector), "{selector}");
+    }
+    // Each operation shows the text it would change.
+    assert_eq!(
+        proposal_lines(&correct.operations, &entries),
+        ["Correct \u{201c}Drinks tea\u{201d} to \u{201c}Drinks coffee\u{201d}"]
+    );
+
+    // Accept: the page changes once the daemon answers.
+    click(cx, "memory-accept-7");
+    assert_eq!(
+        daemon.sent(),
+        [ClientMessage::ResolveMemoryProposal {
+            bot_id: BOT,
+            proposal_id: 7,
+            decision: ProposalDecision::Accept,
+        }]
+    );
+    assert!(shown(cx, "memory-proposal-7"));
+    daemon.tell(
+        ServerMessage::Memory {
+            bot_id: BOT,
+            entries: vec![
+                entry(5, MemoryScope::Bot, "Drinks tea"),
+                entry(9, MemoryScope::Bot, "Moved to Nantes"),
+            ],
+            proposals: vec![correct.clone()],
+        },
+        cx,
+    );
+    assert!(!shown(cx, "memory-proposal-7"));
+    assert_eq!(texts_of(&workspace, cx), ["Drinks tea", "Moved to Nantes"]);
+
+    // Decline: the proposal leaves the list once the daemon answers.
+    click(cx, "memory-decline-8");
+    assert_eq!(
+        daemon.sent(),
+        [ClientMessage::ResolveMemoryProposal {
+            bot_id: BOT,
+            proposal_id: 8,
+            decision: ProposalDecision::Decline,
+        }]
+    );
+    assert!(shown(cx, "memory-proposal-8"));
+    daemon.tell(
+        ServerMessage::Memory {
+            bot_id: BOT,
+            entries: vec![
+                entry(5, MemoryScope::Bot, "Drinks tea"),
+                entry(9, MemoryScope::Bot, "Moved to Nantes"),
+            ],
+            proposals: Vec::new(),
+        },
+        cx,
+    );
+    assert!(!shown(cx, "memory-proposal-8"));
+    assert_eq!(refusal(&workspace, cx), None);
+}
+
+#[gpui::test]
+fn accepting_a_stale_proposal_shows_the_refusal_over_the_unchanged_list(cx: &mut TestAppContext) {
+    let (workspace, mut daemon, cx) = panel(cx);
+    click(cx, "panel-page-memory");
+    daemon.sent();
+    let entries = vec![entry(5, MemoryScope::Bot, "Drinks tea")];
+    daemon.tell(
+        ServerMessage::Memory {
+            bot_id: BOT,
+            entries: entries.clone(),
+            proposals: vec![proposal(8, vec![MemoryOperation::Retire { id: 4 }])],
+        },
+        cx,
+    );
+    click(cx, "memory-accept-8");
+    daemon.sent();
+    let message = "Entry #4 was retired or corrected since the review proposed this change: proposal 8 is stale.";
+    daemon.tell(
+        ServerMessage::Error {
+            message: message.to_owned(),
+        },
+        cx,
+    );
+    // The daemon then tells the memory, without the stale proposal.
+    daemon.tell(
+        ServerMessage::Memory {
+            bot_id: BOT,
+            entries,
+            proposals: Vec::new(),
+        },
+        cx,
+    );
+    assert!(shown(cx, "page-refusal"));
+    assert_eq!(refusal(&workspace, cx).as_deref(), Some(message));
+    assert!(shown(cx, "memory-entry-5"));
+    assert_eq!(texts_of(&workspace, cx), ["Drinks tea"]);
 }
 
 #[gpui::test]
@@ -241,6 +411,7 @@ fn a_refused_change_of_memory_or_skills_shows_the_daemons_message_and_keeps_the_
     daemon.tell(
         ServerMessage::Memory {
             bot_id: BOT,
+            proposals: Vec::new(),
             entries: vec![entry(4, MemoryScope::Bot, "Prefers short answers")],
         },
         cx,
@@ -417,6 +588,7 @@ fn a_bot_with_no_memory_and_no_skill_shows_each_empty_state(cx: &mut TestAppCont
     daemon.tell(
         ServerMessage::Memory {
             bot_id: BOT,
+            proposals: Vec::new(),
             entries: Vec::new(),
         },
         cx,

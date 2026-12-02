@@ -3,8 +3,9 @@
 //! event the review counts from. What counts toward the next review is read
 //! from the stored events, so it survives a restart.
 
-use crowbot_protocol::{Event, MemoryAuthor, MemoryChange, SkillAuthor, SkillChange, UserMessage};
+use crowbot_protocol::{Event, MemoryAuthor, MemoryChange, SkillAuthor, SkillChange};
 use rusqlite::{OptionalExtension, params};
+use std::collections::BTreeSet;
 
 use super::{Store, StoreError, now_ms};
 
@@ -23,7 +24,8 @@ pub struct ReviewDue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewRow {
     pub reviewed_conversation_id: i64,
-    /// The last event of the bot when the review started.
+    /// The last event stored when the review started: the work it reads
+    /// ends there.
     pub after_event_id: i64,
     pub skills: bool,
     pub memory: bool,
@@ -41,55 +43,117 @@ const RAN: &str = "EXISTS (SELECT 1 FROM events e WHERE e.conversation_id = r.co
     AND (e.kind = 'turn_interrupted' OR (e.kind = 'turn_ended' AND json_valid(e.payload)
         AND json_extract(e.payload, '$.data') = 'completed')))";
 
+/// The reviews that count for one kind of review (`skills`, `memory`), or
+/// every review.
+fn of_kind(kind: Option<&str>) -> String {
+    kind.map_or_else(String::new, |kind| format!("AND r.{kind} = 1"))
+}
+
+/// The mark of each work conversation `c` of the bot `?1`: the end of the
+/// last span from 0 that a review of `kind` which ran read of it, or the
+/// event `floor`, whichever is later. Every event of `c` up to its mark was
+/// read; a later one was read only when a span holds it (`unread`).
+fn marks(kind: Option<&str>, floor: &str) -> String {
+    let kind = of_kind(kind);
+    format!(
+        "SELECT c.id AS conversation_id, MAX(COALESCE((SELECT MAX(m.until_event_id)
+            FROM review_marks m JOIN reviews r ON r.conversation_id = m.review_id
+            WHERE m.conversation_id = c.id AND m.from_event_id = 0 {kind} AND {RAN}), 0),
+            {floor}) AS mark
+         FROM conversations c WHERE {WORK}"
+    )
+}
+
+/// The event `e`, past its conversation's mark `k`, is in no span that a
+/// review of `kind` which ran read: a review left it out.
+fn unread(kind: Option<&str>) -> String {
+    let kind = of_kind(kind);
+    format!(
+        "e.id > k.mark AND NOT EXISTS (SELECT 1 FROM review_marks m
+            JOIN reviews r ON r.conversation_id = m.review_id
+            WHERE m.conversation_id = e.conversation_id AND m.from_event_id > 0
+                AND e.id > m.from_event_id AND e.id <= m.until_event_id {kind} AND {RAN})"
+    )
+}
+
+/// The events of a conversation a review read: every work event `e` with
+/// `from_event_id < e <= until_event_id`. A span from 0 holds all the work
+/// of the conversation up to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewMark {
+    pub conversation_id: i64,
+    pub from_event_id: i64,
+    pub until_event_id: i64,
+}
+
+/// What a review changed, and the `MemoryChangeProposed` events of what it
+/// proposed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReviewChanges {
+    pub memory: Vec<MemoryChange>,
+    pub skills: Vec<SkillChange>,
+    pub proposals: Vec<Event>,
+}
+
+/// One event of the work a review reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkEvent {
+    pub conversation_id: i64,
+    pub event_id: i64,
+    pub event: Event,
+}
+
+/// The work a review reads, oldest first, whether older work was left out
+/// to fit, and the conversations that hold some of it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Work {
+    pub events: Vec<WorkEvent>,
+    pub left_out: bool,
+    /// The conversations whose unread work goes back past `events`.
+    pub cut: BTreeSet<i64>,
+}
+
 impl Store {
     /// What counts toward the next review of a bot.
     pub fn review_due(&self, bot_id: i64) -> Result<ReviewDue, StoreError> {
-        let skills_mark: i64 = self.connection.query_row(
-            &format!(
-                "SELECT MAX(COALESCE(
-                (SELECT MAX(r.after_event_id) FROM reviews r
-                    WHERE r.bot_id = ?1 AND r.skills = 1 AND {RAN}), 0),
-                COALESCE((SELECT MAX(e.id) FROM events e
-                    JOIN conversations c ON c.id = e.conversation_id
-                    WHERE c.bot_id = ?1 AND e.kind = 'skill_changed' AND json_valid(e.payload)
-                        AND json_extract(e.payload, '$.data.author') IN ('bot', 'review')), 0))"
-            ),
-            params![bot_id],
-            |row| row.get(0),
-        )?;
-        let memory_mark: i64 = self.connection.query_row(
-            &format!(
-                "SELECT MAX(COALESCE(
-                (SELECT MAX(r.after_event_id) FROM reviews r
-                    WHERE r.bot_id = ?1 AND r.memory = 1 AND {RAN}), 0),
-                COALESCE((SELECT MAX(e.id) FROM events e
-                    JOIN conversations c ON c.id = e.conversation_id
-                    WHERE c.bot_id = ?1 AND e.kind = 'memory_changed' AND json_valid(e.payload)
-                        AND json_extract(e.payload, '$.data.author') IN ('bot', 'review')), 0))"
-            ),
-            params![bot_id],
-            |row| row.get(0),
-        )?;
+        let change_mark = |kind: &str| -> Result<i64, StoreError> {
+            let mark = self.connection.query_row(
+                "SELECT COALESCE(MAX(e.id), 0) FROM events e
+                 JOIN conversations c ON c.id = e.conversation_id
+                 WHERE c.bot_id = ?1 AND e.kind = ?2 AND json_valid(e.payload)
+                    AND json_extract(e.payload, '$.data.author') IN ('bot', 'review')",
+                params![bot_id, kind],
+                |row| row.get(0),
+            )?;
+            Ok(mark)
+        };
+        let skills_change = change_mark("skill_changed")?;
+        let memory_change = change_mark("memory_changed")?;
         // A tool call is counted once, however many events it started with.
         let tool_calls: i64 = self.connection.query_row(
             &format!(
-                "SELECT COUNT(DISTINCT e.conversation_id || ':' ||
+                "WITH marks AS ({})
+                 SELECT COUNT(DISTINCT e.conversation_id || ':' ||
                     COALESCE(json_extract(e.payload, '$.data.id'), e.id))
-                 FROM events e JOIN conversations c ON c.id = e.conversation_id
-                 WHERE {WORK} AND e.kind = 'tool_call_started' AND e.id > ?2
-                    AND json_valid(e.payload)"
+                 FROM events e JOIN marks k ON k.conversation_id = e.conversation_id
+                 WHERE e.kind = 'tool_call_started' AND {} AND json_valid(e.payload)",
+                marks(Some("skills"), "?2"),
+                unread(Some("skills"))
             ),
-            params![bot_id, skills_mark],
+            params![bot_id, skills_change],
             |row| row.get(0),
         )?;
         let user_turns: i64 = self.connection.query_row(
             &format!(
-                "SELECT COUNT(*) FROM events e JOIN conversations c ON c.id = e.conversation_id
-                 WHERE {WORK} AND e.kind = 'user_text' AND e.id > ?2 AND json_valid(e.payload)
+                "WITH marks AS ({})
+                 SELECT COUNT(*) FROM events e JOIN marks k ON k.conversation_id = e.conversation_id
+                 WHERE e.kind = 'user_text' AND {} AND json_valid(e.payload)
                     AND (json_type(e.payload, '$.data') != 'object'
-                        OR COALESCE(json_extract(e.payload, '$.data.origin'), 'user') = 'user')"
+                        OR COALESCE(json_extract(e.payload, '$.data.origin'), 'user') = 'user')",
+                marks(Some("memory"), "?2"),
+                unread(Some("memory"))
             ),
-            params![bot_id, memory_mark],
+            params![bot_id, memory_change],
             |row| row.get(0),
         )?;
         Ok(ReviewDue {
@@ -174,102 +238,134 @@ impl Store {
         Ok(review)
     }
 
-    /// The last event of `reviewed` that an earlier review than `review`
-    /// already read, to its end: the work a review reads starts after it.
-    pub fn reviewed_until(&self, reviewed: i64, review: i64) -> Result<i64, StoreError> {
-        let until = self.connection.query_row(
-            &format!(
-                "SELECT COALESCE(MAX(r.after_event_id), 0) FROM reviews r
-                 WHERE r.reviewed_conversation_id = ?1 AND r.conversation_id != ?2 AND {RAN}"
-            ),
-            params![reviewed, review],
-            |row| row.get(0),
-        )?;
-        Ok(until)
-    }
-
-    /// The messages and the tool calls of a conversation after the event
-    /// `after`, up to `until`, oldest first. The most recent ones are kept,
-    /// up to the one that brings their text past `characters`.
-    pub fn work_events(
+    /// The work a review reads: the messages and the tool calls of every
+    /// work conversation of the bot, up to `until`, that no review which ran
+    /// read. The newest are kept, up to the one whose `weight` brings their
+    /// sum past `characters`; `left_out` says that older work remained, and
+    /// `cut` names the conversations it belongs to.
+    pub fn review_work(
         &self,
-        conversation_id: i64,
-        after: i64,
+        bot_id: i64,
         until: i64,
         characters: usize,
-    ) -> Result<Vec<Event>, StoreError> {
-        let mut statement = self.connection.prepare(
-            "SELECT payload FROM events
-             WHERE conversation_id = ?1 AND id > ?2 AND id <= ?3
-                AND kind IN ('user_text', 'message_text', 'tool_call_started')
-             ORDER BY id DESC",
-        )?;
-        let mut rows = statement.query(params![conversation_id, after, until])?;
-        let mut events = Vec::new();
+        weight: impl Fn(&Event) -> usize,
+    ) -> Result<Work, StoreError> {
+        let mut statement = self.connection.prepare(&format!(
+            "WITH marks AS ({})
+             SELECT e.conversation_id, e.id, e.payload FROM events e
+             JOIN marks k ON k.conversation_id = e.conversation_id
+             WHERE {} AND e.id <= ?2
+                AND e.kind IN ('user_text', 'message_text', 'tool_call_started', 'tool_call_updated')
+             ORDER BY e.id DESC",
+            marks(None, "0"),
+            unread(None)
+        ))?;
+        let mut rows = statement.query(params![bot_id, until])?;
+        let mut work = Work::default();
         let mut kept = 0;
-        while kept < characters
-            && let Some(row) = rows.next()?
-        {
-            let event: Event = serde_json::from_str(&row.get::<_, String>(0)?)?;
-            kept += match &event {
-                Event::UserText(UserMessage { text, .. }) | Event::MessageText(text) => {
-                    text.chars().count()
-                }
-                Event::ToolCallStarted { title, .. } => title.chars().count(),
-                _ => 0,
-            };
-            events.push(event);
+        while let Some(row) = rows.next()? {
+            if kept >= characters {
+                // The rest is left out: only its conversation is read.
+                work.left_out = true;
+                work.cut.insert(row.get(0)?);
+                continue;
+            }
+            let event: Event = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            kept += weight(&event);
+            work.events.push(WorkEvent {
+                conversation_id: row.get(0)?,
+                event_id: row.get(1)?,
+                event,
+            });
         }
-        events.reverse();
-        Ok(events)
+        work.events.reverse();
+        Ok(work)
+    }
+
+    /// Records, for a review, the spans it read of each conversation.
+    pub fn mark_review(&self, review: i64, marks: &[ReviewMark]) -> Result<(), StoreError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        for mark in marks {
+            transaction.execute(
+                "INSERT OR REPLACE INTO review_marks
+                    (review_id, conversation_id, from_event_id, until_event_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    review,
+                    mark.conversation_id,
+                    mark.from_event_id,
+                    mark.until_event_id
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The spans a review recorded, by conversation.
+    #[cfg(test)]
+    pub fn review_marks(&self, review: i64) -> Result<Vec<ReviewMark>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT conversation_id, from_event_id, until_event_id FROM review_marks
+             WHERE review_id = ?1 ORDER BY conversation_id, from_event_id",
+        )?;
+        let marks = statement
+            .query_map(params![review], |row| {
+                Ok(ReviewMark {
+                    conversation_id: row.get(0)?,
+                    from_event_id: row.get(1)?,
+                    until_event_id: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(marks)
     }
 
     /// What a review changed: the memory and the skills its agent changed,
-    /// in its own conversation.
-    pub fn review_changes(
-        &self,
-        review: i64,
-    ) -> Result<(Vec<MemoryChange>, Vec<SkillChange>), StoreError> {
+    /// in its own conversation, and the changes of memory it proposed.
+    pub fn review_changes(&self, review: i64) -> Result<ReviewChanges, StoreError> {
         let mut statement = self.connection.prepare(
             "SELECT payload FROM events
-             WHERE conversation_id = ?1 AND kind IN ('memory_changed', 'skill_changed')
+             WHERE conversation_id = ?1
+                AND kind IN ('memory_changed', 'skill_changed', 'memory_change_proposed')
              ORDER BY id",
         )?;
         let payloads = statement
             .query_map(params![review], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut memory = Vec::new();
-        let mut skills = Vec::new();
+        let mut changes = ReviewChanges::default();
         for payload in payloads {
             match serde_json::from_str(&payload)? {
                 Event::MemoryChanged {
                     author: MemoryAuthor::Review,
-                    changes,
-                } => memory.extend(changes),
+                    changes: memory,
+                } => changes.memory.extend(memory),
                 Event::SkillChanged {
                     author: SkillAuthor::Review,
-                    changes,
-                } => skills.extend(changes),
+                    changes: skills,
+                } => changes.skills.extend(skills),
+                proposed @ Event::MemoryChangeProposed { .. } => changes.proposals.push(proposed),
                 _ => {}
             }
         }
-        Ok((memory, skills))
+        Ok(changes)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crowbot_protocol::{SkillChangeKind, ToolStatus, TurnEnd, TurnOrigin};
+    use std::collections::HashMap;
+
+    use crowbot_protocol::{SkillChangeKind, ToolStatus, TurnEnd, TurnOrigin, UserMessage};
 
     use super::*;
+    use crate::review::{self, Focus};
     use crate::store::NewBot;
 
-    fn store() -> (Store, i64, i64) {
-        let store =
-            Store::from_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+    fn new_bot(store: &Store, name: &str) -> (i64, i64) {
         let bot = store
             .create_bot(&NewBot {
-                name: "Atlas".to_owned(),
+                name: name.to_owned(),
                 title: String::new(),
                 instructions: String::new(),
                 avatar: crowbot_protocol::Avatar {
@@ -284,7 +380,14 @@ mod tests {
                 workspace: "/".to_owned(),
             })
             .unwrap();
-        (store, bot.bot.id, bot.current_conversation_id)
+        (bot.bot.id, bot.current_conversation_id)
+    }
+
+    fn store() -> (Store, i64, i64) {
+        let store =
+            Store::from_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let (bot, work) = new_bot(&store, "Atlas");
+        (store, bot, work)
     }
 
     fn call(store: &Store, conversation: i64, id: &str) {
@@ -315,6 +418,46 @@ mod tests {
                 new_hash: Some("ab".to_owned()),
             }],
         }
+    }
+
+    /// Starts a review of the bot's work as the daemon does: its row, then
+    /// its prompt read within `characters`, with the marks it holds stored.
+    fn start_review(
+        store: &Store,
+        bot: i64,
+        reviewed: i64,
+        characters: usize,
+    ) -> (i64, review::Reviewed) {
+        let review = store
+            .create_review(reviewed, true, true, "Review")
+            .unwrap()
+            .unwrap();
+        let until = store.review(review).unwrap().unwrap().after_event_id;
+        let work = store
+            .review_work(bot, until, characters, review::weight)
+            .unwrap();
+        let focus = Focus {
+            skills: true,
+            memory: true,
+        };
+        let reviewed = review::prompt(focus, &HashMap::new(), &work);
+        store.mark_review(review, &reviewed.marks).unwrap();
+        (review, reviewed)
+    }
+
+    fn whole(conversation_id: i64, until_event_id: i64) -> ReviewMark {
+        ReviewMark {
+            conversation_id,
+            from_event_id: 0,
+            until_event_id,
+        }
+    }
+
+    fn ran(store: &Store, review: i64) {
+        store.append(review, &Event::user_text("review")).unwrap();
+        store
+            .append(review, &Event::TurnEnded(TurnEnd::Completed))
+            .unwrap();
     }
 
     #[test]
@@ -372,10 +515,9 @@ mod tests {
         assert_eq!(row.reviewed_conversation_id, work);
         assert!(row.skills && !row.memory);
         assert_eq!(store.review(work).unwrap(), None);
-        let (memory, skills) = store.review_changes(review).unwrap();
-        assert!(memory.is_empty());
-        assert_eq!(skills[0].name, "deploy");
-        assert_eq!(store.reviewed_until(work, review).unwrap(), 0);
+        let changes = store.review_changes(review).unwrap();
+        assert!(changes.memory.is_empty() && changes.proposals.is_empty());
+        assert_eq!(changes.skills[0].name, "deploy");
     }
 
     #[test]
@@ -393,10 +535,8 @@ mod tests {
             },
         ];
         for end in ends {
-            let review = store
-                .create_review(work, true, true, "Review")
-                .unwrap()
-                .unwrap();
+            let (review, reviewed) = start_review(&store, bot, work, 10_000);
+            assert!(reviewed.text.contains("Tool call: Read"), "{end:?}");
             store.append(review, &Event::user_text("review")).unwrap();
             store.append(review, &end).unwrap();
             assert_eq!(
@@ -404,14 +544,10 @@ mod tests {
                 3,
                 "after {end:?}"
             );
-            assert_eq!(store.reviewed_until(work, review + 1).unwrap(), 0);
         }
         // A review that ran to its end, even one a guard ended, read it.
-        let review = store
-            .create_review(work, true, true, "Review")
-            .unwrap()
-            .unwrap();
-        let mark = store.review(review).unwrap().unwrap().after_event_id;
+        let (review, reviewed) = start_review(&store, bot, work, 10_000);
+        assert!(reviewed.text.contains("Tool call: Read"));
         store.append(review, &Event::user_text("review")).unwrap();
         store
             .append(
@@ -422,20 +558,174 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.review_due(bot).unwrap(), ReviewDue::default());
-        assert_eq!(store.reviewed_until(work, review + 1).unwrap(), mark);
+        let (_, next) = start_review(&store, bot, work, 10_000);
+        assert!(!next.text.contains("Tool call: Read"), "{}", next.text);
     }
 
     #[test]
     fn the_work_a_review_reads_ends_where_it_started() {
-        let (store, _, work) = store();
+        let (store, bot, work) = store();
         store.append(work, &Event::user_text("first")).unwrap();
         store
             .append(work, &Event::MessageText("done".to_owned()))
             .unwrap();
         let until = store.max_event_id().unwrap();
         store.append(work, &Event::user_text("later")).unwrap();
-        let events = store.work_events(work, 0, until, 1_000).unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(store.work_events(work, until, until, 1_000).unwrap(), []);
+        let read = store
+            .review_work(bot, until, 1_000, review::weight)
+            .unwrap();
+        assert_eq!(read.events.len(), 2);
+        assert!(!read.left_out);
+        let none = store.review_work(bot, 0, 1_000, review::weight).unwrap();
+        assert_eq!(none, Work::default());
+    }
+
+    // US-016 of the parity PRD: a mark per conversation.
+
+    #[test]
+    fn a_review_reads_every_conversation_and_marks_each_at_the_last_event_it_held() {
+        let (store, bot, first) = store();
+        let second = store.new_conversation(bot).unwrap().unwrap().id;
+        store.append(first, &Event::user_text("deploy")).unwrap();
+        call(&store, first, "a");
+        store.append(second, &Event::user_text("billing")).unwrap();
+        call(&store, second, "b");
+        let first_last = store.max_event_id().unwrap() - 3;
+        let second_last = store.max_event_id().unwrap();
+        assert_eq!(store.review_due(bot).unwrap().tool_calls, 2);
+
+        let (review, reviewed) = start_review(&store, bot, second, 10_000);
+        assert!(reviewed.text.contains("User:\ndeploy"), "{}", reviewed.text);
+        assert!(
+            reviewed.text.contains("User:\nbilling"),
+            "{}",
+            reviewed.text
+        );
+        assert_eq!(
+            store.review_marks(review).unwrap(),
+            [whole(first, first_last), whole(second, second_last)]
+        );
+
+        // Another bot's work while the review runs moves no mark of this one.
+        let (_, other) = new_bot(&store, "Other");
+        call(&store, other, "x");
+        ran(&store, review);
+        assert_eq!(store.review_due(bot).unwrap(), ReviewDue::default());
+        assert_eq!(
+            store.review_marks(review).unwrap(),
+            [whole(first, first_last), whole(second, second_last)]
+        );
+        call(&store, first, "c");
+        assert_eq!(store.review_due(bot).unwrap().tool_calls, 1);
+    }
+
+    #[test]
+    fn work_left_out_of_a_review_is_in_the_next_one() {
+        let (store, bot, first) = store();
+        let second = store.new_conversation(bot).unwrap().unwrap().id;
+        store
+            .append(first, &Event::user_text(format!("old {}", "o".repeat(300))))
+            .unwrap();
+        call(&store, first, "a");
+        store
+            .append(
+                second,
+                &Event::user_text(format!("new {}", "n".repeat(300))),
+            )
+            .unwrap();
+        call(&store, second, "b");
+
+        // Room for the newest conversation alone.
+        let (review, reviewed) = start_review(&store, bot, second, 300);
+        assert!(reviewed.text.contains("User:\nnew"), "{}", reviewed.text);
+        assert!(!reviewed.text.contains("User:\nold"));
+        assert!(reviewed.text.contains("[Older work is left out.]"));
+        assert_eq!(store.review_marks(review).unwrap().len(), 1);
+        ran(&store, review);
+        assert_eq!(store.review_due(bot).unwrap().tool_calls, 1);
+
+        let (_, next) = start_review(&store, bot, second, 10_000);
+        assert!(next.text.contains("User:\nold"), "{}", next.text);
+        assert!(!next.text.contains("User:\nnew"));
+    }
+
+    #[test]
+    fn older_work_left_out_of_a_conversation_read_in_part_is_in_the_next_review() {
+        let (store, bot, first) = store();
+        let second = store.new_conversation(bot).unwrap().unwrap().id;
+        let text = |word: &str| Event::user_text(format!("{word} {}", "w".repeat(300)));
+        store.append(first, &text("old-first")).unwrap();
+        call(&store, first, "a");
+        store.append(second, &text("second")).unwrap();
+        store.append(first, &text("new-first")).unwrap();
+        call(&store, first, "b");
+
+        // Room for the two newest messages: the first conversation is read
+        // in part, its oldest message left out.
+        let (review, reviewed) = start_review(&store, bot, first, 600);
+        assert!(
+            reviewed.text.contains("User:\nnew-first"),
+            "{}",
+            reviewed.text
+        );
+        assert!(reviewed.text.contains("User:\nsecond"));
+        assert!(!reviewed.text.contains("User:\nold-first"));
+        let read_first: Vec<ReviewMark> = reviewed
+            .marks
+            .iter()
+            .filter(|mark| mark.conversation_id == first)
+            .copied()
+            .collect();
+        assert!(
+            read_first.len() == 1 && read_first[0].from_event_id > 0,
+            "{read_first:?}"
+        );
+        ran(&store, review);
+        // The call left out still counts toward the next review.
+        assert_eq!(store.review_due(bot).unwrap().tool_calls, 1);
+
+        let (review, next) = start_review(&store, bot, first, 10_000);
+        assert!(next.text.contains("User:\nold-first"), "{}", next.text);
+        assert!(next.text.contains("Tool call: Read"));
+        assert!(!next.text.contains("User:\nnew-first"), "{}", next.text);
+        assert!(!next.text.contains("User:\nsecond"));
+        ran(&store, review);
+        assert_eq!(store.review_due(bot).unwrap(), ReviewDue::default());
+        let (_, last) = start_review(&store, bot, first, 10_000);
+        assert!(last.marks.is_empty(), "{}", last.text);
+    }
+
+    #[test]
+    fn a_version_19_database_keeps_the_marks_of_its_reviews() {
+        let (store, bot, first) = store();
+        let second = store.new_conversation(bot).unwrap().unwrap().id;
+        call(&store, first, "a");
+        call(&store, second, "b");
+        for kinds in [(true, false), (false, true)] {
+            let review = store
+                .create_review(first, kinds.0, kinds.1, "Review")
+                .unwrap()
+                .unwrap();
+            ran(&store, review);
+        }
+        store.append(first, &Event::user_text("after")).unwrap();
+        call(&store, second, "c");
+        call(&store, first, "d");
+        // As a daemon of schema 19 counted: from the last event stored when
+        // each review started, in every conversation.
+        let due = ReviewDue {
+            tool_calls: 2,
+            user_turns: 1,
+        };
+        // The database as a daemon of schema 19 left it.
+        store
+            .connection
+            .execute_batch(
+                "DROP TABLE review_marks; DROP TABLE memory_proposals; PRAGMA user_version = 19;",
+            )
+            .unwrap();
+        assert_eq!(store.review_due(bot).ok(), None);
+        store.migrate().unwrap();
+        assert_eq!(store.review_due(bot).unwrap(), due);
     }
 }
