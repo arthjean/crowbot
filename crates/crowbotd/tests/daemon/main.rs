@@ -31,6 +31,7 @@ mod signals;
 mod skills;
 mod startup;
 mod stop;
+mod stops;
 mod support;
 mod tools;
 mod turns;

@@ -13,6 +13,11 @@ pub const NO_PROGRESS_CYCLE: usize = 4;
 /// How long a turn the daemon started may receive nothing from its agent
 /// (`_cron_inactivity_seconds`, `hermes-agent/cron/scheduler.py:1196`).
 pub const INACTIVITY_LIMIT: Duration = Duration::from_secs(600);
+/// How long such a turn may receive nothing while one of its tool calls
+/// runs: a silent build is busy, not stuck (`hermes-agent/agent/
+/// tool_executor.py:596`, `:620`; the idle timeout of
+/// `hermes-agent/hermes_cli/config_defaults.py:75-77`).
+pub const INACTIVITY_TOOL_LIMIT: Duration = Duration::from_secs(1800);
 /// The wait before each retry of a turn that failed before it said anything
 /// (`hermes-agent/agent/turn_recovery_autorecover.py:23-24`); there are as
 /// many retries as waits (`hermes-agent/agent/agent_init.py:1275`).

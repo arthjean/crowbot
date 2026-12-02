@@ -14,7 +14,7 @@ use crowbot_protocol::{
 use crate::support::{self, Client, Daemon};
 
 #[path = "../../src/guard/limits.rs"]
-mod limits;
+pub mod limits;
 
 use limits::{INACTIVITY_LIMIT, NO_PROGRESS_CYCLE, NO_PROGRESS_REPEATS, RETRY_DELAYS};
 

@@ -63,6 +63,16 @@ pub enum ToolSignal {
     /// A tool that this session may not call, that does not exist, or that
     /// was called while no turn ran.
     Refused { tool: String, message: String },
+    /// A call about to run, which the turn's guards count and may refuse
+    /// before it runs: the bot's limit of tool calls, or a turn that asks
+    /// for a summary. A refusal stops the turn and says why.
+    Admit {
+        turn: u64,
+        /// The agent's id of the tool call, when the agent sent it with the
+        /// call.
+        tool_call_id: Option<String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// The command an agent runs as the daemon's MCP server for one session.
@@ -318,11 +328,30 @@ async fn call(session: &Session, id: Value, params: Value) -> Value {
     };
     // Every call, of every effect, belongs to the turn that runs: none runs
     // between turns or once a stop is asked.
-    let Some(permit) = session.gate.permit() else {
-        return refuse(format!(
-            "No turn of this conversation runs, or it is being stopped, so the tool {name} did not run."
-        ));
+    let permit = match session.gate.permit() {
+        Ok(permit) => permit,
+        Err(refusal) => {
+            return refuse(refusal.unwrap_or_else(|| {
+                format!(
+                    "No turn of this conversation runs, or it is being stopped, so the tool {name} did not run."
+                )
+            }));
+        }
     };
+    // The turn's budget holds before the tool runs, since the daemon runs it.
+    let (reply, admitted) = oneshot::channel();
+    let asked = session.signals.send(ToolSignal::Admit {
+        turn: permit.turn(),
+        tool_call_id: agent_call_id(&params),
+        reply,
+    });
+    let admitted = match asked {
+        Ok(()) => admitted.await.unwrap_or_else(|_| Err(stopped())),
+        Err(_) => Err(stopped()),
+    };
+    if let Err(message) = admitted {
+        return refuse(message);
+    }
     if tool.effect == ToolEffect::External {
         let mut target = format!("{name} {shown_arguments}");
         let cut = cut_text(&mut target, APPROVAL_TARGET_BYTES);
@@ -519,10 +548,44 @@ mod tests {
             Ok(ToolSignal::Refused { tool, .. }) if tool == "read_output"
         ));
         session.gate.open(1);
+        let admitting = tokio::spawn(async move {
+            let Some(ToolSignal::Admit { turn, reply, .. }) = signals.recv().await else {
+                panic!("a call asks to be admitted before it runs");
+            };
+            assert_eq!(turn, 1);
+            reply.send(Ok(())).ok();
+            signals
+        });
         let ran = answer(&session, call).await.unwrap();
         // The tool ran: its own answer says the cursor names no output.
         assert_eq!(ran["result"]["isError"], true, "{ran}");
+        let mut signals = admitting.await.unwrap();
         assert!(signals.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_call_the_turn_refuses_does_not_run_and_says_why() {
+        let (session, mut signals) = session(SessionKind::Conversation);
+        session.gate.open(1);
+        let refusing = tokio::spawn(async move {
+            let Some(ToolSignal::Admit { reply, .. }) = signals.recv().await else {
+                panic!("a call asks to be admitted before it runs");
+            };
+            reply.send(Err("over the limit".to_owned())).ok();
+            signals
+        });
+        let call = json!({ "id": 6, "method": "tools/call", "params": { "name": "read_output", "arguments": { "cursor": "output-1:0" } } });
+        let refused = answer(&session, call.clone()).await.unwrap();
+        assert_eq!(refused["error"]["message"], "over the limit", "{refused}");
+        let mut signals = refusing.await.unwrap();
+        assert!(matches!(
+            signals.try_recv(),
+            Ok(ToolSignal::Refused { message, .. }) if message == "over the limit"
+        ));
+        // Once a guard closed the gate, its reason answers the next call.
+        session.gate.close_with("stopped for its budget".to_owned());
+        let refused = answer(&session, call).await.unwrap();
+        assert_eq!(refused["error"]["message"], "stopped for its budget");
     }
 
     #[tokio::test]

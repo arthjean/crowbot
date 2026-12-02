@@ -349,6 +349,8 @@ pub enum ApprovalReason {
     NotRecorded,
     /// A review may use the daemon's tools only.
     ReviewSession,
+    /// A turn that asks for a summary of the work runs no tool.
+    SummaryTurn,
     /// A reason this build does not know, by the name a later daemon gave
     /// it. No daemon writes it; it is tried only once every reason above
     /// failed, and is written back as that name.

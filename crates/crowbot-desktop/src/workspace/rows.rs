@@ -1367,6 +1367,9 @@ fn approval_outcome(
         (ApprovalState::Declined, Some(ApprovalReason::ReviewSession)) => {
             ("Denied: a review uses Crow Bot's tools only", Tone::Denied)
         }
+        (ApprovalState::Declined, Some(ApprovalReason::SummaryTurn)) => {
+            ("Denied: a summary turn runs no tool", Tone::Denied)
+        }
         (ApprovalState::Declined, _) => ("Denied", Tone::Denied),
         (ApprovalState::Cancelled, _) => ("Cancelled", Tone::Closed),
         (ApprovalState::Expired, _) => ("Not answered", Tone::Closed),

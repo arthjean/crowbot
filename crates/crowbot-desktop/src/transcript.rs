@@ -1741,6 +1741,11 @@ pub mod tests {
                 ApprovalReason::ReviewSession,
                 ApprovalState::Declined,
             ),
+            (
+                ApprovalDecision::Declined,
+                ApprovalReason::SummaryTurn,
+                ApprovalState::Declined,
+            ),
         ] {
             let transcript = timeline(vec![user("go"), answered(decision, reason.clone())]);
             assert_eq!(approval(&transcript, 2).state, state);

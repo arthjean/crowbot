@@ -123,22 +123,47 @@ impl TurnPermit {
 /// sessions. The conversation opens it when a turn starts and closes it when
 /// a stop is asked and when the turn ends.
 #[derive(Debug, Clone, Default)]
-pub struct TurnGate(Arc<Mutex<Option<u64>>>);
+pub struct TurnGate(Arc<Mutex<Gate>>);
+
+#[derive(Debug, Default)]
+struct Gate {
+    turn: Option<u64>,
+    /// Why the gate was closed, when the turn's guards stopped it: what a
+    /// call refused at the gate tells the agent.
+    refusal: Option<String>,
+}
 
 impl TurnGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Gate> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn open(&self, turn: u64) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn);
+        *self.lock() = Gate {
+            turn: Some(turn),
+            refusal: None,
+        };
     }
 
     pub fn close(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.lock().turn = None;
     }
 
-    /// A permit for the turn that runs, or none while no turn runs or a
-    /// stop is under way.
-    pub fn permit(&self) -> Option<TurnPermit> {
-        let turn = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        turn.map(|turn| TurnPermit { turn })
+    /// Closes the gate and says why to the calls it refuses from now on.
+    pub fn close_with(&self, refusal: String) {
+        *self.lock() = Gate {
+            turn: None,
+            refusal: Some(refusal),
+        };
+    }
+
+    /// A permit for the turn that runs, or, while no turn runs or a stop is
+    /// under way, why the gate was closed when a guard said so.
+    pub fn permit(&self) -> Result<TurnPermit, Option<String>> {
+        let gate = self.lock();
+        gate.turn
+            .map(|turn| TurnPermit { turn })
+            .ok_or_else(|| gate.refusal.clone())
     }
 }
 
@@ -651,11 +676,19 @@ mod tests {
     #[test]
     fn the_gate_gives_a_permit_of_the_open_turn_and_none_once_closed() {
         let gate = TurnGate::default();
-        assert_eq!(gate.permit(), None);
+        assert_eq!(gate.permit(), Err(None));
         gate.open(3);
-        assert_eq!(gate.permit().map(TurnPermit::turn), Some(3));
+        assert_eq!(gate.permit().map(TurnPermit::turn), Ok(3));
         gate.clone().close();
-        assert_eq!(gate.permit(), None);
+        assert_eq!(gate.permit(), Err(None));
+        // A guard's reason holds until the next turn opens the gate.
+        gate.open(4);
+        gate.close_with("over budget".to_owned());
+        assert_eq!(gate.permit(), Err(Some("over budget".to_owned())));
+        gate.close();
+        assert_eq!(gate.permit(), Err(Some("over budget".to_owned())));
+        gate.open(5);
+        assert_eq!(gate.permit().map(TurnPermit::turn), Ok(5));
     }
 
     #[test]

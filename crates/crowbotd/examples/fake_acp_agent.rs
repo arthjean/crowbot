@@ -23,6 +23,10 @@
 //!   complete it, and end as cancelled when a cancel arrives.
 //! - `ponder <text>`: think the text, send no answer, and end as cancelled when
 //!   a cancel arrives.
+//! - `quiet <count>`: run `count` tool calls that complete at once, then send
+//!   nothing, and end as cancelled when a cancel arrives.
+//! - `sayask <text>`: answer with the text, then start a tool call that runs
+//!   `make more` and ask for it as `ask` does.
 //! - `bigout <bytes>`: complete one tool call with an output of that many `x`
 //!   bytes, then answer `done`.
 //! - `fail auth`: fail the turn as a provider that needs a sign-in.
@@ -84,6 +88,11 @@
 //!   the tool call's id; report the result's text and whether it failed.
 //! - `mcpanon <tool> [arguments]`: the same with a permission request and a
 //!   tool call that name the tool in their title only.
+//! - `mcpdirect <count> <tool> [arguments]`: run `count` tool calls as
+//!   `calls` does, each with its own input, then call the daemon's tool with
+//!   the MCP call first and no permission request, and only then report the
+//!   tool call that names the server, with its result: an agent whose
+//!   report of a call reaches the daemon after the call.
 //! - `mcplate <tool> [arguments]`: say `waiting`, wait for a cancel, then do
 //!   as `mcpcall` and end as cancelled: an agent that asks for a daemon tool
 //!   while its turn is being stopped.
@@ -102,7 +111,10 @@
 //! which opens with `DELEGATION_CORRECTION`, runs the command that the file
 //! `FAKE_AGENT_CORRECTION` names holds, and answers `No fix.` when there is
 //! no such file. A message of a goal, which opens with `GOAL_OPENING`, runs
-//! the goal, the text after its last line `GOAL_TEXT`. A reminder to verify
+//! the goal, the text after its last line `GOAL_TEXT`. A request for a
+//! summary of a turn over its budget, which opens with `BUDGET_OPENING`,
+//! runs the command that the file `FAKE_AGENT_BUDGET` names holds, and
+//! answers `Summary of the work.` when there is no such file. A reminder to verify
 //! an edit, which opens with `VERIFICATION_REMINDER`, runs the command that
 //! the file `FAKE_AGENT_VERIFY` names holds, and answers `Nothing to run.`
 //! when there is no such file.
@@ -183,6 +195,10 @@ const GOAL_OPENING: &str =
 const GOAL_TEXT: &str = "The goal:";
 const VERIFICATION_REMINDER: &str = "Crow Bot sends this message on its own, once: your last turn edited files and ran nothing after its last edit.";
 const VERIFY: &str = "FAKE_AGENT_VERIFY";
+/// How the request for a summary of a turn over its budget opens
+/// (`crates/crowbotd/src/guard.rs`).
+const BUDGET_OPENING: &str = "You reached the limit of tool calls for one turn.";
+const BUDGET: &str = "FAKE_AGENT_BUDGET";
 const SIGNED_IN: &str = "authenticated";
 /// The page a Grok-like agent names for its sign-in.
 /// The page a `terminal` sign-in in the modes `xdg-open` and `browser` opens.
@@ -558,6 +574,17 @@ fn goal_task(text: &str) -> Option<String> {
     )
 }
 
+/// The command a request for a summary runs: the one the test wrote for it.
+fn summarizing(text: &str) -> Option<String> {
+    if !text.starts_with(BUDGET_OPENING) {
+        return None;
+    }
+    let script = std::env::var_os(BUDGET)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|command| command.trim().to_owned());
+    Some(script.unwrap_or_else(|| "say Summary of the work.".to_owned()))
+}
+
 /// The command a review runs: the one the test wrote for it.
 fn reviewing(text: &str) -> Option<String> {
     if !text.starts_with(REVIEW_OPENING) {
@@ -849,6 +876,7 @@ impl Agent {
         let text = routine_task(&text).unwrap_or(text);
         let text = delegated_task(&text).unwrap_or(text);
         let text = goal_task(&text).unwrap_or(text);
+        let text = summarizing(&text).unwrap_or(text);
         let limited = text.starts_with("limitfirst ");
         let counted = text.replacen("limitfirst ", "failfirst ", usize::from(limited));
         let text = match failing_first(&counted) {
@@ -971,6 +999,35 @@ impl Agent {
             "ponder" => {
                 self.think(session, rest);
                 self.wait_for_cancel();
+            }
+            "quiet" => {
+                for index in 0..rest.parse::<usize>().unwrap_or(1) {
+                    let call = self.start_tool(
+                        session,
+                        json!({
+                            "title": "Read",
+                            "kind": "read",
+                            "status": "in_progress",
+                            "rawInput": { "file_path": format!("file-{index}") }
+                        }),
+                    );
+                    self.update_tool(session, &call, "completed", Some("read"));
+                }
+                self.wait_for_cancel();
+            }
+            "sayask" => {
+                self.say(session, rest);
+                let tool_call = json!({
+                    "title": "make more",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": { "command": "make more" }
+                });
+                let id = self.start_tool(session, tool_call.clone());
+                let mut tool_call = tool_call;
+                tool_call["toolCallId"] = id.into();
+                let outcome = self.ask(session, tool_call, true);
+                self.say(session, &format!("outcome={outcome}"));
             }
             "bigout" => {
                 let bytes = rest.parse().unwrap_or(1);
@@ -1196,6 +1253,27 @@ impl Agent {
                 let (tool, arguments) = rest.split_once(' ').unwrap_or((rest, "{}"));
                 let arguments: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
                 let report = self.mcp_call(session, tool, arguments, command == "mcpanon");
+                self.say(session, &report);
+            }
+            "mcpdirect" => {
+                let (count, call) = rest.split_once(' ').unwrap_or(("0", rest));
+                let (tool, arguments) = call.split_once(' ').unwrap_or((call, "{}"));
+                let arguments: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
+                for index in 0..count.parse::<usize>().unwrap_or(0) {
+                    let call = self.start_tool(
+                        session,
+                        json!({
+                            "title": "Read",
+                            "kind": "read",
+                            "status": "in_progress",
+                            "rawInput": { "file_path": format!("file-{index}") }
+                        }),
+                    );
+                    self.update_tool(session, &call, "completed", Some("read"));
+                }
+                // The daemon reads the calls above before the tool's call.
+                std::thread::sleep(Duration::from_millis(100));
+                let report = self.mcp_direct(session, tool, arguments);
                 self.say(session, &report);
             }
             "session" => self.say(
@@ -1470,6 +1548,45 @@ impl Agent {
         );
         let text = answer["result"]["content"][0]["text"]
             .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| answer.to_string());
+        let failed = answer["result"]["isError"] == true || answer.get("error").is_some();
+        let status = if failed { "failed" } else { "completed" };
+        self.update_tool(session, &id, status, Some(&text));
+        format!("call={text} failed={failed}")
+    }
+
+    /// Calls a tool of the daemon's server before the agent reports the
+    /// call, as Claude names it, and reports it once it ran.
+    fn mcp_direct(&self, session: &Value, tool: &str, arguments: Value) -> String {
+        let server = self.session().mcp_servers[0]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let id = format!(
+            "call-{}",
+            1000 + self.next_request.fetch_add(1, Ordering::SeqCst)
+        );
+        let answer = self.mcp_request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments, "_meta": { "claudecode/toolUseId": id } }),
+        );
+        let name = format!("mcp__{server}__{tool}");
+        self.update(
+            session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "title": name,
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": arguments,
+                "_meta": { "claudeCode": { "toolName": name } }
+            }),
+        );
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .or_else(|| answer["error"]["message"].as_str())
             .map(str::to_owned)
             .unwrap_or_else(|| answer.to_string());
         let failed = answer["result"]["isError"] == true || answer.get("error").is_some();

@@ -20,7 +20,10 @@ use crate::daemon::Daemon;
 use crate::delegation::schema::Schema;
 use crate::delegation::{self, CORRECTIONS, Outcome, REPLY_CHARACTERS};
 use crate::goals::{self, CheckEnd, Edits, GOAL_TURN_LIMIT};
-use crate::guard::{self, BUDGET_SUMMARY, INACTIVITY_LIMIT, Progress, RETRY_DELAYS};
+use crate::guard::{
+    self, BUDGET_SUMMARY, INACTIVITY_LIMIT, INACTIVITY_TOOL_LIMIT, Progress, RETRY_DELAYS,
+    SUMMARY_REFUSAL, StopNote,
+};
 use crate::handoff::{self, HANDOFF_CHARACTERS};
 use crate::mcp::{SessionEndpoint, ToolSignal};
 use crate::prompt::{Audience, Sections};
@@ -312,6 +315,7 @@ pub fn spawn(daemon: Arc<Daemon>, conversation: &Conversation) -> ConversationHa
         stop_due: None,
         next_after_stop: false,
         running: RunningTurn::default(),
+        stop_note: None,
         retry: None,
         checking: None,
         check_runs: 0,
@@ -369,6 +373,8 @@ struct RunningTurn {
     usage: Option<(String, Option<String>, Reported)>,
     /// Why the daemon stopped the turn itself, recorded as its end.
     stop_cause: Option<Interruption>,
+    /// What the note of the next message tells of that stop.
+    stop_note: Option<StopNote>,
     /// An approval could not be stored, so it was declined: the turn ends
     /// as failed, with this cause.
     not_recorded: Option<String>,
@@ -403,6 +409,7 @@ impl Default for RunningTurn {
             progress: Progress::default(),
             usage: None,
             stop_cause: None,
+            stop_note: None,
             not_recorded: None,
             last_activity: Instant::now(),
             indexed: 0,
@@ -565,6 +572,9 @@ struct Actor {
     /// Set by "send now": the next queued message starts however the turn ends.
     next_after_stop: bool,
     running: RunningTurn,
+    /// Why the guards stopped the last turn, which the note of the next
+    /// message tells the agent once.
+    stop_note: Option<StopNote>,
     /// A failed turn waits to be sent again.
     retry: Option<Retry>,
     /// The checks of the goal run: no turn starts until they end.
@@ -625,13 +635,23 @@ impl Actor {
     }
 
     /// When a turn the daemon started, which waits on no person, has heard
-    /// nothing from its agent for too long.
+    /// nothing from its agent for too long: longer while one of its tool
+    /// calls runs, since a silent build is busy, not stuck.
     fn inactive_due(&self) -> Option<Instant> {
         (self.turn_active
             && self.running.origin != TurnOrigin::User
             && self.approvals.is_empty()
             && self.stop_due.is_none())
-        .then(|| self.running.last_activity + guard::scaled(INACTIVITY_LIMIT))
+        .then(|| self.running.last_activity + guard::scaled(self.inactivity_limit()))
+    }
+
+    /// The silence after which the running turn counts as inactive.
+    fn inactivity_limit(&self) -> Duration {
+        if self.running.progress.running() {
+            INACTIVITY_TOOL_LIMIT
+        } else {
+            INACTIVITY_LIMIT
+        }
     }
 
     fn deadline_passed(&mut self) {
@@ -1560,8 +1580,53 @@ impl Actor {
             "[crowbotd] conversation {}: the turn is stopped ({cause:?})",
             self.id
         );
+        let note = match cause {
+            Interruption::NoProgress => Some(StopNote::Repeated(
+                self.running
+                    .progress
+                    .repeated()
+                    .unwrap_or_default()
+                    .to_vec(),
+            )),
+            Interruption::BudgetExhausted if self.running.origin == TurnOrigin::Budget => {
+                Some(StopNote::Summary)
+            }
+            Interruption::BudgetExhausted => self.tool_call_limit().map(StopNote::Budget),
+            Interruption::Inactive => Some(StopNote::Silent(self.inactivity_limit())),
+            Interruption::DaemonRestarted | Interruption::AgentUnresponsive => None,
+        };
+        // A daemon tool called from here on is told why it does not run.
+        let refusal = match &note {
+            Some(StopNote::Summary) => Some(SUMMARY_REFUSAL.to_owned()),
+            Some(StopNote::Budget(limit)) => Some(guard::budget_refusal(*limit)),
+            _ => None,
+        };
         self.running.stop_cause = Some(cause);
+        self.running.stop_note = note;
+        // Closed before the stop: a stop that ends the turn at once may start
+        // the next one, whose gate this refusal must not close.
+        if let Some(refusal) = refusal {
+            self.gate.close_with(refusal);
+        }
         self.stop(STOP_TIMEOUT);
+    }
+
+    /// Whether the turn's guards let a daemon tool call run: a turn that
+    /// asks for a summary runs none, and a turn runs none past its bot's
+    /// limit. A call refused stops the turn.
+    fn admit_tool(&mut self, tool_call_id: Option<&str>) -> Result<(), String> {
+        if self.running.origin == TurnOrigin::Budget {
+            self.guard_stop(Interruption::BudgetExhausted);
+            return Err(SUMMARY_REFUSAL.to_owned());
+        }
+        let calls = self.running.progress.admit(tool_call_id);
+        match self.tool_call_limit() {
+            Some(limit) if calls > limit => {
+                self.guard_stop(Interruption::BudgetExhausted);
+                Err(guard::budget_refusal(limit))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// What an event of the agent tells the guards: a turn that repeats
@@ -1575,6 +1640,11 @@ impl Actor {
         let seen = self.running.progress.observe(event);
         if seen.no_progress {
             return self.guard_stop(Interruption::NoProgress);
+        }
+        // A turn that asks for a summary calls no tool: the text it sent
+        // before stays.
+        if seen.new_call && self.running.origin == TurnOrigin::Budget {
+            return self.guard_stop(Interruption::BudgetExhausted);
         }
         if seen.new_call
             && self
@@ -1654,14 +1724,17 @@ impl Actor {
             .then(|| crate::memory::recall(&self.store, self.bot_id, text))
             .flatten();
         let mut delivery = self.prepare_session()?;
+        // Why the guards stopped the last turn comes first, once.
+        let stopped = self.stop_note.take().map(|stop| stop.text());
         let note = match &mut delivery {
             Delivery::Live { note, .. } => note,
             Delivery::Start(plan) => &mut plan.note,
         };
-        *note = match (note.take(), recalled) {
-            (Some(changed), Some(recalled)) => Some(format!("{changed}\n\n{recalled}")),
-            (changed, recalled) => changed.or(recalled),
-        };
+        let parts: Vec<String> = [stopped, note.take(), recalled]
+            .into_iter()
+            .flatten()
+            .collect();
+        *note = (!parts.is_empty()).then(|| parts.join("\n\n"));
         Ok(delivery)
     }
 
@@ -2002,6 +2075,21 @@ impl Actor {
                     self.emit(Event::ToolRefused { tool, message });
                 }
             }
+            ToolSignal::Admit {
+                turn,
+                tool_call_id,
+                reply,
+            } => {
+                let admitted = if self.turn_open(generation, turn) {
+                    self.admit_tool(tool_call_id.as_deref())
+                } else {
+                    Err(
+                        "No turn of this conversation runs, or it is being stopped, so the tool did not run."
+                            .to_owned(),
+                    )
+                };
+                reply.send(admitted).ok();
+            }
             ToolSignal::Approval {
                 turn,
                 tool_call_id,
@@ -2223,6 +2311,15 @@ impl Actor {
                 reply,
             } => {
                 let id = self.new_approval_id();
+                if self.summary_turn() {
+                    return self.decline(
+                        Some(id),
+                        tool_call_id,
+                        title,
+                        reply,
+                        ApprovalReason::SummaryTurn,
+                    );
+                }
                 // The daemon allows its own tool only within a turn that is
                 // not being stopped: the tool's gate would refuse it anyway.
                 if !self.turn_active || self.stop_due.is_some() {
@@ -2246,6 +2343,11 @@ impl Actor {
         }
     }
 
+    /// A turn of origin `Budget` runs: it asks for a summary, with no tool.
+    fn summary_turn(&self) -> bool {
+        self.turn_active && self.running.origin == TurnOrigin::Budget
+    }
+
     /// A request that the floors, the bot's rules, or its level answer, or
     /// that waits for a person. A stop that is under way cancels it.
     fn ask_approval(
@@ -2256,6 +2358,17 @@ impl Actor {
         reply: oneshot::Sender<ApprovalAnswer>,
     ) {
         let id = self.new_approval_id();
+        if self.summary_turn() {
+            // A turn that asks for a summary runs no tool, whether its start
+            // stopped the turn already or not.
+            return self.decline(
+                Some(id),
+                tool_call_id,
+                title,
+                reply,
+                ApprovalReason::SummaryTurn,
+            );
+        }
         if self.review.is_some() && self.stop_due.is_none() {
             // A review may use the daemon's tools only, which it asks for
             // apart (`DaemonToolRequested`).
@@ -2500,6 +2613,13 @@ impl Actor {
             (None, Some(cause)) => Event::TurnInterrupted { cause },
             (None, None) => end,
         };
+        // The guards' stop is told in the note of the next message: only a
+        // turn that ends for their reason holds one.
+        if matches!(end, Event::TurnInterrupted { .. })
+            && let Some(note) = self.running.stop_note.take()
+        {
+            self.stop_note = Some(note);
+        }
         let completed = matches!(end, Event::TurnEnded(_));
         // A stop was asked: an agent that completed the turn before the
         // cancel reached it still ends a turn a person stopped.
