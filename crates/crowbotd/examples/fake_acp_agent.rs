@@ -34,7 +34,8 @@
 //! - `fail other`: fail the turn with an error kind that has no known cause.
 //! - `failfirst <n> <path> <command>`: fail as `fail other` while the counter
 //!   in the file is below `n`, counting up; then run the command.
-//! - `limitfirst <n> <path> <command>`: the same, failing as `fail limit`.
+//! - `limitfirst <n> <path> <command>`: the same, failing as `fail limit`;
+//!   the file `<path>.message`, when it exists, holds the text of the error.
 //! - `sayfail <text>`: answer with the text, then fail as `fail other`.
 //! - `toolfail`: start a tool call, then fail as `fail other`.
 //! - `spend <used> <size> <cost> <input> <output>`: send a `UsageUpdate` of
@@ -881,13 +882,14 @@ impl Agent {
         let counted = text.replacen("limitfirst ", "failfirst ", usize::from(limited));
         let text = match failing_first(&counted) {
             Some(Ok(())) if limited => {
+                let mut data = json!({ "errorKind": "rate_limit" });
+                let path = counted.split(' ').nth(2).unwrap_or_default();
+                if let Ok(message) = std::fs::read_to_string(format!("{path}.message")) {
+                    data["message"] = json!(message.trim());
+                }
                 return self.fail(
                     id,
-                    json!({
-                        "code": -32603,
-                        "message": "Internal error",
-                        "data": { "errorKind": "rate_limit" }
-                    }),
+                    json!({ "code": -32603, "message": "Internal error", "data": data }),
                 );
             }
             Some(Ok(())) => {

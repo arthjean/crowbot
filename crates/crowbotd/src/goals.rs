@@ -30,7 +30,7 @@ use crowbot_protocol::{Event, ToolKind};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-pub use check::{CheckEnd, run as run_check};
+pub use check::{CheckEnd, Kept, kept_text, read_tail, run as run_check, tail};
 pub use limits::{
     CHECK_COMMAND_BYTES, CHECK_OUTPUT_CHARACTERS, CHECK_READ_BYTES, CHECK_TIMEOUT,
     GOAL_CHECK_FAILURES, GOAL_CHECKS, GOAL_OPENING, GOAL_TEXT, GOAL_TEXT_BYTES, GOAL_TURN_LIMIT,

@@ -37,17 +37,20 @@ impl Daemon {
     /// daemon fires nothing: when it resumes, the rule for missed
     /// occurrences decides what runs.
     pub fn routine_tick(self: &Arc<Self>) -> Option<Duration> {
-        let (stopping, paused, working) = {
+        let (stopping, working) = {
             let state = self.state();
             (
                 state.stopping,
-                state.paused,
                 state.activity.values().any(|activity| activity.working),
             )
         };
         if stopping {
             return None;
         }
+        // The `PAUSED` file is read at each look, so one another program
+        // creates or removes takes effect here and is told to the clients.
+        let paused = self.paused();
+        self.publish_pause_change();
         let tick = clock::tick();
         let now = clock::now_ms();
         if !paused {
@@ -63,6 +66,7 @@ impl Daemon {
             }
         }
         self.curate(now, working);
+        self.prune_checkpoints_when_due(now);
         let next = if paused {
             None
         } else {
@@ -78,6 +82,7 @@ impl Daemon {
         let Some(decision) = routines::decide(row, now) else {
             return;
         };
+        let decision = routines::held(row, decision, now);
         let routine = &row.routine;
         let fired = match self.store.with(|store| store.fire(&decision.fire)) {
             Ok(Some(fired)) => fired,

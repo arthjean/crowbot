@@ -2838,8 +2838,14 @@ impl Actor {
                 .map(|_| ()),
             Event::TurnFailed {
                 cause: Some(FailureCause::UsageLimit),
+                message,
                 ..
             } => {
+                // A limit that names its wait holds the routine until it
+                // resets (US-031); one that names none changes nothing.
+                if let Some(until) = crate::routines::hold_until(message, now) {
+                    store.set_hold(routine.id, Some(until))?;
+                }
                 let incident = match &routine.incident {
                     Some(incident) if incident.cause == FailureCause::UsageLimit => {
                         // Told when it began: a repeat asks for no one,

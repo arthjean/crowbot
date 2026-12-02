@@ -605,6 +605,78 @@ async fn a_paused_daemon_starts_no_routine_and_the_window_decides_when_it_resume
     until_runs(&daemon, routine.id, |runs| runs == ["completed"]);
 }
 
+// US-028 of the parity PRD: a `PAUSED` file another program creates or
+// removes pauses or resumes the running daemon, with no client message.
+
+/// Waits until a client is told the daemon's pause, and returns it.
+async fn until_pause(client: &mut Client, paused: bool) {
+    client
+        .until(|message| match message {
+            ServerMessage::DaemonInfo(info) if info.paused == paused => Some(()),
+            _ => None,
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_paused_file_made_by_hand_holds_routines_and_its_removal_resumes_them() {
+    let t0 = start();
+    let daemon = Daemon::start_with_clock(t0, None);
+    let mut client = daemon.client().await;
+    let mut watcher = daemon.client().await;
+    let (bot_id, conversation) = bot(&mut client, "Ada").await;
+    limit(&mut client, bot_id, true).await;
+    let routine = create(&mut client, bot_id, draft("Morning", hourly(), "say hi")).await;
+
+    // A turn that runs when the file appears is not stopped.
+    client.say(conversation, "stream 30 20").await;
+    client.until_reply("w0").await;
+    let flag = daemon.data_dir().join("PAUSED");
+    std::fs::write(&flag, "by hand\n").unwrap();
+    until_pause(&mut watcher, true).await;
+    assert_eq!(
+        client.until_turn_ends().await,
+        Event::TurnEnded(crowbot_protocol::TurnEnd::Completed)
+    );
+
+    daemon.set_clock(t0 + HOUR + MINUTE);
+    std::thread::sleep(QUIET);
+    assert!(outcomes(&daemon, routine.id).is_empty());
+
+    std::fs::remove_file(&flag).unwrap();
+    until_pause(&mut watcher, false).await;
+    until_runs(&daemon, routine.id, |runs| runs == ["completed"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_data_folder_whose_metadata_cannot_be_read_starts_no_routine() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::support::skipped_as_root("root reads a folder whatever its mode") {
+        return;
+    }
+    let t0 = start();
+    let daemon = Daemon::start_with_clock_and_data_dir(t0);
+    let mut client = daemon.client().await;
+    let mut watcher = daemon.client().await;
+    let (bot_id, _) = bot(&mut client, "Ada").await;
+    limit(&mut client, bot_id, true).await;
+    let routine = create(&mut client, bot_id, draft("Morning", hourly(), "say hi")).await;
+
+    let data = daemon.data_dir().to_path_buf();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o000)).unwrap();
+    until_pause(&mut watcher, true).await;
+    daemon.set_clock(t0 + HOUR + MINUTE);
+    std::thread::sleep(QUIET);
+    let held = outcomes(&daemon, routine.id);
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(held.is_empty(), "{held:?}");
+
+    until_pause(&mut watcher, false).await;
+    until_runs(&daemon, routine.id, |runs| runs == ["completed"]);
+}
+
 /// Waits for the request of the conversation, and returns its id and target.
 async fn until_request(client: &mut Client, conversation: i64) -> (String, String) {
     client
@@ -1192,6 +1264,8 @@ async fn a_usage_limit_is_told_once_until_a_run_succeeds() {
     std::thread::sleep(Duration::from_millis(200));
     let second = self::routine(&mut client, bot_id, routine.id).await;
     assert_eq!(second.incident.unwrap().runs, 2);
+    // A limit that names no wait holds nothing (US-031).
+    assert_eq!(hold(&daemon, routine.id), None);
     assert_eq!(client.bot(bot_id).await.unread, 0);
     daemon.set_clock(t0 + 3 * HOUR);
     until_runs(&daemon, routine.id, |runs| {
@@ -1204,6 +1278,109 @@ async fn a_usage_limit_is_told_once_until_a_run_succeeds() {
             .incident,
         None
     );
+}
+
+// US-031 of the parity PRD: a usage limit that names its wait holds the
+// routine until it resets.
+
+/// Until when a usage limit holds the routine, as the database keeps it.
+fn hold(daemon: &Daemon, routine_id: i64) -> Option<i64> {
+    let database = rusqlite::Connection::open(daemon.database()).unwrap();
+    database
+        .query_row(
+            "SELECT hold_until_ms FROM routines WHERE id = ?1",
+            [routine_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// A routine whose first run fails for a usage limit that says `message`,
+/// and whose later runs say `back`.
+async fn limited_routine(daemon: &Daemon, client: &mut Client, message: &str) -> (i64, Routine) {
+    let (bot_id, _) = bot(client, "Ada").await;
+    limit(client, bot_id, true).await;
+    let counter = daemon.harness_file("limit-count");
+    std::fs::write(daemon.harness_file("limit-count.message"), message).unwrap();
+    let prompt = format!("limitfirst 1 {} say back", counter.display());
+    let routine = create(client, bot_id, draft("Report", hourly(), &prompt)).await;
+    (bot_id, routine)
+}
+
+#[tokio::test]
+async fn a_usage_limit_holds_the_routine_across_a_restart_until_it_resets() {
+    let t0 = start();
+    let mut daemon = Daemon::start_with_clock(t0, None);
+    let mut client = daemon.client().await;
+    let (bot_id, routine) = limited_routine(
+        &daemon,
+        &mut client,
+        "Usage limit reached, retry after 3600s",
+    )
+    .await;
+    daemon.set_clock(t0 + HOUR);
+    until_runs(&daemon, routine.id, |runs| runs == ["failed"]);
+    assert!(crate::support::eventually(Duration::from_secs(5), || hold(
+        &daemon, routine.id
+    )
+        == Some(t0 + HOUR + 3_660_000)));
+
+    // The hold is in the database: a restart keeps it.
+    daemon.kill();
+    daemon.spawn();
+    let mut client = daemon.client().await;
+    daemon.set_clock(t0 + 2 * HOUR);
+    until_runs(&daemon, routine.id, |runs| runs == ["failed", "skipped"]);
+    let skipped = self::routine(&mut client, bot_id, routine.id).await;
+    let detail = skipped.last_run.unwrap().detail.unwrap();
+    assert!(detail.contains("usage limit"), "{detail}");
+    assert_eq!(skipped.next_ms, Some(t0 + 3 * HOUR));
+
+    // A person's run starts inside the hold, and its success ends it.
+    client
+        .send(ClientMessage::RunRoutineNow {
+            routine_id: routine.id,
+        })
+        .await;
+    until_runs(&daemon, routine.id, |runs| {
+        runs == ["failed", "skipped", "completed"]
+    });
+    assert!(crate::support::eventually(Duration::from_secs(5), || hold(
+        &daemon, routine.id
+    )
+    .is_none()));
+}
+
+#[tokio::test]
+async fn a_hold_that_ended_leaves_its_occurrences_to_the_rule_for_missed_ones() {
+    let t0 = start();
+    let daemon = Daemon::start_with_clock(t0, None);
+    let mut client = daemon.client().await;
+    let (_, routine) = limited_routine(
+        &daemon,
+        &mut client,
+        "You reached your limit. Try again in 30 minutes.",
+    )
+    .await;
+    client.open(routine.conversation_id).await;
+    daemon.set_clock(t0 + HOUR);
+    until_runs(&daemon, routine.id, |runs| runs == ["failed"]);
+    assert!(crate::support::eventually(Duration::from_secs(5), || hold(
+        &daemon, routine.id
+    )
+        == Some(t0 + HOUR + 1_860_000)));
+    // The scheduler looks next after the hold and three occurrences.
+    daemon.set_clock(t0 + 4 * HOUR + 10 * MINUTE);
+    let missed = client
+        .until(|message| match event_of(message, routine.conversation_id) {
+            Some(Event::RoutineMissed {
+                missed, caught_up, ..
+            }) => Some((missed, caught_up)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(missed, (3, true));
+    until_runs(&daemon, routine.id, |runs| runs == ["failed", "completed"]);
 }
 
 #[tokio::test]
@@ -1344,6 +1521,54 @@ mod scripts {
         )));
     }
 
+    // US-030 of the parity PRD: a failing script says why.
+
+    #[tokio::test]
+    async fn a_failing_script_reports_the_end_of_its_standard_error() {
+        use crate::goals::limits::CHECK_OUTPUT_CHARACTERS;
+        let t0 = start();
+        let daemon = Daemon::start_with_clock(t0, None);
+        let mut client = daemon.client().await;
+        let (bot_id, _) = bot(&mut client, "Ada").await;
+        limit(&mut client, bot_id, true).await;
+        let folder = folder_of(&mut client, bot_id).await;
+        let long = script(
+            &folder,
+            "long.sh",
+            &format!(
+                "echo first-line-of-stderr >&2\nhead -c {} /dev/zero | tr '\\0' x >&2\n\
+                 echo the feed answered 503 >&2\nexit 3",
+                CHECK_OUTPUT_CHARACTERS * 2
+            ),
+        );
+        let bare = script(&folder, "bare.sh", "exit 4");
+        let noisy = script(
+            &folder,
+            "noisy.sh",
+            "echo a-warning-from-curl >&2\necho 2 new mails",
+        );
+        let long = create(&mut client, bot_id, with_script("Long", "routine", &long)).await;
+        let bare = create(&mut client, bot_id, with_script("Bare", "routine", &bare)).await;
+        let noisy = create(&mut client, bot_id, with_script("Noisy", "routine", &noisy)).await;
+        client.open(noisy.conversation_id).await;
+        daemon.set_clock(t0 + HOUR);
+        let (reply, _) = until_turn(&mut client, noisy.conversation_id).await;
+        assert!(reply.contains("2 new mails"), "{reply}");
+        assert!(!reply.contains("a-warning-from-curl"), "{reply}");
+
+        until_runs(&daemon, long.id, |runs| runs == ["script_failed"]);
+        until_runs(&daemon, bare.id, |runs| runs == ["script_failed"]);
+        let detail = |routine: Routine| routine.last_run.unwrap().detail.unwrap();
+        let long = detail(self::routine(&mut client, bot_id, long.id).await);
+        assert!(long.contains("exit status: 3"), "{long}");
+        assert!(long.contains("the feed answered 503"), "{long}");
+        assert!(!long.contains("first-line-of-stderr"), "{long}");
+        let kept = long.rsplit('\n').next().unwrap();
+        assert!(kept.chars().count() <= CHECK_OUTPUT_CHARACTERS, "{long}");
+        let bare = detail(self::routine(&mut client, bot_id, bare.id).await);
+        assert_eq!(bare, "The script ended with exit status: 4.");
+    }
+
     #[tokio::test]
     async fn a_guard_script_does_not_run_while_the_routine_switch_is_off() {
         let t0 = start();
@@ -1447,7 +1672,10 @@ mod scripts {
         let slow = script(
             &folder,
             "slow.sh",
-            &format!("sleep 120 &\necho $! > {}\nwait", pid_file.display()),
+            &format!(
+                "echo still waiting on the feed >&2\nsleep 120 &\necho $! > {}\nwait",
+                pid_file.display()
+            ),
         );
         let routine = create(&mut client, bot_id, with_script("Slow", "say hi", &slow)).await;
         daemon.set_clock(t0 + HOUR);
@@ -1461,6 +1689,8 @@ mod scripts {
             .detail
             .unwrap();
         assert!(detail.contains("ran longer than"), "{detail}");
+        // What standard error held when it was ended (US-030).
+        assert!(detail.contains("still waiting on the feed"), "{detail}");
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         // A process killed in a container whose first process reaps no
         // child stays a zombie: it runs no more.

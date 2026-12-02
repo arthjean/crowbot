@@ -18,7 +18,7 @@ use crate::support::{Client, Daemon};
 
 #[allow(dead_code)]
 #[path = "../../src/goals/limits.rs"]
-mod limits;
+pub mod limits;
 
 use limits::{GOAL_CHECK_FAILURES, GOAL_OPENING, GOAL_TURN_LIMIT, VERIFICATION_REMINDER};
 

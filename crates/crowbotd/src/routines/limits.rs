@@ -22,6 +22,10 @@ pub const RUN_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(15 * 60),
     Duration::from_secs(30 * 60),
 ];
+/// What a hold for a usage limit adds to the wait the provider named, which
+/// it measured before the failure was recorded (`HOLD_SLACK_SECONDS`,
+/// `hermes-agent/cron/quota_hold.py:34`).
+pub const USAGE_HOLD_SLACK: Duration = Duration::from_secs(60);
 /// How long a guard script may run before the daemon ends it
 /// (`hermes-agent/cron/scheduler.py:1384`). Debug builds divide it by
 /// `CROWBOT_TEST_TIME_SCALE`.

@@ -42,6 +42,15 @@ const SLUG_LENGTH: usize = 48;
 /// The file of the data folder whose presence pauses the daemon's own turns,
 /// at start and across restarts.
 pub const PAUSED_FILE: &str = "PAUSED";
+
+/// Whether `PAUSED_FILE` holds the daemon paused: it exists, or the data
+/// folder cannot be read to tell, which pauses rather than starts work.
+fn paused_file(data_dir: &Path) -> bool {
+    match data_dir.join(PAUSED_FILE).symlink_metadata() {
+        Ok(_) => true,
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
+}
 /// How long a deleted bot's conversation gets to stop its turn. A turn ends
 /// within the stop timeout of the conversation, which is shorter.
 const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(15);
@@ -113,8 +122,12 @@ struct State {
     deleting: HashSet<i64>,
     /// The daemon was told to stop: no conversation starts a task.
     stopping: bool,
-    /// The daemon starts no turn of its own (`PAUSED_FILE`).
-    paused: bool,
+    /// A pause asked by a client whose `PAUSED_FILE` could not be written:
+    /// it holds until a resume, though no file says so.
+    pause_held: bool,
+    /// Whether the clients were last told that the daemon is paused, so
+    /// that a `PAUSED_FILE` another program creates or removes is told once.
+    paused_shown: bool,
     /// The review of each bot, from the moment the daemon reserves it.
     reviews: HashMap<i64, ReviewSlot>,
     providers: HashMap<&'static str, providers::ProviderEntry>,
@@ -177,6 +190,9 @@ pub struct Daemon {
     floors: Floors,
     skills: Arc<Library>,
     checkpoints: Arc<Checkpoints>,
+    /// When the last prune of the checkpoints started, on the routine clock;
+    /// `None` until the first, which runs at the first look of the scheduler.
+    checkpoints_pruned_at: Mutex<Option<i64>>,
 }
 
 impl Daemon {
@@ -188,7 +204,7 @@ impl Daemon {
         command: Option<String>,
         runtimes: Runtimes,
     ) -> Self {
-        let paused = data_dir.join(PAUSED_FILE).symlink_metadata().is_ok();
+        let paused = paused_file(&data_dir);
         // A delete, a move, or a write of the daemon's data, of its
         // database, or of its own program is refused whatever the level
         // (US-014 of the harness PRD, US-008 of the parity PRD).
@@ -223,7 +239,7 @@ impl Daemon {
             command,
             runtimes,
             state: Mutex::new(State {
-                paused,
+                paused_shown: paused,
                 ..State::default()
             }),
             admission: Mutex::new(()),
@@ -234,6 +250,7 @@ impl Daemon {
             floors,
             skills,
             checkpoints,
+            checkpoints_pruned_at: Mutex::new(None),
         }
     }
 
@@ -272,15 +289,28 @@ impl Daemon {
     }
 
     /// Whether the daemon starts no turn of its own. A person's message
-    /// still starts one.
+    /// still starts one. The `PAUSED_FILE` is read again at each call, with
+    /// no cache, so a file another program creates or removes takes effect
+    /// at the next admission or routine tick (US-028 of the parity PRD).
     pub fn paused(&self) -> bool {
-        self.state().paused
+        // The state's lock is let go before the file system is read.
+        let held = self.state().pause_held;
+        held || paused_file(&self.data_dir)
+    }
+
+    /// Tells every attached client when the pause changed since they were
+    /// last told: a `PAUSED_FILE` created or removed by another program.
+    pub fn publish_pause_change(&self) {
+        let paused = self.paused();
+        let shown = self.state().paused_shown;
+        if shown != paused {
+            self.publish_info();
+        }
     }
 
     /// Stops every new turn the daemon would start on its own, now and after
     /// a restart. The turns that run go on.
     pub fn pause(&self) -> Result<(), Refusal> {
-        self.state().paused = true;
         let file = self.data_dir.join(PAUSED_FILE);
         let written = private::create_folder(&self.data_dir).and_then(|()| {
             private::write(
@@ -288,6 +318,9 @@ impl Daemon {
                 "Crow Bot starts no turn of its own while this file exists.\n",
             )
         });
+        if written.is_err() {
+            self.state().pause_held = true;
+        }
         self.publish_info();
         written.map_err(|error| {
             Refusal::Other(format!(
@@ -312,7 +345,7 @@ impl Daemon {
                 )));
             }
         }
-        self.state().paused = false;
+        self.state().pause_held = false;
         self.publish_info();
         Ok(())
     }
@@ -320,7 +353,11 @@ impl Daemon {
     /// Sends the daemon's info to every attached client.
     fn publish_info(&self) {
         let info = self.info();
-        self.state().broadcast(&info);
+        let mut state = self.state();
+        if let ServerMessage::DaemonInfo(DaemonInfo { paused, .. }) = &info {
+            state.paused_shown = *paused;
+        }
+        state.broadcast(&info);
     }
 
     pub fn search(&self, request: u64, query: &str) -> Result<ServerMessage, String> {

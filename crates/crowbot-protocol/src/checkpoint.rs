@@ -160,6 +160,9 @@ pub enum RestoreRefusal {
     FolderChanged,
     /// A path the message names is not a path inside the folder.
     InvalidPath,
+    /// A prune removed the records of that turn: the daemon keeps those of
+    /// the newest turns of a folder.
+    Pruned,
     #[serde(other)]
     Other,
 }

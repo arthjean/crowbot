@@ -6,10 +6,14 @@
 //! The script runs in the bot's folder, under the guard that ends it with
 //! the daemon (`lifetime.rs`), in a process group of its own that the daemon
 //! ends when it runs past `SCRIPT_TIMEOUT`. No output, or a last line
-//! `{"wakeAgent": false}`, means the bot is not needed.
+//! `{"wakeAgent": false}`, means the bot is not needed. Its standard error
+//! is read as it runs: a script that fails or runs too long reports its end
+//! (`CHECK_OUTPUT_CHARACTERS`, as a goal's check does), and one that
+//! succeeds keeps it from the agent.
 
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use crowbot_protocol::RoutineScript;
 use tokio::io::AsyncReadExt;
@@ -17,6 +21,11 @@ use tokio::process::Command;
 
 use super::{SCRIPT_OUTPUT_BYTES, SCRIPT_TIMEOUT};
 use crate::digest::sha256_hex;
+use crate::goals::{Kept, kept_text, read_tail, tail};
+
+/// How long a script that ran too long, once ended, has to close its
+/// standard error, so that what it wrote last is read.
+const STDERR_DRAIN: Duration = Duration::from_secs(1);
 
 /// How a guard script ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +56,7 @@ pub async fn run(script: &RoutineScript, folder: &Path) -> ScriptEnd {
         .current_dir(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
@@ -63,6 +72,7 @@ pub async fn run(script: &RoutineScript, folder: &Path) -> ScriptEnd {
         }
     };
     let group = child.id();
+    let (stderr, mut reading) = read_tail(child.stderr.take());
     let mut stdout = child.stdout.take();
     let finished = async {
         let mut output = Vec::new();
@@ -80,20 +90,58 @@ pub async fn run(script: &RoutineScript, folder: &Path) -> ScriptEnd {
         Ok(ended) => ended,
         Err(_) => {
             end_group(group);
-            return ScriptEnd::Failed(format!(
-                "The script ran longer than {} seconds, so Crow Bot ended it.",
-                limit.as_secs()
+            // A process the group left behind may hold the pipe: the reader
+            // gets a moment to read what is there, and is then dropped.
+            if tokio::time::timeout(STDERR_DRAIN, &mut reading)
+                .await
+                .is_err()
+            {
+                reading.abort();
+            }
+            return ScriptEnd::Failed(with_stderr(
+                format!(
+                    "The script ran longer than {} seconds, so Crow Bot ended it.",
+                    limit.as_secs()
+                ),
+                &stderr,
             ));
         }
     };
     match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            return ScriptEnd::Failed(format!("The script ended with {status}."));
+        Ok(status) if status.success() => {
+            // What a script that succeeds writes to standard error stays out
+            // of the agent's prompt.
+            reading.abort();
         }
-        Err(error) => return ScriptEnd::Failed(format!("The script failed: {error}.")),
+        Ok(status) => {
+            if tokio::time::timeout(STDERR_DRAIN, &mut reading)
+                .await
+                .is_err()
+            {
+                reading.abort();
+            }
+            return ScriptEnd::Failed(with_stderr(
+                format!("The script ended with {status}."),
+                &stderr,
+            ));
+        }
+        Err(error) => {
+            reading.abort();
+            return ScriptEnd::Failed(format!("The script failed: {error}."));
+        }
     }
     read_output(&String::from_utf8_lossy(&output))
+}
+
+/// Why the script failed, then the end of its standard error, when it wrote
+/// any (US-030 of the parity PRD).
+fn with_stderr(message: String, stderr: &Kept) -> String {
+    let written = tail(&kept_text(stderr));
+    if written.trim().is_empty() {
+        message
+    } else {
+        format!("{message} Its standard error ends with:\n{written}")
+    }
 }
 
 /// What a script's output asks for.

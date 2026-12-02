@@ -30,7 +30,7 @@ use serde::Deserialize;
 
 pub use limits::{
     GRACE_MAX, GRACE_MIN, MISSED_COUNT_MAX, ONCE_GRACE, ROUTINE_OPENING, ROUTINE_TASK,
-    RUN_RETRY_DELAYS, SCRIPT_OUTPUT_BYTES, SCRIPT_TIMEOUT,
+    RUN_RETRY_DELAYS, SCRIPT_OUTPUT_BYTES, SCRIPT_TIMEOUT, USAGE_HOLD_SLACK,
 };
 
 use crate::daemon::Daemon;
@@ -169,6 +169,58 @@ pub fn decide(row: &RoutineRow, now: i64) -> Option<Decision> {
         },
         missed: None,
     })
+}
+
+/// The wait a provider's usage-limit failure names, as "retry after 3600s"
+/// or "try again in 30 minutes" says it. Read only from the failure the
+/// agent reported for a usage limit, never from what a model wrote, so a
+/// sentence in an answer cannot hold a routine. `None` when it names none
+/// (A7 of the parity PRD).
+pub fn usage_wait(message: &str) -> Option<Duration> {
+    static WAIT: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:retry|try again|resets?)\s+(?:after|in)\s+(\d{1,9})\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b",
+        )
+        .ok()
+    });
+    let found = WAIT.as_ref()?.captures(message)?;
+    let count: u64 = found[1].parse().ok()?;
+    let unit = found[2].to_ascii_lowercase();
+    let seconds = match unit.as_bytes().first() {
+        Some(b's') => count,
+        Some(b'm') => count.checked_mul(60)?,
+        Some(b'h') => count.checked_mul(3_600)?,
+        _ => return None,
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+/// The instant until which a usage-limit failure at `now` holds a routine:
+/// the wait it names, plus `USAGE_HOLD_SLACK`.
+pub fn hold_until(message: &str, now: i64) -> Option<i64> {
+    let wait = usage_wait(message)?.checked_add(USAGE_HOLD_SLACK)?;
+    now.checked_add(i64::try_from(wait.as_millis()).ok()?)
+}
+
+/// What a usage limit makes of a decision at `now`: while the routine is
+/// held, its occurrence is recorded skipped, with a reason that names the
+/// limit, and the schedule moves on as it does for any occurrence. A `Once`
+/// routine is not held: it would be lost. A retry is not held either: a
+/// usage-limit failure sets none.
+pub fn held(row: &RoutineRow, mut decision: Decision, now: i64) -> Decision {
+    let Some(until) = row.hold_until_ms.filter(|until| *until > now) else {
+        return decision;
+    };
+    if decision.fire.retry || matches!(row.routine.schedule, Schedule::Once { .. }) {
+        return decision;
+    }
+    decision.fire.outcome = RunOutcome::Skipped;
+    decision.fire.detail = Some(format!(
+        "The provider's usage limit holds the routine for {} more minute(s).",
+        (until - now + 59_999) / 60_000
+    ));
+    decision.missed = None;
+    decision
 }
 
 /// The occurrences from `due` up to `now`, counted to `MISSED_COUNT_MAX`,
@@ -877,6 +929,7 @@ mod tests {
             },
             retry_at_ms: None,
             retry_attempt: 0,
+            hold_until_ms: None,
         }
     }
 
@@ -982,5 +1035,46 @@ mod tests {
             2
         );
         assert_eq!(fenced.matches("</script-output>").count(), 1);
+    }
+
+    #[test]
+    fn a_usage_limit_names_its_wait_in_seconds_minutes_or_hours() {
+        let wait = |text: &str| usage_wait(text).map(|wait| wait.as_secs());
+        assert_eq!(wait("Usage limit reached, retry after 3600s"), Some(3_600));
+        assert_eq!(
+            wait("You hit the limit. Try again in 30 minutes."),
+            Some(1_800)
+        );
+        assert_eq!(wait("rate limited: retry in 2 hours"), Some(7_200));
+        assert_eq!(wait("The limit resets in 45 min"), Some(2_700));
+        assert_eq!(wait("Usage limit reached"), None);
+        assert_eq!(wait("retry after 0s"), None);
+        assert_eq!(
+            hold_until("retry after 3600s", 1_000),
+            Some(1_000 + 3_660_000)
+        );
+        assert_eq!(hold_until("try again in 30 minutes", 0), Some(1_860_000));
+    }
+
+    #[test]
+    fn an_occurrence_inside_a_hold_is_skipped_and_one_after_it_runs() {
+        let mut held_row = row(Schedule::Every { seconds: 3_600 }, HOUR, false);
+        held_row.hold_until_ms = Some(HOUR + 30 * 60_000);
+        let inside = held(&held_row, decide(&held_row, HOUR).unwrap(), HOUR);
+        assert_eq!(inside.fire.outcome, RunOutcome::Skipped);
+        assert!(inside.fire.detail.unwrap().contains("usage limit"));
+        assert_eq!(inside.fire.next_ms, Some(2 * HOUR));
+        held_row.routine.next_ms = Some(2 * HOUR);
+        let after = held(&held_row, decide(&held_row, 2 * HOUR).unwrap(), 2 * HOUR);
+        assert_eq!(after.fire.outcome, RunOutcome::Queued);
+        let once = row(Schedule::Once { at_ms: HOUR }, HOUR, false);
+        let once = RoutineRow {
+            hold_until_ms: Some(2 * HOUR),
+            ..once
+        };
+        assert_eq!(
+            held(&once, decide(&once, HOUR).unwrap(), HOUR).fire.outcome,
+            RunOutcome::Queued
+        );
     }
 }

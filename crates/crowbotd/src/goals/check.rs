@@ -50,7 +50,7 @@ fn shell() -> (&'static str, &'static [&'static str]) {
 /// What a reader of one output stream kept so far: the reader writes it as
 /// it reads, so that a check ended before its streams closed still gives
 /// what it printed.
-type Kept = Arc<Mutex<Vec<u8>>>;
+pub type Kept = Arc<Mutex<Vec<u8>>>;
 
 /// Reads the stream to its end in a task of its own and keeps its last
 /// `CHECK_READ_BYTES`. The pipe stays open until the check closes it: a
@@ -58,7 +58,9 @@ type Kept = Arc<Mutex<Vec<u8>>>;
 /// terminal, and its end, where a failure is told, is what comes back to
 /// the bot. Aborting the task drops the pipe, even one that a process the
 /// daemon could not end still holds open.
-fn read_tail(stream: Option<impl AsyncRead + Unpin + Send + 'static>) -> (Kept, JoinHandle<()>) {
+pub fn read_tail(
+    stream: Option<impl AsyncRead + Unpin + Send + 'static>,
+) -> (Kept, JoinHandle<()>) {
     let kept = Kept::default();
     let writer = Arc::clone(&kept);
     let task = tokio::spawn(async move {
@@ -82,14 +84,17 @@ fn read_tail(stream: Option<impl AsyncRead + Unpin + Send + 'static>) -> (Kept, 
     (kept, task)
 }
 
+/// What a reader kept so far, cut to its last `CHECK_READ_BYTES`.
+pub fn kept_text(kept: &Kept) -> String {
+    let bytes = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = bytes.len().saturating_sub(CHECK_READ_BYTES);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
 /// What the check printed so far: its standard output, then its standard
 /// error, each cut to its last `CHECK_READ_BYTES`.
 fn printed(out: &Kept, err: &Kept) -> String {
-    let last = |kept: &Kept| {
-        let bytes = kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let start = bytes.len().saturating_sub(CHECK_READ_BYTES);
-        String::from_utf8_lossy(&bytes[start..]).into_owned()
-    };
+    let last = kept_text;
     let mut output = last(out);
     let err = last(err);
     if !err.trim().is_empty() {

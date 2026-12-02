@@ -267,14 +267,10 @@ async fn run(args: Args) -> Result<(), StartError> {
         args.command,
         runtimes,
     ));
-    // What no record of a folder names any longer goes, such as the
-    // contents a refused restore read.
-    tokio::spawn({
-        let daemon = daemon.clone();
-        async move { daemon.sweep_checkpoints().await }
-    });
-    // The scheduler of routines and the curator's passes, until the daemon
-    // stops.
+    // The scheduler of routines, the curator's passes, and the prunes of
+    // the checkpoints, until the daemon stops. Its first look prunes the
+    // checkpoints, and so sweeps what no record names any longer, such as
+    // the contents a refused restore read.
     let scheduling = tokio::spawn(routines::run(daemon.clone()));
     let (listen, stop_listening) = oneshot::channel();
     let (close, closing) = watch::channel(false);

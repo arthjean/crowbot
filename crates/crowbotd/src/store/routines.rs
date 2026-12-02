@@ -21,6 +21,8 @@ pub struct RoutineRow {
     pub retry_at_ms: Option<i64>,
     /// The retries already made for the last occurrence.
     pub retry_attempt: u32,
+    /// Until when a usage limit holds the routine's occurrences (US-031).
+    pub hold_until_ms: Option<i64>,
 }
 
 /// A routine to store.
@@ -92,7 +94,7 @@ fn read_name<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
 
 const ROUTINE_COLUMNS: &str = "id, bot_id, conversation_id, name, schedule, prompt, skills,
     skip_missed, script_path, script_hash, state, next_ms, retry_at_ms, retry_attempt, incident,
-    created_at_ms";
+    created_at_ms, hold_until_ms";
 
 /// A row of `ROUTINE_COLUMNS`, with its last run still to read.
 fn routine_row(row: &Row<'_>) -> rusqlite::Result<(RoutineRow, String, String, Option<String>)> {
@@ -123,6 +125,7 @@ fn routine_row(row: &Row<'_>) -> rusqlite::Result<(RoutineRow, String, String, O
             routine,
             retry_at_ms: row.get(12)?,
             retry_attempt: row.get(13)?,
+            hold_until_ms: row.get(16)?,
         },
         row.get(4)?,
         row.get(6)?,
@@ -639,10 +642,21 @@ impl Store {
         Ok(())
     }
 
-    /// A run succeeded: the failure it repeated and the retries are over.
+    /// Holds the routine's occurrences until `until_ms` (a usage limit).
+    pub fn set_hold(&self, routine_id: i64, until_ms: Option<i64>) -> Result<(), StoreError> {
+        self.connection.execute(
+            "UPDATE routines SET hold_until_ms = ?2 WHERE id = ?1",
+            params![routine_id, until_ms],
+        )?;
+        Ok(())
+    }
+
+    /// A run succeeded: the failure it repeated, its hold, and the retries
+    /// are over.
     pub fn routine_succeeded(&self, routine_id: i64) -> Result<(), StoreError> {
         self.connection.execute(
-            "UPDATE routines SET incident = NULL, retry_attempt = 0, retry_at_ms = NULL
+            "UPDATE routines SET incident = NULL, retry_attempt = 0, retry_at_ms = NULL,
+                hold_until_ms = NULL
              WHERE id = ?1",
             params![routine_id],
         )?;

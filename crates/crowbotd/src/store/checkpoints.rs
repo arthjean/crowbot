@@ -43,6 +43,15 @@ pub struct CheckpointRow {
     pub summary: CheckpointSummary,
 }
 
+/// The records of one turn of a folder, as a prune reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointTurn {
+    pub conversation_id: i64,
+    pub turn_event_id: Option<i64>,
+    /// The newest record of the turn.
+    pub newest: i64,
+}
+
 const COLUMNS: &str = "id, conversation_id, bot_id, turn_event_id, event_id, moment, folder, tree,
     files, bytes, stored_bytes, taken_at_ms, duration_ms";
 
@@ -228,6 +237,93 @@ impl Store {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// The folders that records name.
+    pub fn checkpoint_folders(&self) -> Result<Vec<String>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT DISTINCT folder FROM checkpoints")?;
+        let folders = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(folders)
+    }
+
+    /// The turns that records of a folder belong to, the newest first: a
+    /// turn is the conversation and the `UserText` its records name, and a
+    /// record tied to no turn is one of its own. A turn is as new as its
+    /// newest record, so a turn a restore went back to counts from it.
+    pub fn checkpoint_turns(&self, folder: &str) -> Result<Vec<CheckpointTurn>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT conversation_id, turn_event_id, MAX(id) AS newest FROM checkpoints
+             WHERE folder = ?1
+             GROUP BY conversation_id, COALESCE(turn_event_id, -id)
+             ORDER BY newest DESC",
+        )?;
+        let turns = statement
+            .query_map(params![folder], |row| {
+                Ok(CheckpointTurn {
+                    conversation_id: row.get(0)?,
+                    turn_event_id: row.get(1)?,
+                    newest: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(turns)
+    }
+
+    /// Removes every record of the turns given, in one transaction, and
+    /// remembers each turn as pruned. The trees and contents they alone
+    /// named stay until the next sweep.
+    pub fn prune_checkpoint_turns(
+        &self,
+        folder: &str,
+        turns: &[CheckpointTurn],
+    ) -> Result<(), StoreError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        {
+            let mut by_turn = transaction.prepare_cached(
+                "DELETE FROM checkpoints
+                 WHERE folder = ?1 AND conversation_id = ?2 AND turn_event_id = ?3",
+            )?;
+            let mut pruned = transaction.prepare_cached(
+                "INSERT OR IGNORE INTO checkpoint_pruned (conversation_id, turn_event_id)
+                 VALUES (?1, ?2)",
+            )?;
+            let mut alone = transaction.prepare_cached("DELETE FROM checkpoints WHERE id = ?1")?;
+            for turn in turns {
+                match turn.turn_event_id {
+                    Some(event) => {
+                        by_turn.execute(params![folder, turn.conversation_id, event])?;
+                        pruned.execute(params![turn.conversation_id, event])?;
+                    }
+                    None => {
+                        alone.execute(params![turn.newest])?;
+                    }
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Whether a prune removed the records of the turn that the `UserText`
+    /// event `turn_event_id` of the conversation started.
+    pub fn checkpoint_pruned(
+        &self,
+        conversation_id: i64,
+        turn_event_id: i64,
+    ) -> Result<bool, StoreError> {
+        let found = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM checkpoint_pruned WHERE conversation_id = ?1 AND turn_event_id = ?2",
+                params![conversation_id, turn_event_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Whether the event is the `UserText` that started a turn of the

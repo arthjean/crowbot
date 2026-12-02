@@ -17,7 +17,7 @@
 
 mod beneath;
 mod ignored;
-mod limits;
+pub mod limits;
 mod objects;
 mod restore;
 mod snapshot;
@@ -33,7 +33,7 @@ use crowbot_protocol::{
     RestoreRefusal, TurnChanges,
 };
 
-use crate::store::{CheckpointRow, NewCheckpoint, SharedStore, StoreError};
+use crate::store::{CheckpointRow, CheckpointTurn, NewCheckpoint, SharedStore, StoreError};
 use beneath::Root;
 use ignored::Ignored;
 use objects::Objects;
@@ -100,6 +100,31 @@ pub struct Checkpoints {
     /// How many sweeps ran: a cache made before the last one may name a
     /// content it removed.
     sweeps: AtomicU64,
+}
+
+/// What a prune keeps: the newest `turns` of each folder, and contents of
+/// `bytes` at most in all.
+#[derive(Debug, Clone, Copy)]
+pub struct Retention {
+    pub turns: usize,
+    pub bytes: u64,
+}
+
+impl Retention {
+    /// The daemon's own figures (`limits.rs`).
+    pub const DEFAULT: Self = Self {
+        turns: limits::CHECKPOINT_TURNS,
+        bytes: limits::CHECKPOINT_STORE_BYTES,
+    };
+}
+
+/// Why a request finds no record of a turn: a prune removed them.
+fn pruned_message() -> String {
+    format!(
+        "The records of this turn were pruned: the daemon keeps those of the newest {} turns \
+         of a folder.",
+        limits::CHECKPOINT_TURNS
+    )
 }
 
 /// The folder as the daemon reads it: its links resolved, so that two names
@@ -203,6 +228,9 @@ impl Checkpoints {
                 }
                 let read = |moment| store.turn_checkpoint(conversation_id, event_id, moment);
                 let Some(before) = read(CheckpointMoment::BeforeTurn)? else {
+                    if store.checkpoint_pruned(conversation_id, event_id)? {
+                        return Ok(Err(pruned_message()));
+                    }
                     return Ok(Err(
                         "The daemon took no record of the folder before this turn.".to_owned(),
                     ));
@@ -255,20 +283,26 @@ impl Checkpoints {
             Some(paths) => Some(checked_paths(paths)?),
             None => None,
         };
-        let target = store
-            .with(|store| {
+        let (target, pruned) = store.with(|store| {
+            Ok::<_, StoreError>((
                 store.turn_checkpoint(
                     request.conversation_id,
                     request.turn_event_id,
                     CheckpointMoment::BeforeTurn,
-                )
-            })?
-            .ok_or_else(|| {
+                )?,
+                store.checkpoint_pruned(request.conversation_id, request.turn_event_id)?,
+            ))
+        })?;
+        let target = target.ok_or_else(|| {
+            if pruned {
+                Refused::new(RestoreRefusal::Pruned, pruned_message())
+            } else {
                 Refused::new(
                     RestoreRefusal::NoCheckpoint,
                     "The daemon took no record of the folder before this turn.",
                 )
-            })?;
+            }
+        })?;
         let key = folder_key(request.workspace)
             .filter(|key| key.to_string_lossy() == target.folder)
             .ok_or_else(|| {
@@ -360,6 +394,57 @@ impl Checkpoints {
             );
         }
         Ok(event_id)
+    }
+
+    /// Keeps the records of the newest turns of each folder, then removes
+    /// the oldest turn of each folder in turn until the contents fit, never
+    /// the newest turn of a folder, sweeping what no record names after
+    /// each step. A folder missing on disk keeps every record: its bot may
+    /// come back to it. Each folder's records change under its lock, as a
+    /// record and a restore do. The count of turns removed.
+    pub fn prune(&self, store: &SharedStore, keep: Retention) -> Result<usize, StoreError> {
+        let folders: Vec<String> = store
+            .with(|store| store.checkpoint_folders())?
+            .into_iter()
+            .filter(|folder| Path::new(folder).is_dir())
+            .collect();
+        let mut pruned = 0;
+        for folder in &folders {
+            pruned += self.drop_turns(store, folder, |turns| turns.saturating_sub(keep.turns))?;
+        }
+        self.sweep(store)?;
+        while self.objects.bytes() > keep.bytes {
+            let mut dropped = 0;
+            for folder in &folders {
+                dropped += self.drop_turns(store, folder, |turns| usize::from(turns > 1))?;
+            }
+            if dropped == 0 {
+                break;
+            }
+            pruned += dropped;
+            self.sweep(store)?;
+        }
+        Ok(pruned)
+    }
+
+    /// Removes the oldest turns of a folder, as many as `count` gives for
+    /// the number of its turns, under the folder's lock.
+    fn drop_turns(
+        &self,
+        store: &SharedStore,
+        folder: &str,
+        count: impl FnOnce(usize) -> usize,
+    ) -> Result<usize, StoreError> {
+        let lock = self.folder(Path::new(folder));
+        let _state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        store.with(|store| {
+            let turns: Vec<CheckpointTurn> = store.checkpoint_turns(folder)?;
+            let dropped = count(turns.len()).min(turns.len());
+            if dropped > 0 {
+                store.prune_checkpoint_turns(folder, &turns[turns.len() - dropped..])?;
+            }
+            Ok(dropped)
+        })
     }
 
     /// Removes the trees and the contents that no record names any longer.

@@ -281,6 +281,7 @@ impl Store {
             "events",
             "provider_sessions",
             "checkpoints",
+            "checkpoint_pruned",
             "delegations",
             "goals",
         ] {
@@ -339,6 +340,7 @@ impl Store {
             "events",
             "provider_sessions",
             "checkpoints",
+            "checkpoint_pruned",
             "delegations",
             "goals",
         ] {

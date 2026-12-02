@@ -451,3 +451,71 @@ async fn a_restore_is_refused_while_a_turn_of_the_bot_runs() {
     };
     assert_eq!(read(&folder, "a.txt"), "one");
 }
+
+// US-029 of the parity PRD: the records of the newest turns of a folder
+// are kept, pruned when the daemon starts and once a day after.
+
+/// The turns that records of the folder belong to.
+fn recorded_turns(daemon: &Daemon) -> i64 {
+    let database = rusqlite::Connection::open(daemon.database()).unwrap();
+    database
+        .query_row(
+            "SELECT COUNT(DISTINCT turn_event_id) FROM checkpoints",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_records_of_the_newest_turns_are_kept_and_a_pruned_turn_says_so() {
+    use limits::{CHECKPOINT_PRUNE_INTERVAL, CHECKPOINT_TURNS};
+    let hour = 3_600_000;
+    let interval = i64::try_from(CHECKPOINT_PRUNE_INTERVAL.as_millis()).unwrap();
+    let t0 = 1_800_000_000_000;
+    let daemon = Daemon::start_with_clock(t0, None);
+    let mut client = daemon.client().await;
+    let (_, conversation, folder) = bot(&daemon, &mut client).await;
+    std::fs::write(folder.join("a.txt"), "one").unwrap();
+    let mut turns = Vec::new();
+    for index in 0..=CHECKPOINT_TURNS {
+        turns.push(turn(&mut client, conversation, &format!("edit a.txt v{index}")).await);
+    }
+    let turns_total = i64::try_from(CHECKPOINT_TURNS).unwrap() + 1;
+    assert_eq!(recorded_turns(&daemon), turns_total);
+    let stored = objects(&daemon);
+
+    // The daemon pruned when it started: no prune runs within the interval.
+    daemon.set_clock(t0 + interval - hour);
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(recorded_turns(&daemon), turns_total);
+
+    daemon.set_clock(t0 + interval);
+    assert!(eventually(Duration::from_secs(20), || {
+        recorded_turns(&daemon) == turns_total - 1
+    }));
+    // The content only the oldest turn named ("one") is swept.
+    assert!(eventually(Duration::from_secs(20), || objects(&daemon) == stored - 1));
+    // The newest turns still list their changes.
+    let last = *turns.last().unwrap();
+    assert_eq!(
+        changes(&mut client, conversation, last).await.changes.len(),
+        1
+    );
+
+    let oldest = turns[0];
+    client
+        .send(ClientMessage::GetTurnChanges {
+            conversation_id: conversation,
+            event_id: oldest,
+        })
+        .await;
+    let error = client.until_error().await;
+    assert!(error.contains("pruned"), "{error}");
+    let Restore::Refused(cause, _) = restore(&mut client, conversation, oldest, None, true).await
+    else {
+        panic!("a pruned turn was restored")
+    };
+    assert_eq!(cause, RestoreRefusal::Pruned);
+    assert_eq!(read(&folder, "a.txt"), format!("v{CHECKPOINT_TURNS}"));
+}

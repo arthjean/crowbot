@@ -297,6 +297,9 @@ pub struct Daemon {
     clock: bool,
     /// The home folder the daemon runs with, in place of the user's.
     home: Option<PathBuf>,
+    /// The data folder given with `--data-dir`, apart from the database's
+    /// folder; the database's folder when `None`.
+    data: Option<PathBuf>,
 }
 
 /// What a daemon in a user namespace of its own goes without. Its account
@@ -338,6 +341,19 @@ impl Daemon {
         });
         daemon.clock = true;
         daemon.time_scale = scale;
+        daemon.set_clock(now_ms);
+        daemon.spawn();
+        daemon
+    }
+
+    /// A daemon like `start_with_clock`, whose data folder is the folder
+    /// `data` of the test folder, apart from its database and its clock.
+    pub fn start_with_clock_and_data_dir(now_ms: i64) -> Self {
+        let mut daemon = Self::stopped(Agent::Scripted {
+            system_prompt: false,
+        });
+        daemon.clock = true;
+        daemon.data = Some(daemon.dir.join("data"));
         daemon.set_clock(now_ms);
         daemon.spawn();
         daemon
@@ -472,7 +488,7 @@ impl Daemon {
 
     /// The folder the daemon keeps its runtimes and the files of providers in.
     pub fn data_dir(&self) -> &Path {
-        &self.dir
+        self.data.as_deref().unwrap_or(&self.dir)
     }
 
     /// A daemon that starts on a database file the test wrote first, as an
@@ -504,6 +520,7 @@ impl Daemon {
             time_scale: None,
             clock: false,
             home: None,
+            data: None,
         }
     }
 
@@ -540,6 +557,9 @@ impl Daemon {
         }
         if let Some(home) = &self.home {
             command.env("HOME", home);
+        }
+        if let Some(data) = &self.data {
+            command.arg("--data-dir").arg(data);
         }
         if let Some(confinement) = self.confinement {
             // A confined daemon checks the real `bwrap` of Codex.

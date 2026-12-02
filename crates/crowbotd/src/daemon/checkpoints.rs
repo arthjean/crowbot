@@ -2,12 +2,13 @@
 //! restore a person asks for, and the sweep of what no record names.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use crowbot_protocol::ServerMessage;
 
 use super::{Daemon, Refusal};
-use crate::checkpoints::{Checkpoints, folder_key};
+use crate::checkpoints::limits::CHECKPOINT_PRUNE_INTERVAL;
+use crate::checkpoints::{Checkpoints, Retention, folder_key};
 use crate::conversation::{Command, Sink};
 
 impl Daemon {
@@ -71,6 +72,31 @@ impl Daemon {
             // A store that cannot say is taken as busy: nothing is written.
             Err(_) => true,
         }
+    }
+
+    /// Starts a prune of the checkpoints, away from the runtime's threads,
+    /// when none ran yet or `CHECKPOINT_PRUNE_INTERVAL` passed on the routine
+    /// clock since the last one began.
+    pub fn prune_checkpoints_when_due(&self, now: i64) {
+        let interval = i64::try_from(CHECKPOINT_PRUNE_INTERVAL.as_millis()).unwrap_or(i64::MAX);
+        {
+            let mut last = self
+                .checkpoints_pruned_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|last| now - last < interval) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let (store, checkpoints) = (self.store.clone(), self.checkpoints.clone());
+        tokio::task::spawn_blocking(
+            move || match checkpoints.prune(&store, Retention::DEFAULT) {
+                Ok(0) => {}
+                Ok(turns) => eprintln!("[crowbotd] pruned the checkpoints of {turns} turn(s)"),
+                Err(error) => eprintln!("[crowbotd] cannot prune the checkpoints: {error}"),
+            },
+        );
     }
 
     /// Removes, away from the runtime's threads, the trees and the contents

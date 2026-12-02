@@ -16,7 +16,7 @@ mod skills;
 mod usage;
 
 pub use bots::{BotRow, NewBot};
-pub use checkpoints::{CheckpointRow, NewCheckpoint};
+pub use checkpoints::{CheckpointRow, CheckpointTurn, NewCheckpoint};
 pub use delegations::{DelegationRow, NewDelegation};
 pub use figures::SkillUse;
 pub use goals::{GoalRow, Verdict};
@@ -40,7 +40,7 @@ use crowbot_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 const TITLE_LENGTH: usize = 80;
 
 /// Streamed text waits at most this long in memory before it reaches the database.
@@ -634,6 +634,19 @@ ALTER TABLE goals ADD COLUMN failing_check INTEGER;
 ALTER TABLE goals ADD COLUMN check_failures INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// Operations (EP-010 of the parity PRD): the turns whose checkpoint
+/// records a prune removed, so that a request for one says why it finds
+/// none (US-029), and the instant until which a usage limit holds a
+/// routine (US-031).
+const SCHEMA_V22: &str = "
+CREATE TABLE checkpoint_pruned (
+    conversation_id INTEGER NOT NULL,
+    turn_event_id INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, turn_event_id)
+) WITHOUT ROWID;
+ALTER TABLE routines ADD COLUMN hold_until_ms INTEGER;
+";
+
 const UNFINISHED_TURNS: &str = "
 SELECT turn.conversation_id, turn.started
 FROM (
@@ -826,6 +839,9 @@ impl Store {
         }
         if version < 21 {
             transaction.execute_batch(SCHEMA_V21)?;
+        }
+        if version < 22 {
+            transaction.execute_batch(SCHEMA_V22)?;
         }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;

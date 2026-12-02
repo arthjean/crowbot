@@ -761,3 +761,138 @@ fn any_folder_a_turn_changes_comes_back_as_it_was() {
         assert_eq!(on_disk(Path::new(&bench.folder)), before, "seed {seed}");
     }
 }
+
+// US-029 of the parity PRD: a prune keeps the records of the newest turns.
+
+impl Bench {
+    /// A turn whose folder holds `content` in `a.txt` before and after it.
+    fn turn_with(&mut self, content: &[u8]) -> i64 {
+        self.write("a.txt", content);
+        let turn = self.before();
+        self.after(turn);
+        turn
+    }
+
+    fn turns(&self) -> Vec<Option<i64>> {
+        self.store
+            .with(|store| store.checkpoint_turns(&self.canonical()))
+            .unwrap()
+            .into_iter()
+            .map(|turn| turn.turn_event_id)
+            .collect()
+    }
+
+    fn canonical(&self) -> String {
+        folder_key(&self.folder)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[test]
+fn a_prune_keeps_the_newest_turns_and_sweeps_what_the_oldest_alone_named() {
+    let mut bench = Bench::new();
+    let turns: Vec<i64> = (0..21)
+        .map(|index| bench.turn_with(format!("v{index}").as_bytes()))
+        .collect();
+    assert_eq!(bench.objects(), 21);
+    let pruned = bench
+        .checkpoints
+        .prune(&bench.store, Retention::DEFAULT)
+        .unwrap();
+    assert_eq!(pruned, 1);
+    let kept = bench.turns();
+    assert_eq!(kept.len(), 20);
+    assert!(!kept.contains(&Some(turns[0])));
+    assert!(kept.contains(&Some(turns[1])));
+    // "v0" was named by the oldest turn alone.
+    assert_eq!(bench.objects(), 20);
+    let refused = bench.restore(turns[0], None, true).unwrap_err();
+    assert_eq!(refused.cause, RestoreRefusal::Pruned);
+    let message = bench
+        .checkpoints
+        .changes(&bench.store, bench.conversation_id, turns[0])
+        .unwrap_err();
+    assert!(message.contains("pruned"), "{message}");
+    assert!(
+        bench
+            .checkpoints
+            .changes(&bench.store, bench.conversation_id, turns[1])
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_prune_over_the_size_takes_the_oldest_turn_of_each_folder_and_never_the_newest() {
+    let mut bench = Bench::new();
+    let other = bench.scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other = other.to_string_lossy().into_owned();
+    let record_other = |bench: &mut Bench, content: &str| {
+        fs::write(Path::new(&other).join("b.txt"), content).unwrap();
+        let event = bench
+            .store
+            .with(|store| store.append(bench.conversation_id, &Event::user_text("go")))
+            .unwrap();
+        bench
+            .checkpoints
+            .record(
+                &bench.store,
+                &Moment {
+                    conversation_id: bench.conversation_id,
+                    bot_id: bench.bot_id,
+                    workspace: &other,
+                    turn_event_id: Some(event),
+                    event_id: Some(event),
+                    moment: CheckpointMoment::BeforeTurn,
+                },
+            )
+            .unwrap();
+    };
+    for index in 0..3 {
+        bench.turn_with(format!("a{index}").repeat(1000).as_bytes());
+        record_other(&mut bench, &format!("b{index}").repeat(1000));
+    }
+    // Six contents of 2,000 bytes: room for four, the two newest turns of
+    // each folder.
+    let keep = Retention {
+        turns: 20,
+        bytes: 4 * 2000,
+    };
+    let pruned = bench.checkpoints.prune(&bench.store, keep).unwrap();
+    assert_eq!(pruned, 2, "one round takes the oldest turn of each folder");
+    assert_eq!(bench.turns().len(), 2);
+
+    // A store that can never fit keeps the newest turn of each folder.
+    let keep = Retention {
+        turns: 20,
+        bytes: 0,
+    };
+    bench.checkpoints.prune(&bench.store, keep).unwrap();
+    assert_eq!(bench.turns().len(), 1);
+    assert_eq!(bench.objects(), 2);
+    let folders = bench
+        .store
+        .with(|store| store.checkpoint_folders())
+        .unwrap();
+    assert_eq!(folders.len(), 2);
+}
+
+#[test]
+fn a_folder_missing_on_disk_keeps_its_records() {
+    let mut bench = Bench::new();
+    for index in 0..3 {
+        bench.turn_with(format!("v{index}").as_bytes());
+    }
+    let canonical = bench.canonical();
+    fs::remove_dir_all(&bench.folder).unwrap();
+    let keep = Retention { turns: 1, bytes: 0 };
+    assert_eq!(bench.checkpoints.prune(&bench.store, keep).unwrap(), 0);
+    let turns = bench
+        .store
+        .with(|store| store.checkpoint_turns(&canonical))
+        .unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(bench.objects(), 3);
+}

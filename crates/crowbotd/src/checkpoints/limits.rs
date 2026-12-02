@@ -21,3 +21,12 @@ pub const RACY_MARGIN: Duration = Duration::from_secs(2);
 pub const HASH_THREADS: usize = 8;
 /// The bytes to read that make one more thread worth starting.
 pub const HASH_THREAD_BYTES: u64 = 8 << 20;
+/// The turns of a folder whose records a prune keeps: the newest ones
+/// (`max_snapshots`, `hermes-agent/hermes_cli/config_defaults.py:486-505`).
+pub const CHECKPOINT_TURNS: usize = 20;
+/// The most bytes the contents of every record may take together. Past it,
+/// a prune removes the oldest turn of each folder in turn, never the newest
+/// one of a folder (`max_total_size_mb`, the same lines).
+pub const CHECKPOINT_STORE_BYTES: u64 = 500 << 20;
+/// The time between two prunes; the first runs when the daemon starts.
+pub const CHECKPOINT_PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 3600);

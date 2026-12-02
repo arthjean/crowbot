@@ -74,6 +74,21 @@ impl Objects {
         (sha256_hex(&content) == sha256).then_some(content)
     }
 
+    /// The bytes every stored content takes together.
+    pub fn bytes(&self) -> u64 {
+        let Ok(folders) = std::fs::read_dir(&self.root) else {
+            return 0;
+        };
+        folders
+            .flatten()
+            .filter_map(|folder| std::fs::read_dir(folder.path()).ok())
+            .flat_map(|files| files.flatten())
+            .filter_map(|file| file.metadata().ok())
+            .filter(std::fs::Metadata::is_file)
+            .map(|meta| meta.len())
+            .sum()
+    }
+
     /// Removes every content whose hash is not in `kept`, and what a write
     /// that did not finish left. The count of files removed.
     pub fn sweep(&self, kept: &HashSet<String>) -> usize {

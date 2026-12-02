@@ -724,6 +724,8 @@ mod tests {
                 "DROP TABLE review_marks; DROP TABLE memory_proposals;
                  ALTER TABLE goals DROP COLUMN failing_check;
                  ALTER TABLE goals DROP COLUMN check_failures;
+                 DROP TABLE checkpoint_pruned;
+                 ALTER TABLE routines DROP COLUMN hold_until_ms;
                  PRAGMA user_version = 19;",
             )
             .unwrap();
