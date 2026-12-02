@@ -49,10 +49,10 @@
     {
       "id": "EP-006",
       "title": "A review reads the work and proposes what a person decides",
-      "status": "TODO",
+      "status": "BLOCKED",
       "priority": "P1",
       "stories_total": 6,
-      "stories_done": 0
+      "stories_done": 5
     },
     {
       "id": "EP-007",
@@ -274,74 +274,74 @@
       "id": "US-015",
       "title": "The daemon keeps the output of Codex's shell commands",
       "epic": "EP-006",
-      "status": "TODO",
+      "status": "BLOCKED",
       "priority": "P1",
       "blocked_by": [],
-      "started_at": null,
+      "started_at": "2026-12-01",
       "completed_at": null,
-      "reviewed_at": null
+      "reviewed_at": "2026-12-02"
     },
     {
       "id": "US-016",
       "title": "A review keeps a mark per conversation",
       "epic": "EP-006",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-017",
       "title": "A review reads tool inputs and outputs, under named instructions",
       "epic": "EP-006",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-015",
         "US-016"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-018",
       "title": "A review's corrections and retirements of memory wait for a person",
       "epic": "EP-006",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-019",
       "title": "A person resolves a proposal through the protocol",
       "epic": "EP-006",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-018"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-020",
       "title": "The client shows and resolves memory proposals",
       "epic": "EP-006",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-019"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-01",
+      "completed_at": "2026-12-01",
+      "reviewed_at": "2026-12-01"
     },
     {
       "id": "US-021",
