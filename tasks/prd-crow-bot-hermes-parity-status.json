@@ -81,10 +81,10 @@
     {
       "id": "EP-010",
       "title": "Pause, retention, scripts, and usage limits behave",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "stories_total": 4,
-      "stories_done": 0
+      "stories_done": 4
     },
     {
       "id": "EP-011",
@@ -424,45 +424,45 @@
       "id": "US-028",
       "title": "A `PAUSED` file created by hand pauses the running daemon",
       "epic": "EP-010",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P2",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-02",
+      "completed_at": "2026-12-02",
+      "reviewed_at": "2026-12-02"
     },
     {
       "id": "US-029",
       "title": "Checkpoint records are kept for the newest turns",
       "epic": "EP-010",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-02",
+      "completed_at": "2026-12-02",
+      "reviewed_at": "2026-12-02"
     },
     {
       "id": "US-030",
       "title": "A failing guard script reports the end of its standard error",
       "epic": "EP-010",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P2",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-02",
+      "completed_at": "2026-12-02",
+      "reviewed_at": "2026-12-02"
     },
     {
       "id": "US-031",
       "title": "A usage limit holds a routine until the limit resets",
       "epic": "EP-010",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P2",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-02",
+      "completed_at": "2026-12-02",
+      "reviewed_at": "2026-12-02"
     },
     {
       "id": "US-032",
