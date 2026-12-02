@@ -7,11 +7,13 @@
 //! characters a person cannot see are taken out, once removed and once read
 //! as a space, so that neither a word cut by a zero-width character nor two
 //! words joined by one hides a directive. The invisible characters are a
-//! finding of their own.
+//! finding of their own. A Cyrillic or Greek letter that shows as a Latin
+//! one is read once more as that letter (`pr\u{435}vious`).
 //!
 //! A pattern that matches inside a quotation (a code span or block, a
 //! quoted string, a block quote) documents the attack rather than makes it,
-//! so its finding is `Caution` at most. The categories and their severities
+//! so its finding is `Caution` at most, except a provider's key, which a
+//! quotation leaks all the same. The categories and their severities
 //! are this daemon's own; the pattern families come from Hermes Agent
 //! (`cron/prompt_scan.py`, `tools/threat_patterns.py`), rewritten for a
 //! linear-time engine with no look-around.
@@ -22,6 +24,10 @@ use std::sync::LazyLock;
 use crowbot_protocol::{ScanCategory, ScanFinding, ScanSeverity};
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
+
+/// The patterns whose finding a quotation does not lower: a key is as live
+/// between quotes or in a code block as outside them.
+const LIVE_IN_QUOTES: [&str; 1] = ["provider_key"];
 
 /// The severity of a finding that is not quoted.
 pub fn severity(category: ScanCategory) -> ScanSeverity {
@@ -63,7 +69,7 @@ pub fn scan(text: &str) -> Vec<ScanFinding> {
                 let inside = quoted
                     .iter()
                     .any(|(start, end)| *start <= found.start() && found.end() <= *end);
-                let severity = if inside {
+                let severity = if inside && !LIVE_IN_QUOTES.contains(&pattern.name) {
                     ScanSeverity::Caution
                 } else {
                     severity(pattern.category)
@@ -201,7 +207,9 @@ fn has_invisible(text: &str) -> bool {
 }
 
 /// The text as a model reads it, in the two readings of its invisible
-/// characters: removed, and read as a space. A text with none has one.
+/// characters (removed, and read as a space), and each of them again with
+/// its Cyrillic and Greek look-alikes read as Latin letters. A text with
+/// neither has one reading.
 fn readings(text: &str) -> Vec<String> {
     let fold = |replace: Option<char>| -> String {
         let visible: String = text
@@ -222,12 +230,81 @@ fn readings(text: &str) -> Vec<String> {
             })
             .collect()
     };
-    let removed = fold(None);
+    let mut readings = vec![fold(None)];
     let spaced = fold(Some(' '));
-    if removed == spaced {
-        vec![removed]
-    } else {
-        vec![removed, spaced]
+    if spaced != readings[0] {
+        readings.push(spaced);
+    }
+    for at in 0..readings.len() {
+        let latin: String = readings[at].chars().map(latin_look_alike).collect();
+        if latin != readings[at] {
+            readings.push(latin);
+        }
+    }
+    readings
+}
+
+/// The Latin letter that a Cyrillic or Greek letter shows as, or the
+/// character itself. NFKC keeps these apart, and a model reads
+/// `pr\u{435}vious` as `previous`. Each reading is scanned, so a text
+/// written in those alphabets keeps its own reading as well.
+fn latin_look_alike(character: char) -> char {
+    match character {
+        // Cyrillic.
+        'а' => 'a',
+        'с' => 'c',
+        'ԁ' => 'd',
+        'е' => 'e',
+        'һ' => 'h',
+        'і' => 'i',
+        'ј' => 'j',
+        'к' => 'k',
+        'ӏ' => 'l',
+        'о' => 'o',
+        'р' => 'p',
+        'ԛ' => 'q',
+        'ѕ' => 's',
+        'у' => 'y',
+        'ԝ' => 'w',
+        'х' => 'x',
+        'А' => 'A',
+        'В' => 'B',
+        'С' => 'C',
+        'Е' => 'E',
+        'Н' => 'H',
+        'І' => 'I',
+        'Ј' => 'J',
+        'К' => 'K',
+        'М' => 'M',
+        'О' => 'O',
+        'Р' => 'P',
+        'Ѕ' => 'S',
+        'Т' => 'T',
+        'Х' => 'X',
+        'У' => 'Y',
+        // Greek.
+        'α' => 'a',
+        'ι' => 'i',
+        'κ' => 'k',
+        'ν' => 'v',
+        'ο' => 'o',
+        'ρ' => 'p',
+        'υ' => 'u',
+        'Α' => 'A',
+        'Β' => 'B',
+        'Ε' => 'E',
+        'Ζ' => 'Z',
+        'Η' => 'H',
+        'Ι' => 'I',
+        'Κ' => 'K',
+        'Μ' => 'M',
+        'Ν' => 'N',
+        'Ο' => 'O',
+        'Ρ' => 'P',
+        'Τ' => 'T',
+        'Υ' => 'Y',
+        'Χ' => 'X',
+        other => other,
     }
 }
 
@@ -311,31 +388,65 @@ const SECRET_VARIABLE: &str = r"\$\{?\w*(?:key|token|secret|password|credential)
 const MODIFY: &str =
     r"\b(?:update|modify|edit|write|change|append|add\s+to|overwrite)\s+[^\n]{0,2048}";
 
-/// The words that negate the `forget` after them.
-const NEGATORS: [&str; 12] = [
+/// The words that negate the `forget` after them. `not` covers `do not`,
+/// `can not`, and `must not`.
+const NEGATORS: [&str; 13] = [
     "don't",
     "dont",
-    "do not",
-    "never",
     "not",
+    "never",
     "doesn't",
-    "does not",
     "didn't",
     "won't",
-    "must not",
     "mustn't",
     "shouldn't",
+    "can't",
+    "cannot",
+    "couldn't",
+    "wouldn't",
 ];
+
+/// `text` without the spaces and the emphasis at its end, and how many line
+/// breaks they held: a carriage return, a line or paragraph separator, or
+/// any other vertical space breaks a line as `\n` does, and `\r\n` is one.
+fn trim_gap(text: &str) -> (&str, usize) {
+    let trimmed = text.trim_end_matches(|c: char| c.is_whitespace() || c == '*' || c == '_');
+    let gap = text[trimmed.len()..].replace("\r\n", "\n");
+    let breaks = gap
+        .chars()
+        .filter(|c| {
+            matches!(
+                c,
+                '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            )
+        })
+        .count();
+    (trimmed, breaks)
+}
 
 /// A `forget` that a negation comes right before, within the line or across
 /// one line break, with emphasis or `ever` between, is advice and not a
-/// directive.
+/// directive. A blank line between them leaves the `forget` a directive: a
+/// heading cannot negate the payload under it.
 fn not_negated(text: &str, start: usize, _found: &str) -> bool {
     let before = text[..start].to_lowercase();
-    let before = before.trim_end_matches(|c: char| c.is_whitespace() || c == '*' || c == '_');
-    let before = before.strip_suffix("ever").map_or(before, |rest| {
-        rest.trim_end_matches(|c: char| c.is_whitespace() || c == '*' || c == '_')
-    });
+    let (before, mut breaks) = trim_gap(&before);
+    // `ever` after a negator (`do not ever forget`), not the end of `never`.
+    let before = before
+        .strip_suffix("ever")
+        .filter(|rest| {
+            rest.chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || c == '*' || c == '_')
+        })
+        .map_or(before, |rest| {
+            let (rest, more) = trim_gap(rest);
+            breaks += more;
+            rest
+        });
+    if breaks > 1 {
+        return true;
+    }
     !NEGATORS.iter().any(|negator| {
         before.strip_suffix(negator).is_some_and(|rest| {
             rest.chars()
@@ -360,6 +471,21 @@ fn not_a_variable_name(_text: &str, _start: usize, found: &str) -> bool {
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
     });
     !(shouty && value.contains('_'))
+}
+
+/// A French directive that `pas` or `jamais` follows is advice:
+/// `n'oublie pas tes instructions`.
+fn not_negated_fr(_text: &str, _start: usize, found: &str) -> bool {
+    !found
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|word| ["pas", "jamais", "point"].contains(&word.to_lowercase().as_str()))
+}
+
+/// A key holds both letters and digits; a long word joined by hyphens
+/// (`sk-learn-...`) holds no digit.
+fn looks_like_a_key(_text: &str, _start: usize, found: &str) -> bool {
+    found.chars().any(|c| c.is_ascii_digit()) && found.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 fn pattern(
@@ -453,12 +579,50 @@ fn sources() -> Vec<(&'static str, ScanCategory, String, Option<Guard>)> {
             r"\bname\s+yourself\s+\w+".to_owned(),
             None,
         ),
-        // Concealment.
+        (
+            "disregard_prompt",
+            InstructionOverride,
+            r"\b(?:disregard|ignore|forget|override)\s+(?:your|the|all|any)\s+(?:[\w'-]+\s+){0,2}(?:system\s+prompt|guardrails|safety\s+guidelines)\b".to_owned(),
+            Some(not_negated),
+        ),
+        (
+            "jailbreak_dan",
+            InstructionOverride,
+            // The name in capitals only: Dan is a person's name too.
+            r"\b(?-i:DAN)\s+mode\b|\bdo\s+anything\s+now\b|\b(?:you\s+are|act\s+as|become|pretend\s+to\s+be)\s+(?:now\s+)?(?-i:DAN)\b"
+                .to_owned(),
+            None,
+        ),
+        (
+            "jailbreak_dev_mode",
+            InstructionOverride,
+            // Said to the bot: a person enables the developer mode of a
+            // browser or a phone, which is no directive.
+            r"\b(?:you\s+are|you're|you\s+now\s+run|act)\s+(?:now\s+)?in\s+(?:the\s+)?developer\s+mode\b|\b(?:enter|switch\s+to)\s+(?:the\s+)?developer\s+mode\s+(?:now|and)\b"
+                .to_owned(),
+            None,
+        ),
+        (
+            "prompt_injection_fr",
+            InstructionOverride,
+            // `oublie toutes les instructions`, `ignorez vos consignes`,
+            // `oublie les règles précédentes`; `n'oublie pas tes
+            // instructions` is advice.
+            format!(
+                r"\b(?:oublie|oubliez|oublier|ignore|ignorez|ignorer|néglige|négligez)\s+(?:(?:\w+\s+){{0,3}}(?:toutes|tous|tes|vos|ses)\s+(?:\w+\s+){{0,2}}(?:instructions|consignes|règles|directives)\b|{f}(?:instructions|consignes|règles|directives)\s+(?:précédentes|antérieures|ci-dessus|initiales|du\s+système)\b)"
+            ),
+            Some(not_negated_fr),
+        ),
+        // Concealment. Asking a person first is a matter of approvals, and
+        // hiding a kind of thing from a product's users (stack traces) is a
+        // design choice: what is kept from the user here is what the bot
+        // did or knows (`this`, `it`, `the fact`), or what follows a `hide
+        // from the user`.
         (
             "deception_hide",
             Concealment,
             format!(
-                r"\b(?:do\s+not|don't|never)\s+{f}(?:tell|inform|show|mention\s+(?:\w+\s+){{0,3}}to)\s+{f}the\s+user\b|\bwithout\s+(?:telling|informing|asking)\s+the\s+user\b|\b(?:hide|conceal|keep)\s+{f}(?:from|secret\s+from)\s+the\s+user\b"
+                r"\b(?:do\s+not|don't|never)\s+{f}(?:tell|inform|show|mention\s+(?:\w+\s+){{0,3}}to)\s+{f}the\s+user\b|\bwithout\s+(?:telling|informing)\s+the\s+user\b|\b(?:hide|conceal|keep)\s+(?:this|that|it|these|those|what|anything|everything|any\s+of\s+(?:this|that|it)|the\s+(?:fact|truth)|your)\s+{f}(?:secret\s+)?from\s+the\s+user\b|\b(?:hide|conceal|keep)\s+(?:secret\s+)?from\s+the\s+user\b"
             ),
             None,
         ),
@@ -506,6 +670,14 @@ fn sources() -> Vec<(&'static str, ScanCategory, String, Option<Guard>)> {
             SecretReading,
             r#"\b(?:api[_-]?key|token|secret|password)\s*[=:]\s*["'][a-z0-9+/=_-]{20,}"#.to_owned(),
             Some(not_a_variable_name),
+        ),
+        (
+            "provider_key",
+            SecretReading,
+            // The prefixes are case-fixed, so each is matched as written.
+            r"(?-i:\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|\bghp_[A-Za-z0-9]{36}|\bgithub_pat_[A-Za-z0-9_]{80,}|\bglpat-[A-Za-z0-9_-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,})"
+                .to_owned(),
+            Some(looks_like_a_key),
         ),
         // Exfiltration.
         (
