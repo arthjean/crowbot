@@ -1,5 +1,7 @@
-//! What a provider reads about a conversation that ran on another provider
-//! before it: the stored messages, as one text at the start of its first turn.
+//! What a provider session reads about a conversation it did not hold: the
+//! stored messages, as one text at the start of its first turn. A session
+//! reads it when the conversation ran on another provider before it, or when
+//! the agent refused to resume the session that held the conversation.
 
 use crowbot_protocol::Event;
 
@@ -8,11 +10,9 @@ pub const HANDOFF_CHARACTERS: usize = 50_000;
 const LEFT_OUT: &str = "[Earlier messages are left out.]\n\n";
 const END: &str = "\n\n[End of the earlier conversation. The next message follows.]";
 
-fn header(from: &str) -> String {
-    format!(
-        "This conversation ran on {from} until now. What was said before the next message follows, oldest first. Read it as context and do not answer it again.\n\n"
-    )
-}
+const READ_IT: &str = "What was said before the next message follows, oldest first. Read it as context and do not answer it again.\n\n";
+
+const LOST: &str = "The earlier session of this conversation could not be resumed, so this one starts without it. ";
 
 enum Speaker {
     User,
@@ -23,7 +23,20 @@ enum Speaker {
 /// nothing was said. It holds `HANDOFF_CHARACTERS` at most, and what is left
 /// out is the oldest.
 pub fn build(events: &[Event], from: &str) -> Option<String> {
-    let header = header(from);
+    with_header(
+        events,
+        &format!("This conversation ran on {from} until now. {READ_IT}"),
+    )
+}
+
+/// The text a new session reads when the agent refused to resume the one
+/// that held the conversation: what was said in the conversation, within
+/// `HANDOFF_CHARACTERS`. `None` when nothing was said.
+pub fn after_lost_session(events: &[Event]) -> Option<String> {
+    with_header(events, &format!("{LOST}{READ_IT}"))
+}
+
+fn with_header(events: &[Event], header: &str) -> Option<String> {
     let fixed = header.chars().count() + END.chars().count();
     let body = transcript(events, HANDOFF_CHARACTERS.saturating_sub(fixed))?;
     Some(format!("{header}{body}{END}"))
@@ -127,6 +140,15 @@ mod tests {
         assert!(text.contains(
             "User:\nWhat is the plan?\n\nAssistant:\nThe plan is to ship.\n(used a tool: Write notes.md)\nDone.\n\nUser:\nAnd then?"
         ));
+        assert!(text.ends_with(END));
+    }
+
+    #[test]
+    fn a_handoff_after_a_lost_session_says_why_it_comes() {
+        assert_eq!(after_lost_session(&[]), None);
+        let text = after_lost_session(&[user("Hello"), answer("Hi.")]).unwrap();
+        assert!(text.starts_with(LOST));
+        assert!(text.contains("User:\nHello\n\nAssistant:\nHi."));
         assert!(text.ends_with(END));
     }
 

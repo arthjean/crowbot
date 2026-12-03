@@ -373,8 +373,9 @@ The phases: the skills projection; the rest of the plan (the tools'
 endpoint, the system prompt, the handoff); the runtime check (the program
 found and every file of the installed runtime hashed again); `prepare` (the
 provider home and config); the sandbox check (Codex on Linux); the agent's
-spawn until it answers `initialize`; `session/new` (or `session/resume`);
-the settings (mode, model, reasoning level); and the first prompt until the
+spawn until it answers `initialize`; `session/new` (or `session/resume`,
+and a resume the agent refused shows as `refused session/resume` before the
+`session/new` that replaces it, on a line marked `new`); the settings (mode, model, reasoning level); and the first prompt until the
 first agent event.
 
 The ignored test `session_start::real_session_start_phases` of

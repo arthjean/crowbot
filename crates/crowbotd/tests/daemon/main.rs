@@ -16,6 +16,7 @@ mod goals;
 mod guard;
 mod hosts;
 mod learning;
+mod lost_sessions;
 mod memory;
 mod prompt;
 mod providers;

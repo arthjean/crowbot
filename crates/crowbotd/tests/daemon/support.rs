@@ -198,6 +198,7 @@ fn daemon_command(dir: &Path, endpoint: &Endpoint, agent: Agent) -> Command {
                 "FAKE_AGENT_CORRECTION": dir.join("correction"),
                 "FAKE_AGENT_VERIFY": dir.join("verify"),
                 "FAKE_AGENT_BUDGET": dir.join("budget"),
+                "FAKE_AGENT_RESUME": dir.join("resume"),
             });
             match agent {
                 Agent::Scripted {

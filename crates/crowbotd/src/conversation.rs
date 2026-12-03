@@ -28,7 +28,8 @@ use crate::handoff::{self, HANDOFF_CHARACTERS};
 use crate::mcp::{SessionEndpoint, ToolSignal};
 use crate::prompt::{Audience, Sections};
 use crate::provider::acp::{
-    self, AgentEvent, ApprovalAnswer, SessionCommand, SessionConfig, SessionFailure,
+    self, AgentEvent, ApprovalAnswer, LostSessionHandoff, SessionCommand, SessionConfig,
+    SessionFailure,
 };
 use crate::provider::start_clock::{Phase, StartClock};
 use crate::routines::RUN_RETRY_DELAYS;
@@ -1998,12 +1999,21 @@ impl Actor {
             _ => sections,
         };
         self.recorder.save().map_err(|error| error.to_string())?;
+        // What the conversation said before the message the session gets
+        // first: the message is stored already, unless the session opens
+        // ahead of it.
+        let history_end = self
+            .store
+            .with(|store| store.history_end(self.id, !warm))
+            .map_err(|error| error.to_string())?;
         let handoff = match &moved_from {
             Some(from) => {
                 let seen = resumed.as_ref().map_or(0, |session| session.last_event_id);
                 let events = self
                     .store
-                    .with(|store| store.handoff_events(self.id, seen, HANDOFF_CHARACTERS))
+                    .with(|store| {
+                        store.handoff_events(self.id, seen, history_end, HANDOFF_CHARACTERS)
+                    })
                     .map_err(|error| error.to_string())?;
                 handoff::build(&events, &self.daemon.provider_name(from))
             }
@@ -2017,7 +2027,27 @@ impl Actor {
             })
             .into_iter()
             .collect();
-        let resume = resumed.map(|session| session.session_id);
+        // A session the agent refuses to resume is replaced by a new one,
+        // which reads the whole conversation: read only then.
+        let resume = resumed.map(|session| {
+            let store = self.store.clone();
+            let id = self.id;
+            let handoff: LostSessionHandoff = Box::new(move || {
+                let events = store.with(|store| {
+                    store.handoff_events(id, 0, history_end, HANDOFF_CHARACTERS)
+                });
+                match events {
+                    Ok(events) => handoff::after_lost_session(&events),
+                    Err(error) => {
+                        eprintln!(
+                            "[crowbotd] conversation {id}: the handoff of a lost session could not be read: {error}"
+                        );
+                        None
+                    }
+                }
+            });
+            (session.session_id, handoff)
+        });
         let settings = bot.clone();
 
         let mcp = endpoint.as_ref().map(SessionEndpoint::command);

@@ -168,6 +168,11 @@
 //! to a number of milliseconds, it waits that long before it answers each
 //! `session/new`.
 //!
+//! When `FAKE_AGENT_RESUME` names a file, its text decides each
+//! `session/resume`: `refuse` answers it with an error, as an agent that lost
+//! the session; `refuse-all` also refuses each `session/new`; `crash` exits
+//! during the resume. With no such file, a resume opens the session named.
+//!
 //! When `FAKE_AGENT_AUTH` names a file, the agent reports a sign-in: it is
 //! signed in when the file holds `authenticated`, and signed out otherwise;
 //! when it holds `refuse-sessions`, it also refuses every session. It
@@ -200,6 +205,7 @@ const NO_MODELS: &str = "FAKE_AGENT_NO_MODELS";
 const NO_CLOSE: &str = "FAKE_AGENT_NO_CLOSE";
 const SESSION_OPTIONS: &str = "FAKE_AGENT_SESSION_OPTIONS";
 const SLOW_NEW: &str = "FAKE_AGENT_SLOW_NEW";
+const RESUME: &str = "FAKE_AGENT_RESUME";
 const REVIEW: &str = "FAKE_AGENT_REVIEW";
 /// How the daemon opens the prompt of a review (`review.rs`).
 const REVIEW_OPENING: &str = "You are reviewing your recent work for Crow Bot.";
@@ -1912,6 +1918,23 @@ impl Agent {
                 journal(method);
                 if let Some(data) = self.refuses_session() {
                     return self.error(&id, -32000, "Authentication required", data);
+                }
+                let resume = std::env::var_os(RESUME)
+                    .and_then(|file| std::fs::read_to_string(file).ok())
+                    .unwrap_or_default();
+                match (method, resume.trim()) {
+                    ("session/resume", "crash") => std::process::exit(3),
+                    ("session/resume", "refuse" | "refuse-all") => {
+                        let message = format!(
+                            "Resource not found: no session {}",
+                            params["sessionId"].as_str().unwrap_or_default()
+                        );
+                        return self.error(&id, -32002, &message, Value::Null);
+                    }
+                    ("session/new", "refuse-all") => {
+                        return self.error(&id, -32603, "no room for a new session", Value::Null);
+                    }
+                    _ => {}
                 }
                 let session = if method == "session/resume" {
                     params["sessionId"].as_str().unwrap_or_default().to_owned()

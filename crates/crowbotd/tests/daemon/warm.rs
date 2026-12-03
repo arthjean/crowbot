@@ -50,7 +50,7 @@ fn until_opened(daemon: &Daemon, from: usize) -> String {
 }
 
 /// Signs the scripted agent in and waits for the daemon's check of it.
-async fn signed_in(daemon: &Daemon, client: &mut Client) {
+pub async fn signed_in(daemon: &Daemon, client: &mut Client) {
     std::fs::write(daemon.auth_file(""), "authenticated").unwrap();
     check(client, ProviderState::Ready).await;
 }

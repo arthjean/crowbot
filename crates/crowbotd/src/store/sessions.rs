@@ -163,24 +163,44 @@ impl Store {
         Ok(())
     }
 
-    /// What was said after the event `after` and before the last message of
-    /// the user, oldest first. The most recent events are kept, up to the
-    /// one that brings their text past `characters`.
+    /// Where what a conversation said before its next message ends: at its
+    /// last message of the user when that message is the one being sent
+    /// (`sent`), and past its last event otherwise.
+    pub fn history_end(&self, conversation_id: i64, sent: bool) -> Result<i64, StoreError> {
+        let end = if sent {
+            self.connection.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM events
+                 WHERE conversation_id = ?1 AND kind = 'user_text'",
+                params![conversation_id],
+                |row| row.get(0),
+            )?
+        } else {
+            self.connection.query_row(
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM events WHERE conversation_id = ?1",
+                params![conversation_id],
+                |row| row.get(0),
+            )?
+        };
+        Ok(end)
+    }
+
+    /// What was said after the event `after` and before the event `before`
+    /// (`history_end`), oldest first. The most recent events are kept, up to
+    /// the one that brings their text past `characters`.
     pub fn handoff_events(
         &self,
         conversation_id: i64,
         after: i64,
+        before: i64,
         characters: usize,
     ) -> Result<Vec<Event>, StoreError> {
         let mut statement = self.connection.prepare(
             "SELECT payload FROM events
-             WHERE conversation_id = ?1 AND id > ?2
-                AND id < COALESCE((SELECT MAX(id) FROM events
-                    WHERE conversation_id = ?1 AND kind = 'user_text'), 0)
+             WHERE conversation_id = ?1 AND id > ?2 AND id < ?3
                 AND kind IN ('user_text', 'message_text', 'tool_call_started')
              ORDER BY id DESC",
         )?;
-        let mut rows = statement.query(params![conversation_id, after])?;
+        let mut rows = statement.query(params![conversation_id, after, before])?;
         let mut events = Vec::new();
         let mut kept = 0;
         while kept < characters
@@ -391,9 +411,10 @@ mod tests {
         said(Event::MessageText("second answer".to_owned()));
         said(Event::user_text("the message being sent".to_owned()));
 
+        let before = store.history_end(id, true).unwrap();
         let texts = |after: i64, characters: usize| {
             store
-                .handoff_events(id, after, characters)
+                .handoff_events(id, after, before, characters)
                 .unwrap()
                 .into_iter()
                 .map(|event| match event {
@@ -414,6 +435,15 @@ mod tests {
         assert_eq!(texts(answered, 1000), ["second question", "second answer"]);
         assert_eq!(texts(0, 5), ["second answer"]);
         assert_eq!(texts(0, 14), ["second question", "second answer"]);
+
+        // Before a message is sent, the history holds every message.
+        let all = store.history_end(id, false).unwrap();
+        let held = store.handoff_events(id, 0, all, 1000).unwrap();
+        assert_eq!(held.len(), 5);
+        assert!(matches!(
+            held.last(),
+            Some(Event::UserText(UserMessage { text, .. })) if text == "the message being sent"
+        ));
     }
 
     #[test]

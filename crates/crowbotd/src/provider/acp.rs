@@ -572,9 +572,15 @@ pub struct Offer {
     pub new_session: bool,
 }
 
+/// The handoff of a conversation's stored events, read only when the agent
+/// refuses to resume the conversation's session and a new one replaces it.
+pub type LostSessionHandoff = Box<dyn FnOnce() -> Option<String> + Send>;
+
 pub struct SessionConfig {
     pub cwd: PathBuf,
-    pub resume: Option<String>,
+    /// The provider session to resume, and the handoff its replacement reads
+    /// when the agent refuses it.
+    pub resume: Option<(String, LostSessionHandoff)>,
     /// The bot's instructions and the sections the daemon adds to them
     /// (`prompt.rs`). They reach the agent as the system prompt of the
     /// session, or at the start of its first prompt when the agent takes no
@@ -962,11 +968,115 @@ fn close_session(live: &Live, id: SessionId) {
 /// The failure of a request to the agent: when the agent's process ended
 /// meanwhile, the failure says so.
 async fn request_failed(live: &Live, error: Error) -> SessionFailure {
-    let ended = tokio::time::timeout(host::ENDED_PATIENCE, live.ended());
-    if ended.await.is_ok() {
+    if ended_within(live).await {
         host::agent_ended(live.profile.name)
     } else {
         SessionFailure::from(error)
+    }
+}
+
+/// Whether the agent's process ends within `ENDED_PATIENCE`: a request that
+/// failed because the process ended fails a little before the host sees the
+/// end.
+async fn ended_within(live: &Live) -> bool {
+    tokio::time::timeout(host::ENDED_PATIENCE, live.ended())
+        .await
+        .is_ok()
+}
+
+type Opened = (
+    OpenSession,
+    Option<SessionModeState>,
+    Option<Vec<SessionConfigOption>>,
+);
+
+/// Why a session did not open.
+enum OpenFailure {
+    /// The agent answered the request with an error, or the request failed.
+    Refused(Error),
+    /// The agent does not advertise `session/resume`.
+    CannotResume,
+    /// The agent's process ended before it answered.
+    Ended,
+}
+
+impl std::fmt::Display for OpenFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(error) => write!(formatter, "{error}"),
+            Self::CannotResume => formatter.write_str("it cannot resume a session"),
+            Self::Ended => formatter.write_str("its process ended"),
+        }
+    }
+}
+
+/// What a request that opens a session of the host carries.
+struct Opening<'a> {
+    live: &'a Arc<Live>,
+    route: &'a Arc<Route>,
+    cwd: PathBuf,
+    system_prompt: Option<SystemPrompt>,
+    mcp_servers: Vec<McpServer>,
+    initial: Vec<InitialSessionConfigOption>,
+}
+
+impl Opening<'_> {
+    /// Resumes the provider session `id` in the host.
+    async fn resume(&self, id: &str) -> Result<Opened, OpenFailure> {
+        if self.live.capabilities.resume.is_none() {
+            return Err(OpenFailure::CannotResume);
+        }
+        // The updates of a resumed session may come before its answer; a
+        // session stopped while the agent resumes it is closed there.
+        let mut open = OpenSession::hold(self.live, SessionId::new(id.to_owned()), self.route);
+        let mut request = ResumeSessionRequest::new(open.id.clone(), self.cwd.clone());
+        request.meta.clone_from(&self.live.profile.session_meta);
+        request.system_prompt.clone_from(&self.system_prompt);
+        request.mcp_servers.clone_from(&self.mcp_servers);
+        request.config_options.clone_from(&self.initial);
+        match self
+            .live
+            .connection
+            .send_request(request)
+            .block_task()
+            .await
+        {
+            Ok(resumed) => Ok((open, resumed.modes, resumed.config_options)),
+            Err(error) => {
+                // A session the agent refused is not its to close.
+                open.close = false;
+                Err(OpenFailure::Refused(error))
+            }
+        }
+    }
+
+    /// Opens a new session in the host.
+    async fn create(&self) -> Result<Opened, OpenFailure> {
+        let mut request = NewSessionRequest::new(self.cwd.clone());
+        request.meta.clone_from(&self.live.profile.session_meta);
+        request.system_prompt.clone_from(&self.system_prompt);
+        request.mcp_servers.clone_from(&self.mcp_servers);
+        request.config_options.clone_from(&self.initial);
+        // The request runs on a task of its own, so that a session the agent
+        // opens after this one stopped is closed, not left behind.
+        let (answer, created) = oneshot::channel();
+        let requester = self.live.connection.clone();
+        let orphans = self.live.clone();
+        tokio::spawn(async move {
+            let result = requester.send_request(request).block_task().await;
+            if let Err(Ok(created)) = answer.send(result) {
+                close_session(&orphans, created.session_id);
+            }
+        });
+        match created.await {
+            Ok(Ok(created)) => Ok((
+                OpenSession::hold(self.live, created.session_id, self.route),
+                created.modes,
+                created.config_options,
+            )),
+            Ok(Err(error)) => Err(OpenFailure::Refused(error)),
+            Err(_) => Err(OpenFailure::Ended),
+        }
     }
 }
 
@@ -1026,10 +1136,9 @@ pub async fn run_session(
     // An agent that takes no system prompt reads the instructions once, at
     // the start of the first prompt of a new session.
     let mut preface = (system_prompt.is_none() && resume.is_none() && !instructions.is_empty())
-        .then_some(instructions);
+        .then_some(instructions.clone());
 
     clock.enter(Phase::Open);
-    let new_session = resume.is_none();
     let wanted = [
         (model, SessionConfigOptionCategory::Model),
         (effort, SessionConfigOptionCategory::ThoughtLevel),
@@ -1038,61 +1147,54 @@ pub async fn run_session(
         Some((initial, defaults)) => (initial, Some(defaults)),
         None => (Vec::new(), None),
     };
-    let opened = match resume {
-        Some(provider_session_id) => {
-            if capabilities.resume.is_none() {
-                return Err(SessionFailure::from(failure(
-                    "the agent cannot resume a session",
-                )));
+    let system_prompt_missing = system_prompt.is_none();
+    let opening = Opening {
+        live: &live,
+        route: &route,
+        cwd,
+        system_prompt,
+        mcp_servers,
+        initial,
+    };
+    // The handoff a session that replaces a refused one reads with its
+    // first prompt, in place of the handoff of a provider change, which it
+    // holds.
+    let mut lost_handoff = None;
+    let (opened, new_session) = match resume {
+        None => (opening.create().await, true),
+        Some((provider_session_id, handoff)) => match opening.resume(&provider_session_id).await {
+            Err(OpenFailure::Refused(_)) if ended_within(&live).await => {
+                // An agent whose process ended did not refuse the session:
+                // the turn fails as the agent's end, and the next message
+                // resumes the session on a new host.
+                return Err(host::agent_ended(agent.name));
             }
-            // The updates of a resumed session may come before its answer;
-            // a session stopped while the agent resumes it is closed there.
-            let mut open = OpenSession::hold(&live, SessionId::new(provider_session_id), &route);
-            let mut request = ResumeSessionRequest::new(open.id.clone(), cwd);
-            request.meta.clone_from(&agent.session_meta);
-            request.system_prompt = system_prompt;
-            request.mcp_servers = mcp_servers;
-            request.config_options = initial;
-            match connection.send_request(request).block_task().await {
-                Ok(resumed) => Ok((open, resumed.modes, resumed.config_options)),
-                Err(error) => {
-                    // A session the agent refused is not its to close.
-                    open.close = false;
-                    Err(error)
+            Err(refusal @ (OpenFailure::Refused(_) | OpenFailure::CannotResume)) => {
+                // A session the agent will not resume is replaced, once, by
+                // a new one that reads what the conversation said.
+                eprintln!(
+                    "[crowbotd] {} did not resume the session {provider_session_id} ({refusal}): a new session replaces it",
+                    agent.name,
+                );
+                clock.replaced();
+                lost_handoff = handoff();
+                if system_prompt_missing && !instructions.is_empty() {
+                    preface = Some(instructions);
                 }
+                (opening.create().await, true)
             }
-        }
-        None => {
-            let mut request = NewSessionRequest::new(cwd);
-            request.meta.clone_from(&agent.session_meta);
-            request.system_prompt = system_prompt;
-            request.mcp_servers = mcp_servers;
-            request.config_options = initial;
-            // The request runs on a task of its own, so that a session the
-            // agent opens after this one stopped is closed, not left behind.
-            let (answer, created) = oneshot::channel();
-            let requester = connection.clone();
-            let orphans = live.clone();
-            tokio::spawn(async move {
-                let result = requester.send_request(request).block_task().await;
-                if let Err(Ok(created)) = answer.send(result) {
-                    close_session(&orphans, created.session_id);
-                }
-            });
-            match created.await {
-                Ok(Ok(created)) => Ok((
-                    OpenSession::hold(&live, created.session_id, &route),
-                    created.modes,
-                    created.config_options,
-                )),
-                Ok(Err(error)) => Err(error),
-                Err(_) => return Err(host::agent_ended(agent.name)),
-            }
-        }
+            opened => (opened, false),
+        },
     };
     let (open, modes, config_options) = match opened {
         Ok(opened) => opened,
-        Err(error) => return Err(request_failed(&live, error).await),
+        Err(OpenFailure::Refused(error)) => return Err(request_failed(&live, error).await),
+        Err(OpenFailure::Ended) => return Err(host::agent_ended(agent.name)),
+        Err(OpenFailure::CannotResume) => {
+            return Err(SessionFailure::from(failure(
+                "the agent cannot resume a session",
+            )));
+        }
     };
     let session_id = open.id.clone();
 
@@ -1183,6 +1285,7 @@ pub async fn run_session(
         if let (Some(mode), Ok(left)) = (guarded_mode, mode_left.try_recv()) {
             return Err(left_mode_error(agent.name, mode, &left).into());
         }
+        let handoff = lost_handoff.take().or(handoff);
         let content = preface
             .take()
             .into_iter()

@@ -27,6 +27,9 @@ pub enum Phase {
     Initialize,
     /// `session/new` or `session/resume`, until it answers.
     Open,
+    /// A `session/resume` the agent refused, before a new session replaces
+    /// it (`Open` then times the `session/new`).
+    Refused,
     /// The session mode, the model, and the reasoning level set.
     Settings,
     /// The first prompt sent, until the first agent event.
@@ -44,6 +47,7 @@ impl Phase {
             Self::Initialize => "spawn to initialize",
             Self::Open if resumed => "session/resume",
             Self::Open => "session/new",
+            Self::Refused => "refused session/resume",
             Self::Settings => "settings",
             Self::FirstEvent => "prompt to first event",
         }
@@ -220,6 +224,21 @@ impl StartClock {
         });
     }
 
+    /// The agent refused the session's resume: the time spent so far in
+    /// `Open` is the refused resume's, and the start goes on as a new
+    /// session's.
+    pub fn replaced(&self) {
+        self.with(|state| {
+            if state.finished || state.phase != Phase::Open {
+                return;
+            }
+            state.phase = Phase::Refused;
+            state.close_phase(Instant::now());
+            state.phase = Phase::Open;
+            state.resumed = false;
+        });
+    }
+
     /// The start failed in its current phase.
     pub fn fail(&self) {
         self.with(|state| state.end("failed"));
@@ -263,5 +282,21 @@ mod tests {
     #[test]
     fn a_resumed_session_names_its_resume() {
         assert_eq!(Phase::Open.label(true), "session/resume");
+    }
+
+    #[test]
+    fn a_refused_resume_is_timed_apart_from_the_new_session_that_replaces_it() {
+        let clock = StartClock::begin("grok", 7, true);
+        clock.enter(Phase::Open);
+        clock.replaced();
+        clock.enter(Phase::Settings);
+        let (head, phases) = clock.with(|state| (state.head(), state.phases()));
+        assert!(head.ends_with("(grok, new)"), "{head}");
+        assert!(phases.contains("refused session/resume "), "{phases}");
+        assert!(phases.contains(", session/new "), "{phases}");
+        // Outside the open phase, nothing changes.
+        let clock = StartClock::begin("grok", 7, true);
+        clock.replaced();
+        assert!(clock.with(|state| state.resumed));
     }
 }
