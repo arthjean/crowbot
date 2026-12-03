@@ -9,10 +9,10 @@
     {
       "id": "EP-001",
       "title": "The Codex app-server contract is known",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "stories_total": 2,
-      "stories_done": 0
+      "stories_done": 2
     },
     {
       "id": "EP-002",
@@ -52,25 +52,25 @@
       "id": "US-001",
       "title": "Probe the app-server contract without a prompt",
       "epic": "EP-001",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-03",
+      "completed_at": "2026-12-03",
+      "reviewed_at": "2026-12-03"
     },
     {
       "id": "US-002",
       "title": "Probe what needs a prompt",
       "epic": "EP-001",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [
         "US-001"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-03",
+      "completed_at": "2026-12-03",
+      "reviewed_at": "2026-12-03"
     },
     {
       "id": "US-003",
