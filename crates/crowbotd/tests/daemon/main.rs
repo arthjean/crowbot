@@ -7,6 +7,7 @@ mod approvals;
 mod bots;
 mod checkpoints;
 mod claude;
+mod codex_contract;
 mod conversation;
 mod delegation;
 mod endpoint;

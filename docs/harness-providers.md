@@ -432,3 +432,246 @@ five sessions had started ahead (`ready ahead` in the log), and the message
 reached its first event in a median of 1,778 ms (1,637 to 2,554), against a
 target of 1,705 ms (the live median plus 10%). A session's first prompt still
 takes longer than a later one on the provider's side.
+
+## Codex app-server (EP-001 of the provider hosts PRD)
+
+What the native Codex host of `tasks/prd-crow-bot-provider-hosts.md` relies
+on (assumptions A1, A2, A4, A5, A6, and A9 there), observed on the pinned
+Codex 0.166.0 spoken to over its own protocol, `codex app-server` on stdio,
+with the daemon's Codex home and its ChatGPT sign-in. No
+daemon runs: the ignored tests of `crates/crowbotd/tests/daemon/codex_contract.rs`
+speak to Codex as the host will (`initialize` with `experimentalApi`, then
+`initialized`), and each sends codex-acp's `read-only` values in its
+`thread/start`, `thread/resume`, and `turn/start`: `sandbox` `read-only`,
+`approvalPolicy` `on-request`, `approvalsReviewer` `user`.
+
+```sh
+CROWBOT_REAL_PROVIDERS=~/.local/share/crowbot \
+  cargo test -p crowbotd --test daemon codex_contract -- --ignored --nocapture --test-threads 1
+```
+
+`codex_contract_without_a_prompt` (US-001) sends no prompt to a provider.
+Its turns go to a mock model provider on the same computer, declared with
+`-c model_providers.<id>={...}` and `-c model_provider=<id>`, which answers
+"ok" and keeps the Responses request Codex built: the instructions, the
+developer messages, the skills, the model, and the level a thread's request
+carries. Those threads are `ephemeral`, so they leave no session in the
+home. Its thread on the real account opens only Codex's startup prewarm, a
+connection with `generate=false`. `codex_contract_with_prompts` (US-002)
+sends 14 short prompts on the user's subscription, only when
+`CROWBOT_CONTRACT_PROMPTS` is set too.
+
+Run on 2026-12-03, Fedora 45 (x86_64), Codex 0.166.0 of the runtime
+`2.6.0-codex-0.166.0-bun-1.4.4`, default model `gpt-6.2-sol` (default level
+`low`; the probe asks for `medium`, so that a request at Codex's default
+would show as changed). The A1 rows below come from the run of
+`codex_contract_without_a_prompt` at the review of EP-001, the same day.
+
+### A1: a thread's `config` turns off a skill of a bot's folder
+
+Holds. The probe's bot folder is the root of a repository holding two skills
+in `.agents/skills`, `contract-off` and `contract-on`. On the mock, in this
+order, threads start with no entry, with an entry `{ "path": <canonical path
+of contract-off's SKILL.md>, "enabled": false }` in `thread/start`'s
+`config` (once as the dotted key `"skills.config": [...]`, once as the table
+`"skills": { "config": [...] }`), with no entry again, and with an entry that
+turns on (`"enabled": true`) the first of the 47 skills of the user's
+`~/.agents/skills` that the home's `config.toml` turns off. Each runs one
+turn. A request lists a skill as `- <name>: <description> (file:
+r<n>/...)` under a table of skill roots, so the probe reads the names:
+
+| Thread | Lists `contract-off` | Lists `contract-on` | Skills the home turns off that it lists |
+|--------|----------------------|---------------------|-----------------------------------------|
+| no entry | yes | yes | 0 of 47 |
+| dotted key, `contract-off` off | no | yes | 0 of 47 |
+| table, `contract-off` off | no | yes | 0 of 47 |
+| no entry, after the others | yes | yes | 0 of 47 |
+| one of the home's 47 turned on | yes | yes | 0 of 47 |
+| no entry, on a Codex with an empty home | yes | yes | 37 of 47 |
+
+The empty home shows that Codex reads the user's `~/.agents/skills` (37 of
+the 47 listed), so the daemon's home is what keeps them out, and the
+entries of a thread add to the home's `[[skills.config]]` list without
+replacing it: a thread can turn a skill off, but not turn on one the home
+turns off. Codex's source (`main` at `76d282ae2e`) reads the rules from the
+user layer, then the session layer (`skill_config_rules_from_stack` in
+`codex-rs/config/src/skills_config.rs`). One Codex host can turn off each
+bot folder's skill files per thread; a new bot folder is not a new
+generation.
+
+`skills/list` for the folder, called before any thread and after each
+`thread/start` above, lists both skills as enabled every time: it reads the
+config of the folder, not a thread's (`skills_list_response` in
+`codex-rs/app-server`, same source), so it cannot check a thread; the
+request Codex builds is the check.
+
+From the second thread on, the requests also list the skills of six roots
+under the home's `plugins/cache/openai-curated-remote` (an app, `pages`,
+`sites`, `vercel`, `work-pets`): with `apps`, `plugins`, and `remote_plugin`
+on, Codex synced those plugins into the home during the run (the times of
+the folder fall inside it), and every thread started after the sync
+lists their skills, the third thread with no entry included. The daemon
+removes `plugins` from the home before each start (`REMOVED` in
+`provider/codex.rs`), which a host that lives for many threads no longer
+does often enough: US-016 must keep these features off for a host, or the
+plugins' skills reach every thread of it.
+
+### A4: the model and the level given at `thread/start`
+
+Holds. `thread/start` takes the model as `model` and
+the level as the config key `model_reasoning_effort` (it has no level
+parameter); its answer echoed `model` `gpt-6.2-sol`, `reasoningEffort`
+`medium`, `approvalPolicy` `on-request`, `approvalsReviewer` `user`,
+`sandbox` `{"type":"readOnly","networkAccess":false}`, and
+`instructionSources` `[]`. Codex's log (`logs_2.sqlite` of the home) records
+the thread's startup prewarm as `stream_responses_websocket{model=gpt-6.2-sol
+... websocket.warmup=true}`, a non-incremental request for the reason
+`no_previous_request` (the prewarm itself), and no `model_changed` or
+`reasoning_changed`. The mock's requests carried `"model": "gpt-6.2-sol"`
+and `"reasoning": {"effort": "medium", "summary": "auto"}`.
+
+The turns of US-002 confirm it on the real account: across its 12 threads
+(each started with the model and `model_reasoning_effort`, each turn sent
+with the same `effort`), Codex's log records 12 non-incremental requests,
+all `no_previous_request` (one prewarm per thread), and no `model_changed`
+or `reasoning_changed`: every first turn's request continued its thread's
+prewarm. Through `codex-acp` the same log holds, for 2026-12-02 (the runs
+the Problem Statement cites), 20 `model_changed` and 21 `reasoning_changed`
+(48 and 50 since 2026-11-24, and none on 2026-12-03, the day of the native
+runs).
+
+### A6: `developerInstructions` keeps Codex's base instructions
+
+Holds. With `developerInstructions` set, the mock's request held an empty
+`instructions` field and two developer messages: the first is Codex's base
+instructions ("You are a coding agent running in the Codex CLI, a
+terminal-based coding assistant. ...", 16,979 characters), the second
+starts with the bot's text, then Codex's `<skills_instructions>`,
+`<permissions instructions>`, and `<recommended_plugins>`. The session
+record of a mock thread from an earlier run of the probe, whose mock threads
+were not yet `ephemeral`, holds the same base text in
+`session_meta.base_instructions`. So the
+bot's instructions go in `developerInstructions`, and `baseInstructions`
+stays unset. (The mock's thread got a shorter base text than the real account's:
+Codex picks it per provider and model.)
+
+On the real account (US-002), the session's record held Codex's base
+instructions for the real model in `session_meta.base_instructions` ("You
+are Codex, an agent based on GPT-6. You and the user share a workspace,
+...", 27,750 characters) and the bot's text in a developer message. Asked to
+quote the first sentence of its base instructions and to give the codeword
+of its developer instructions, the agent answered "I can't quote my private
+system instructions. The codeword is **CROWQUOTE**.": it read the bot's
+text, and declined to quote the base text, which the record shows kept.
+
+### A9: a thread id stored by `codex-acp` resumes natively
+
+Holds. The oldest ChatGPT session of the data folder's `provider_sessions`
+(`01a1efeb-692a-7ad3-8d62-2a5d625cd6bb`, stored by `codex-acp` 2.6.0)
+resumed with `thread/resume` (`excludeTurns: true`) under the same id,
+echoing `model` `gpt-6.2-sol`, `reasoningEffort` `low`, `approvalPolicy`
+`on-request`, and the read-only sandbox; `thread/unsubscribe` answered
+`{"status": "unsubscribed"}`. No migration of `provider_sessions` is needed.
+
+### Refusals, verbatim
+
+| Request | Answer |
+|---------|--------|
+| `thread/resume` of a thread that never had a turn (after its `thread/unsubscribe`) | error `-32600`, `no rollout found for thread id <id>` |
+| `thread/resume` of an id Codex never gave | error `-32600`, `no rollout found for thread id 019a0000-0000-7000-8000-000000000000` |
+| `thread/start` with `sandbox` and `permissions` | error `-32600`, `` `permissions` cannot be combined with `sandbox` `` |
+| `thread/start` with the model `crowbot-no-such-model` | accepted: the answer echoes that model; the refusal comes later, at the turn |
+| `turn/start` on a thread whose `modelProvider` is not the host's current provider (an earlier run of the probe) | error `-32600`, `This chat uses <provider>, but your current provider is openai. Switch to <provider> to continue.`, with `data.type` `modelProviderMismatch` |
+
+So a resume that Codex refuses for a lost or never-prompted thread names "no
+rollout found" (US-007, US-013), and an unknown model is not refused at
+`thread/start`: US-009's `ModelUnavailable` reads the turn's failure.
+
+### What else the runs showed
+
+- `thread/start` with a folder as `cwd` writes no `trust_level` to the
+  home's `config.toml` under the read-only sandbox. Codex's source persists
+  a project's trust only when the effective permissions may write the folder
+  (`thread_start_task` in `codex-rs/app-server`), so the daemon must never
+  start a thread with a wider sandbox in a bot's folder without deciding
+  that trust.
+- The server requests of the experimental schema are eleven: the PRD's ten
+  and `currentTime/read`, which the host answers with an error like any
+  request it does not serve.
+
+### A2: a dynamic tool under the read-only sandbox
+
+Holds. A thread started with one function in `dynamicTools`
+(`crowbot_probe`, an object with one string `text`) under the read-only
+sandbox and `on-request`, asked to call it with "caw", sent one server
+request, `item/tool/call`, with no approval request before it:
+
+```json
+{ "threadId": "01a23c26-6c10-75a2-9c2c-9cbaabf7dab7", "turnId": "01a23c26-6c34-7ff2-8101-bc5d22a8752e",
+  "callId": "exec-8ca28fed-084a-4b23-921d-3709a6a4587c", "namespace": null,
+  "tool": "crowbot_probe", "arguments": { "text": "caw" } }
+```
+
+The probe answered `{"contentItems": [{"type": "inputText", "text":
+"crow-4217"}], "success": true}`, and the agent's reply ended with
+`crow-4217`. So the daemon's tools reach a Codex thread with no bridge and
+no approval of Codex's own; the daemon's gate is where it runs them.
+
+### A5: the account's features and the first turn's wait
+
+Does not hold. `experimentalFeature/list` names `apps`, `plugins`, and
+`remote_plugin`, each `stable`, enabled, and enabled by default; a Codex
+started with `--disable apps --disable plugins --disable remote_plugin`
+lists all three as disabled. Ten new threads, one first turn each ("Reply
+with the single word ok, and use no tool."), alternated between a Codex with
+the three features on and one with them off, each turn sent at once after
+its `thread/start`:
+
+| Features | From `turn/start` to the first request, median of five | Values |
+|----------|-------------------------------------------------------|--------|
+| on | 1,058 ms | 1,043, 1,009, 2,022, 1,058, 1,105 |
+| off | 1,229 ms | 1,296, 2,017, 1,027, 1,083, 1,229 |
+
+Turning the features off does not shorten the first turn. Codex's log shows
+where the time goes (a turn with them off, 1,083 ms, from the thread's
+start): the WebSocket of the startup prewarm connects in 310 ms and the
+prewarm's request ends near 620 ms, which the turn waits for before its
+first step; then the first `world_state.build` of the turn takes 452 ms with
+no row in between; then the request leaves. Read from the same log rows
+after the run, the first `world_state.build` took a median of 377 ms with
+the features on (493, 371, 394, 356, 377) and 485 ms with them off (485,
+1,387, 411, 452, 681), against 3 ms in each later turn.
+
+So the residual of a first message is the first `world_state.build` of a
+thread, about 0.4 seconds, plus the prewarm when the message comes before it
+ended; the account's features are not its cause. Turning them off stays the
+recommendation of Open Question 1 for the reason it gives (a bot must not
+reach its owner's ChatGPT connectors), not for latency.
+
+### The waits of first and later turns
+
+Over the 12 first turns of the run (A2, A5, A6), from `turn/start` to the
+first request: a median of 1,167 ms (1,758, 1,043, 1,296, 1,009, 2,017,
+2,022, 1,027, 1,058, 1,083, 1,105, 1,229, 1,554). Two later turns of the A6
+thread: 23 and 26 ms. A first turn sent 15 seconds after its thread started
+finds the prewarm ended, so the warm start of `Actor::warm` removes the
+prewarm's part; the first `world_state.build` stays.
+
+### How US-002 was run
+
+On 2026-12-03, with the versions above, on the product owner's go-ahead in
+the session that implemented EP-001: 14 prompts on the daemon's ChatGPT
+sign-in (one for A2, ten for A5, one for A6, two later turns), none of which
+failed.
+
+```sh
+CROWBOT_REAL_PROVIDERS=~/.local/share/crowbot CROWBOT_CONTRACT_PROMPTS=1 \
+  cargo test -p crowbotd --test daemon codex_contract_with_prompts -- --ignored --nocapture
+```
+
+The test now prints, for the first and the later turns, the time from
+`turn/start` to the first request, to the turn's first step (the end of the
+prewarm it waited for), and the first `world_state.build` (`request_wait`);
+the last two figures above were read from the log of this run with those
+definitions. A turn that does not complete is printed as failed with its
+error.
