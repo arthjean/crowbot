@@ -1230,3 +1230,24 @@ async fn a_review_proposes_a_retirement_and_a_person_accepts_or_declines_it() {
     let (entries, _) = until_proposals(&mut client, bot_id, 0).await;
     assert_eq!(entries.len(), 1);
 }
+
+#[tokio::test]
+async fn opening_a_review_s_conversation_starts_no_session() {
+    let mut daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, work) = bot(&mut client, "Learner").await;
+    allow(&mut client, bot_id, with(&[TurnOrigin::Review], 5)).await;
+    assert_eq!(
+        client.ask(work, &calls(REVIEW_TOOL_CALLS)).await,
+        "calls done"
+    );
+    let review = until_review_starts(&mut client, bot_id, &[work]).await;
+    client.open(review).await;
+    client.until_turn_ends().await;
+    // A daemon that starts again holds no session of the review.
+    drop(client);
+    daemon.kill();
+    daemon.spawn();
+    let mut client = daemon.client().await;
+    crate::warm::opens_without_a_session(&daemon, &mut client, review).await;
+}

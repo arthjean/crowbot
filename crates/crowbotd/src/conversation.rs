@@ -22,7 +22,7 @@ use crate::delegation::{self, CORRECTIONS, Outcome, REPLY_CHARACTERS};
 use crate::goals::{self, CheckEnd, Edits, GOAL_CHECK_FAILURES, GOAL_TURN_LIMIT};
 use crate::guard::{
     self, BUDGET_SUMMARY, INACTIVITY_LIMIT, INACTIVITY_TOOL_LIMIT, Progress, RETRY_DELAYS,
-    SUMMARY_REFUSAL, StopNote,
+    SESSION_IDLE_LIMIT, SUMMARY_REFUSAL, StopNote,
 };
 use crate::handoff::{self, HANDOFF_CHARACTERS};
 use crate::mcp::{SessionEndpoint, ToolSignal};
@@ -30,6 +30,7 @@ use crate::prompt::{Audience, Sections};
 use crate::provider::acp::{
     self, AgentEvent, ApprovalAnswer, SessionCommand, SessionConfig, SessionFailure,
 };
+use crate::provider::start_clock::{Phase, StartClock};
 use crate::routines::RUN_RETRY_DELAYS;
 use crate::store::{
     BotRow, Conversation, DelegationRow, EventsPage, GoalRow, MemoryWriter, ProviderSession,
@@ -358,6 +359,12 @@ struct Session {
     /// The agent reported a smaller context than before: it compacted it,
     /// and the next note sends again what renews (`prompt.rs`).
     compacted: bool,
+    /// Set while a session started ahead of its first message waits for
+    /// it: the session closes `SESSION_IDLE_LIMIT` after. Such a session is
+    /// stored only when that message goes to it, since an agent may refuse
+    /// to resume a session that never had a prompt (Codex 0.166.0 does):
+    /// one that closes unused leaves the next message to start a new one.
+    waiting_since: Option<Instant>,
 }
 
 /// What the daemon watches in the turn that runs (`guard.rs`).
@@ -470,11 +477,22 @@ struct Plan {
     /// the session reaches.
     generation: u64,
     endpoint: Option<SessionEndpoint>,
+    /// Times the phases of the start, from the skills projection on.
+    clock: StartClock,
+    /// The sections the resumed provider session saw last, which a session
+    /// started ahead of its message keeps until that message's note.
+    held_sections: Option<BTreeMap<String, String>>,
 }
 
 /// Waits until the turn is stopped. A stop that comes before the provider
-/// session exists ends the turn here: no agent runs yet to end it.
-async fn stopped(commands: &mut UnboundedReceiver<SessionCommand>) {
+/// session exists ends the turn here: no agent runs yet to end it. A prompt
+/// that comes meanwhile is kept in `prompts`, for the session to run once it
+/// opens: a session started ahead of its first message gets that message
+/// while it starts.
+async fn stopped(
+    commands: &mut UnboundedReceiver<SessionCommand>,
+    prompts: &mut Vec<SessionCommand>,
+) {
     loop {
         match commands.recv().await {
             Some(SessionCommand::Cancel { approvals }) => {
@@ -483,7 +501,7 @@ async fn stopped(commands: &mut UnboundedReceiver<SessionCommand>) {
                 }
                 return;
             }
-            Some(SessionCommand::Prompt { .. }) => {}
+            Some(prompt @ SessionCommand::Prompt { .. }) => prompts.push(prompt),
             None => std::future::pending().await,
         }
     }
@@ -631,6 +649,7 @@ impl Actor {
             self.stop_due,
             self.inactive_due(),
             self.retry.as_ref().map(|retry| retry.due),
+            self.idle_due(),
         ]
         .into_iter()
         .flatten()
@@ -657,8 +676,18 @@ impl Actor {
         }
     }
 
+    /// When a session started ahead of its first message has waited for it
+    /// long enough.
+    fn idle_due(&self) -> Option<Instant> {
+        let since = self.session.as_ref()?.waiting_since?;
+        (!self.turn_active).then(|| since + guard::scaled(SESSION_IDLE_LIMIT))
+    }
+
     fn deadline_passed(&mut self) {
         let now = Instant::now();
+        if self.idle_due().is_some_and(|due| due <= now) {
+            self.close_session();
+        }
         if self.recorder.save_due().is_some_and(|due| due <= now) {
             let saved = self.recorder.save();
             self.report_store(saved);
@@ -685,7 +714,10 @@ impl Actor {
 
     fn handle_command(&mut self, command: Command) {
         match command {
-            Command::Subscribe { connection, sink } => self.subscribe(connection, sink),
+            Command::Subscribe { connection, sink } => {
+                self.subscribe(connection, sink);
+                self.warm();
+            }
             Command::Unsubscribe { connection } => {
                 self.subscribers
                     .retain(|subscriber| subscriber.connection != connection);
@@ -1800,6 +1832,18 @@ impl Actor {
             ));
         };
         let provider = session.bot.provider.clone();
+        // A session started ahead that opened meanwhile is stored now, with
+        // the message that makes it one to resume.
+        let opened_ahead =
+            session.waiting_since.take().is_some() && session.provider_session_id.is_some();
+        if opened_ahead {
+            self.store_session();
+        }
+        let Some(session) = &mut self.session else {
+            return Err(TurnFailure::before_session(
+                "the agent stopped before it received the message",
+            ));
+        };
         let prompt = SessionCommand::Prompt {
             text,
             handoff: None,
@@ -1869,12 +1913,14 @@ impl Actor {
         let moved_from = last
             .map(|session| session.provider)
             .filter(|last| *last != provider);
+        let clock = StartClock::begin(&provider, self.id, resumed.is_some());
         // The skills the session is given are on disk, checked by hash,
         // before the agent starts; one that cannot be written is left out of
         // its index, and the conversation says why.
         for (name, message) in self.daemon.skills().project(self.bot_id) {
             self.emit(Event::SkillUnavailable { name, message });
         }
+        clock.enter(Phase::Plan);
         self.generation += 1;
         let generation = self.generation;
         let endpoint = self.open_endpoint(generation);
@@ -1884,6 +1930,7 @@ impl Actor {
         };
         let snapshot = self.daemon.sections().snapshot(self.bot_id, &audience);
         let system_prompt = Sections::system_prompt(&bot.instructions, &snapshot);
+        let held_sections = resumed.as_ref().map(|session| session.sections.clone());
         let (note, sections) = match &resumed {
             Some(session) => {
                 self.daemon
@@ -1903,6 +1950,8 @@ impl Actor {
             note,
             generation,
             endpoint,
+            clock,
+            held_sections,
         })
     }
 
@@ -1915,14 +1964,20 @@ impl Actor {
         text: String,
         provider: &str,
     ) -> Result<(), TurnFailure> {
-        let session = self
-            .launch(plan, text)
-            .map_err(|message| TurnFailure::of_provider(provider, message))?;
+        let clock = plan.clock.clone();
+        let session = self.launch(plan, Some(text)).map_err(|message| {
+            clock.fail();
+            TurnFailure::of_provider(provider, message)
+        })?;
         self.session = Some(session);
         Ok(())
     }
 
-    fn launch(&mut self, plan: Plan, text: String) -> Result<Session, String> {
+    /// Starts the agent of a session. With no text, the session opens and
+    /// waits for its first message (`warm`): the note of the plan is left
+    /// for that message, which computes it again from the sections the
+    /// provider session saw.
+    fn launch(&mut self, plan: Plan, text: Option<String>) -> Result<Session, String> {
         let Plan {
             revision,
             bot,
@@ -1934,7 +1989,14 @@ impl Actor {
             note,
             generation,
             endpoint,
+            clock,
+            held_sections,
         } = plan;
+        let warm = text.is_none();
+        let sections = match held_sections {
+            Some(held) if warm => held,
+            _ => sections,
+        };
         self.recorder.save().map_err(|error| error.to_string())?;
         let handoff = match &moved_from {
             Some(from) => {
@@ -1947,11 +2009,14 @@ impl Actor {
             }
             None => None,
         };
-        let first = vec![SessionCommand::Prompt {
-            text,
-            handoff,
-            note,
-        }];
+        let mut first: Vec<SessionCommand> = text
+            .map(|text| SessionCommand::Prompt {
+                text,
+                handoff,
+                note,
+            })
+            .into_iter()
+            .collect();
         let resume = resumed.map(|session| session.session_id);
         let settings = bot.clone();
 
@@ -1961,6 +2026,7 @@ impl Actor {
         let (events, mut event_receiver) = mpsc::unbounded_channel();
         let inputs = self.inputs.clone();
         let daemon = self.daemon.clone();
+        let failed = clock.clone();
         let task = tokio::spawn(async move {
             let forwarding = inputs.clone();
             let forward = async move {
@@ -1973,9 +2039,10 @@ impl Actor {
             let session = async move {
                 // A runtime that is not installed downloads here: the turn
                 // waits for it, and a stop ends the wait.
+                let mut sent = Vec::new();
                 let (agent, launch, signed_in) = tokio::select! {
-                    launch = daemon.session_launch(&settings.provider) => launch?,
-                    () = stopped(&mut command_receiver) => {
+                    launch = daemon.session_launch(&settings.provider, &clock) => launch?,
+                    () = stopped(&mut command_receiver, &mut sent) => {
                         events
                             .send(AgentEvent::Event(Event::TurnEnded(TurnEnd::Cancelled)))
                             .ok();
@@ -1993,10 +2060,15 @@ impl Actor {
                     model: settings.model,
                     effort: settings.effort,
                     signed_in,
+                    clock: clock.clone(),
                 };
+                first.append(&mut sent);
                 acp::run_session(config, first, command_receiver, events).await
             };
             let (result, ()) = tokio::join!(session, forward);
+            if result.is_err() {
+                failed.fail();
+            }
             inputs
                 .send(Input::SessionClosed { generation, result })
                 .ok();
@@ -2014,7 +2086,50 @@ impl Actor {
             provider_session_id: None,
             context_used: None,
             compacted: false,
+            waiting_since: warm.then(Instant::now),
         })
+    }
+
+    /// Starts the provider session of a conversation a client opened, ahead
+    /// of its first message, so that the message finds its agent running
+    /// (EP-011 of the parity PRD). Only a person's conversation, with no
+    /// session and no turn, of a bot whose provider is signed in and whose
+    /// program needs no download, and that ran last on the same provider:
+    /// the handoff of a provider change goes with the message. A start that
+    /// fails says nothing: the message starts the session again, as when
+    /// none was started.
+    fn warm(&mut self) {
+        if self.session.is_some()
+            || self.turn_active
+            || self.checking.is_some()
+            || self.closing.is_some()
+            || self.finished
+            || self.session_kind() != SessionKind::Conversation
+        {
+            return;
+        }
+        let Ok((Some(bot), last)) = self.store.with(|store| {
+            Ok::<_, StoreError>((
+                store.bot(self.bot_id)?,
+                store.last_provider_session(self.id)?,
+            ))
+        }) else {
+            return;
+        };
+        if last.is_some_and(|last| last.provider != bot.bot.provider)
+            || !Path::new(&bot.bot.workspace).is_dir()
+            || !self.daemon.starts_at_once(&bot.bot.provider)
+        {
+            return;
+        }
+        let Ok(plan) = self.plan_session(bot) else {
+            return;
+        };
+        let clock = plan.clock.clone();
+        match self.launch(plan, None) {
+            Ok(session) => self.session = Some(session),
+            Err(_) => clock.fail(),
+        }
     }
 
     /// What the conversation's sessions are for, which sets their tools.
@@ -2196,6 +2311,32 @@ impl Actor {
         }
     }
 
+    /// Stores the provider session that runs, for the next start to resume
+    /// it, with the sections it has seen.
+    fn store_session(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let Some(provider_session_id) = session.provider_session_id.clone() else {
+            return;
+        };
+        let provider = session.bot.provider.clone();
+        let fingerprint = session_fingerprint(&session.bot);
+        let sections = session.sections.clone();
+        let saved = self.recorder.save().and_then(|()| {
+            self.store.with(|store| {
+                store.set_provider_session(
+                    self.id,
+                    &provider,
+                    &provider_session_id,
+                    &fingerprint,
+                )?;
+                store.set_session_sections(self.id, &provider, &sections)
+            })
+        });
+        self.report_store(saved);
+    }
+
     fn handle_agent(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Started {
@@ -2204,28 +2345,22 @@ impl Actor {
                 let Some(session) = self.session.as_mut() else {
                     return;
                 };
-                session.provider_session_id = Some(provider_session_id.clone());
+                session.provider_session_id = Some(provider_session_id);
                 let provider = session.bot.provider.clone();
-                let fingerprint = session_fingerprint(&session.bot);
-                let sections = session.sections.clone();
                 if let Some(from) = session.moved_from.take() {
                     self.emit(Event::ProviderChanged {
                         from,
                         to: provider.clone(),
                     });
                 }
-                let saved = self.recorder.save().and_then(|()| {
-                    self.store.with(|store| {
-                        store.set_provider_session(
-                            self.id,
-                            &provider,
-                            &provider_session_id,
-                            &fingerprint,
-                        )?;
-                        store.set_session_sections(self.id, &provider, &sections)
-                    })
-                });
-                self.report_store(saved);
+                // A session started ahead waits for its message to be stored.
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.waiting_since.is_none())
+                {
+                    self.store_session();
+                }
             }
             AgentEvent::Offer(offer) => {
                 if let Some(session) = &self.session {

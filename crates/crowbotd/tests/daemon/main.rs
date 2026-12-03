@@ -24,6 +24,7 @@ mod routines;
 mod runtimes;
 #[cfg(target_os = "linux")]
 mod service;
+mod session_start;
 mod settings;
 mod shell;
 #[cfg(unix)]
@@ -35,3 +36,4 @@ mod stops;
 mod support;
 mod tools;
 mod turns;
+mod warm;

@@ -28,6 +28,7 @@ use crowbot_protocol::{
 
 use crate::approval::Request;
 use crate::mcp::{SERVER_NAME, ServerCommand};
+use crate::provider::start_clock::{Phase, StartClock};
 use crate::tools::Registry;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -588,6 +589,8 @@ pub struct SessionConfig {
     pub effort: Option<String>,
     /// Whether a sign-in started from the daemon ended well.
     pub signed_in: bool,
+    /// Times the phases of the start (`start_clock.rs`).
+    pub clock: StartClock,
 }
 
 pub enum AgentEvent {
@@ -875,7 +878,10 @@ pub async fn run_session(
         model,
         effort,
         signed_in,
+        clock,
     } = config;
+    let event_clock = clock.clone();
+    let request_clock = clock.clone();
     let update_events = events.clone();
     let approval_events = events.clone();
     let command_folder = agent.command_folder;
@@ -900,6 +906,7 @@ pub async fn run_session(
             McpServer::Stdio(McpServerStdio::new(server.name, server.program).args(server.args))
         })
         .collect();
+    let ahead = first.is_empty();
     let mut first = first.into_iter();
     // The modes the agent reports it moved to on its own, out of the one in
     // which it asks first.
@@ -953,6 +960,7 @@ pub async fn run_session(
                         .read(&notification.update)
                 });
                 if let Some(mut event) = translate(notification.update) {
+                    event_clock.agent_event();
                     if let (Event::ToolCallStarted { effect, .. }, Some(tool)) = (&mut event, &tool) {
                         *effect = tools.effect(tool);
                     }
@@ -970,6 +978,7 @@ pub async fn run_session(
             async move |request: RequestPermissionRequest,
                         responder,
                         connection: ConnectionTo<Agent>| {
+                request_clock.agent_event();
                 let tool_call_id = request.tool_call.tool_call_id.0.to_string();
                 let title = request.tool_call.fields.title.clone();
                 let target = approval_request(&request.tool_call.fields, command_folder);
@@ -1022,6 +1031,7 @@ pub async fn run_session(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(launch.agent(), |connection: ConnectionTo<Agent>| async move {
+            clock.enter(Phase::Initialize);
             let initialized = connection
                 .send_request(
                     InitializeRequest::new(ProtocolVersion::V1).client_info(client_info()),
@@ -1043,6 +1053,7 @@ pub async fn run_session(
                 (system_prompt.is_none() && resume.is_none() && !instructions.is_empty())
                     .then_some(instructions);
 
+            clock.enter(Phase::Open);
             let new_session = resume.is_none();
             let (session_id, modes, config_options) = match resume {
                 Some(provider_session_id) => {
@@ -1067,6 +1078,7 @@ pub async fn run_session(
                 }
             };
 
+            clock.enter(Phase::Settings);
             if let Some(mode) = agent.session_mode
                 && needs_mode_change(agent.name, modes.as_ref(), mode)?
             {
@@ -1125,6 +1137,9 @@ pub async fn run_session(
                     provider_session_id: session_id.0.to_string(),
                 })
                 .ok();
+            if ahead {
+                clock.ready_ahead();
+            }
 
             loop {
                 let command = match first.next() {
@@ -1153,6 +1168,7 @@ pub async fn run_session(
                     .chain([text])
                     .map(|text| ContentBlock::Text(TextContent::new(text)))
                     .collect();
+                clock.prompt_sent();
                 let mut answer = std::pin::pin!(
                     connection
                         .send_request(PromptRequest::new(session_id.clone(), content))
@@ -1160,7 +1176,10 @@ pub async fn run_session(
                 );
                 let response = loop {
                     tokio::select! {
-                        response = &mut answer => break response?,
+                        response = &mut answer => {
+                            clock.agent_event();
+                            break response?;
+                        }
                         Some(left) = mode_left.recv() => {
                             // The agent would now run tools without asking:
                             // the turn stops, and the session closes with it.

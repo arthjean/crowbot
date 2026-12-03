@@ -191,6 +191,7 @@ fn daemon_command(dir: &Path, endpoint: &Endpoint, agent: Agent) -> Command {
             let mut env = serde_json::json!({
                 "FAKE_AGENT_HEARTBEAT": heartbeat,
                 "FAKE_AGENT_AUTH": dir.join("auth"),
+                "FAKE_AGENT_JOURNAL": dir.join("journal"),
                 "FAKE_AGENT_REVIEW": dir.join("review"),
                 "FAKE_AGENT_CORRECTION": dir.join("correction"),
                 "FAKE_AGENT_VERIFY": dir.join("verify"),

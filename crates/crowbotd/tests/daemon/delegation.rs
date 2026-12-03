@@ -888,3 +888,21 @@ async fn a_child_whose_bot_is_deleted_tells_its_parent() {
         "{result}"
     );
 }
+
+#[tokio::test]
+async fn opening_a_delegated_conversation_starts_no_session() {
+    let mut daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, parent) = bot(&mut client, "Ada").await;
+    limit(&mut client, bot_id, Some(50)).await;
+    let arguments = json!({ "task": "say done", "context": "" });
+    let (child, _) = delegate(&mut client, parent, arguments).await;
+    until_result(&mut client, parent).await;
+    until_turn(&mut client, parent).await;
+    // A daemon that starts again holds no session of the child.
+    drop(client);
+    daemon.kill();
+    daemon.spawn();
+    let mut client = daemon.client().await;
+    crate::warm::opens_without_a_session(&daemon, &mut client, child).await;
+}

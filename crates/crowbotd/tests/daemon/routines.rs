@@ -1949,3 +1949,13 @@ async fn the_curator_sets_aside_unused_skills_and_spares_the_others() {
         versions
     );
 }
+
+#[tokio::test]
+async fn opening_a_routine_s_conversation_starts_no_session() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, _) = bot(&mut client, "Gardener").await;
+    limit(&mut client, bot_id, false).await;
+    let routine = create(&mut client, bot_id, draft("Water", hourly(), "say water")).await;
+    crate::warm::opens_without_a_session(&daemon, &mut client, routine.conversation_id).await;
+}

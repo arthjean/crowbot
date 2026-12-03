@@ -148,8 +148,14 @@
 //! `FAKE_AGENT_SYSTEM_PROMPT` is set, the agent advertises that it takes a
 //! system prompt at session creation.
 //!
+//! When `FAKE_AGENT_JOURNAL` names a file, the agent appends a line to it
+//! when its process starts (`start`), when it opens a session
+//! (`session/new`, `session/resume`), and when a prompt comes (`prompt`),
+//! each followed by its process id.
+//!
 //! When `FAKE_AGENT_AUTH` names a file, the agent reports a sign-in: it is
-//! signed in when the file holds `authenticated`, and signed out otherwise. It
+//! signed in when the file holds `authenticated`, and signed out otherwise;
+//! when it holds `refuse-sessions`, it also refuses every session. It
 //! then offers one sign-in method of the `terminal` kind, which runs this
 //! program with `--sign-in`. That run reads how to behave from the file of the
 //! same name with the extension `mode`: `wait` never ends and starts a child
@@ -173,6 +179,7 @@ use serde_json::{Value, json};
 const HEARTBEAT: &str = "FAKE_AGENT_HEARTBEAT";
 const SYSTEM_PROMPT: &str = "FAKE_AGENT_SYSTEM_PROMPT";
 const AUTH: &str = "FAKE_AGENT_AUTH";
+const JOURNAL: &str = "FAKE_AGENT_JOURNAL";
 const NO_ASK_MODE: &str = "FAKE_AGENT_NO_ASK_MODE";
 const NO_MODELS: &str = "FAKE_AGENT_NO_MODELS";
 const REVIEW: &str = "FAKE_AGENT_REVIEW";
@@ -201,6 +208,9 @@ const VERIFY: &str = "FAKE_AGENT_VERIFY";
 const BUDGET_OPENING: &str = "You reached the limit of tool calls for one turn.";
 const BUDGET: &str = "FAKE_AGENT_BUDGET";
 const SIGNED_IN: &str = "authenticated";
+/// What the file `FAKE_AGENT_AUTH` names holds when every session is refused
+/// as one that needs a sign-in.
+const REFUSE_SESSIONS: &str = "refuse-sessions";
 /// The page a Grok-like agent names for its sign-in.
 /// The page a `terminal` sign-in in the modes `xdg-open` and `browser` opens.
 const SIGN_IN_PAGE: &str = "https://login.example/oauth/authorize?state=FAKE";
@@ -1671,6 +1681,12 @@ impl Agent {
             Flavor::Grok(_) if !self.authenticated.load(Ordering::SeqCst) => {
                 Some(json!("no auth method id provided"))
             }
+            _ if auth_file()
+                .and_then(|file| std::fs::read_to_string(file).ok())
+                .is_some_and(|text| text == REFUSE_SESSIONS) =>
+            {
+                Some(Value::Null)
+            }
             _ => None,
         }
     }
@@ -1783,6 +1799,7 @@ impl Agent {
                 },
             ),
             "session/new" | "session/resume" => {
+                journal(method);
                 if let Some(data) = self.refuses_session() {
                     return self.error(&id, -32000, "Authentication required", data);
                 }
@@ -1836,6 +1853,7 @@ impl Agent {
                 }
             }
             "session/prompt" => {
+                journal("prompt");
                 let agent = self.clone();
                 std::thread::spawn(move || agent.prompt(&id, &params));
             }
@@ -1952,7 +1970,22 @@ fn sign_in(file: &Path) -> ! {
     }
 }
 
+/// Appends what the agent does to the file `FAKE_AGENT_JOURNAL` names.
+fn journal(entry: &str) {
+    let Some(path) = std::env::var_os(JOURNAL) else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        writeln!(file, "{entry} {}", std::process::id()).ok();
+    }
+}
+
 fn main() {
+    journal("start");
     if let Some(file) = auth_file() {
         if std::env::args().any(|argument| argument == "--sign-in") {
             sign_in(&file);

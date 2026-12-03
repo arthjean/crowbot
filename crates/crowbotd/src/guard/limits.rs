@@ -26,3 +26,7 @@ pub const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(30),
     Duration::from_secs(60),
 ];
+/// How long a session the daemon started when a client opened its
+/// conversation (`Actor::warm`) waits for a first turn before it closes, so
+/// that a conversation opened and left costs no agent for long.
+pub const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(600);

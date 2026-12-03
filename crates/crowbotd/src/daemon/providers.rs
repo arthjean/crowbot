@@ -21,6 +21,7 @@ use crate::provider::acp::{
     self, AgentProfile, Launch, Offer, Probe, SessionFailure, SignInCommand, SignInOption,
     SignInStart,
 };
+use crate::provider::start_clock::{Phase, StartClock};
 use crate::provider::{claude, codex, grok, skill_roots};
 use crate::runtime::{Installed, Progress, RuntimeError, RuntimeSpec};
 #[cfg(target_os = "linux")]
@@ -251,12 +252,34 @@ impl Daemon {
         })
     }
 
+    /// Whether a session of the provider can start with nothing to download
+    /// and no sign-in to ask for: its last check found it ready, and its
+    /// program is given or installed.
+    pub fn starts_at_once(&self, provider: &str) -> bool {
+        let Ok(id) = self.known_provider(provider) else {
+            return false;
+        };
+        let ready = self.state().providers.get(id).is_some_and(|entry| {
+            entry.checked && !entry.status.checking && entry.status.state == ProviderState::Ready
+        });
+        ready
+            && self
+                .start_profile(id)
+                .and_then(|profile| {
+                    let setting = self.provider_setting(id)?;
+                    self.launch_source(id, &profile, &setting)
+                })
+                .is_ok_and(|source| matches!(source, Source::Ready(_) | Source::Installed(_)))
+    }
+
     /// What starts a session of the provider. A runtime that is not installed
     /// yet is downloaded first, and every client follows the download.
     pub async fn session_launch(
         self: &Arc<Self>,
         provider: &str,
+        clock: &StartClock,
     ) -> Result<(AgentProfile, Launch, bool), SessionFailure> {
+        clock.enter(Phase::Runtime);
         let id = self
             .known_provider(provider)
             .map_err(SessionFailure::plain)?;
@@ -288,6 +311,7 @@ impl Daemon {
                 launch_of(installed).with(&profile)
             }
         };
+        clock.enter(Phase::Prepare);
         profile.prepare().map_err(|error| {
             SessionFailure::plain(format!(
                 "Cannot prepare the folder of {}: {error}",
@@ -296,6 +320,7 @@ impl Daemon {
         })?;
         #[cfg(target_os = "linux")]
         if id == codex::PROVIDER {
+            clock.enter(Phase::Sandbox);
             codex::check_sandbox(&launch)
                 .await
                 .map_err(SessionFailure::plain)?;

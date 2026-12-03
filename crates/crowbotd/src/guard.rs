@@ -17,6 +17,7 @@ mod limits;
 
 pub use limits::{
     INACTIVITY_LIMIT, INACTIVITY_TOOL_LIMIT, NO_PROGRESS_CYCLE, NO_PROGRESS_REPEATS, RETRY_DELAYS,
+    SESSION_IDLE_LIMIT,
 };
 
 /// The message of origin `Budget` the daemon sends after a turn that used

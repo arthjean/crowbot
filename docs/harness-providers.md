@@ -354,3 +354,81 @@ Run on 2026-11-24, same versions as above:
 
 Grok runs a session only once a sign-in the daemon started ended well, so the
 test starts one: with the sign-in Grok's home holds, it ends at once.
+
+## Session start: where the time goes (EP-011)
+
+The daemon logs one line per provider session start (`provider/start_clock.rs`),
+once the agent's first event after the first prompt comes (a message, a
+thought, a tool call, an approval request, or the prompt's answer):
+
+```text
+[crowbotd] session start of conversation 3 (codex, new) in 3644 ms: skills projection 0 ms, plan 0 ms, runtime check 294 ms, prepare 17 ms, sandbox check 3 ms, spawn to initialize 139 ms, session/new 903 ms, settings 0 ms, prompt to first event 2361 ms
+```
+
+A start that fails or stops logs the phase it was in and the time spent
+there (`... failed in spawn to initialize after 2 ms (5 ms in all): ...`),
+and each later prompt to a running session logs its own time
+(`[crowbotd] prompt of conversation 3 (codex): first event in 1440 ms`).
+The phases: the skills projection; the rest of the plan (the tools'
+endpoint, the system prompt, the handoff); the runtime check (the program
+found and every file of the installed runtime hashed again); `prepare` (the
+provider home and config); the sandbox check (Codex on Linux); the agent's
+spawn until it answers `initialize`; `session/new` (or `session/resume`);
+the settings (mode, model, reasoning level); and the first prompt until the
+first agent event.
+
+The ignored test `session_start::real_session_start_phases` of
+`crates/crowbotd/tests/daemon` measures them: five new conversations of one
+bot each send "Who is Zoé? Answer in a few words from what you know, without
+any tool.", then five more messages go to the last one, whose session runs;
+any approval is declined. Same environment as `CROWBOT_REAL_PROVIDERS` above
+(add `--release` for a release daemon):
+
+```sh
+CROWBOT_REAL_PROVIDERS=~/.local/share/crowbot CROWBOT_REAL_PROVIDER=codex \
+  cargo test -p crowbotd --test daemon real_session_start -- --ignored --nocapture
+```
+
+Run on 2026-12-02, Fedora 45 (x86_64), the runtimes of the table above.
+Medians of five, in milliseconds:
+
+| Phase | ChatGPT, debug daemon | ChatGPT, release daemon | Grok, debug daemon | Claude |
+|-------|----------------------|-------------------------|--------------------|--------|
+| skills projection | 0 | 0 | 0 | not observed |
+| plan | 1 | 0 | 1 | not observed |
+| runtime check | 7,740 | 294 | 2,781 | not observed |
+| prepare | 24 | 17 | 0 | not observed |
+| sandbox check | 3 | 3 | none (Codex only) | not observed |
+| spawn to initialize | 141 | 139 | 256 | not observed |
+| `session/new` | 878 | 903 | 117 | not observed |
+| settings | 0 | 0 | 0 | not observed |
+| prompt to first event, new session | 2,422 | 2,361 | 2,386 | not observed |
+| **before the prompt** | **8,781** | **1,358** | **3,162** | not observed |
+| whole start | 11,306 | 3,644 | 5,551 | not observed |
+| prompt to first event, live session | 1,510 | 1,440 | 2,032 | not observed |
+
+Claude was not observed: the data folder holds no Claude runtime and the
+computer no `claude-agent-acp`, and the run does not download one into the
+user's data folder.
+
+**Share of S1e's gap.** The audit's gap is 13.5 seconds (17.0 against 3.5).
+On the debug daemon the audit ran, the phases before the prompt hold 8.8
+seconds, 65% of it; on a release daemon they hold 1.4 seconds, 10%. The
+difference is the runtime check alone: it hashes the 51 files (540 MB) of
+the Codex runtime with SHA-256 before each start, which an unoptimized build
+does in 7.7 seconds and a release build in 0.3. A release daemon's whole
+ChatGPT start, first event included, is 3.6 seconds, against Hermes Agent's
+3.5 for S1e. What remains after the prompt is the agent's: a new session's
+first prompt takes about 0.9 seconds more than a live one's.
+
+**After EP-011.** The root `Cargo.toml` builds `sha2`, `digest`, and
+`block-buffer` optimized in debug builds too, and a conversation's session
+starts when a client opens it (US-033). Run again on 2026-12-02, ChatGPT, debug
+daemon: the runtime check takes 314 ms (median of five), the phases before the
+prompt 1,354 ms, and a new conversation's whole start 3,935 ms; a live
+session's prompt reaches its first event in 1,550 ms. The test then opens five
+new conversations and sends "Who is Zoé?" 15 seconds after each opening: all
+five sessions had started ahead (`ready ahead` in the log), and the message
+reached its first event in a median of 1,778 ms (1,637 to 2,554), against a
+target of 1,705 ms (the live median plus 10%). A session's first prompt still
+takes longer than a later one on the provider's side.

@@ -22,3 +22,16 @@ dbg_macro     = "deny"
 todo          = "warn"
 unwrap_used   = "warn"
 expect_used   = "warn"
+
+# The daemon hashes every file of a provider's runtime before each start of
+# its agent (`runtime.rs`): unoptimized, SHA-256 takes 7.7 seconds for the
+# 540 MB of Codex's runtime, optimized 0.3 (`docs/harness-providers.md`,
+# "Session start"). Debug builds are the ones run from source.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.block-buffer]
+opt-level = 3
