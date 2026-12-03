@@ -17,10 +17,10 @@
     {
       "id": "EP-002",
       "title": "Claude and Grok sessions share one host",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "stories_total": 4,
-      "stories_done": 0
+      "stories_done": 4
     },
     {
       "id": "EP-003",
@@ -76,51 +76,51 @@
       "id": "US-003",
       "title": "One ACP connection carries many sessions",
       "epic": "EP-002",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-03",
+      "completed_at": "2026-12-03",
+      "reviewed_at": "2026-12-03"
     },
     {
       "id": "US-004",
       "title": "A host's generation follows what it read at its start",
       "epic": "EP-002",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [
         "US-003"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-03",
+      "completed_at": "2026-12-03",
+      "reviewed_at": "2026-12-03"
     },
     {
       "id": "US-005",
       "title": "A host starts, stops, and fails on its own",
       "epic": "EP-002",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [
         "US-003"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-03",
+      "completed_at": "2026-12-03",
+      "reviewed_at": "2026-12-03"
     },
     {
       "id": "US-006",
       "title": "Grok and Claude run on their host",
       "epic": "EP-002",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-004"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-03",
+      "completed_at": "2026-12-03",
+      "reviewed_at": "2026-12-03"
     },
     {
       "id": "US-007",
