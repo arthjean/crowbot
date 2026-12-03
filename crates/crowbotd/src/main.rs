@@ -83,6 +83,9 @@ struct Args {
     bots_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     command: Option<String>,
+    /// The program a debug build speaks to as `codex app-server` for
+    /// ChatGPT (`--codex-server`): the daemon's tests.
+    codex_server: Option<String>,
     runtime_manifest: Option<PathBuf>,
     endpoint: Option<Endpoint>,
 }
@@ -93,6 +96,7 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> Result<Command, String> 
         bots_dir: None,
         data_dir: None,
         command: None,
+        codex_server: None,
         runtime_manifest: None,
         endpoint: None,
     };
@@ -110,6 +114,12 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> Result<Command, String> 
                 ));
             }
             "--agent" => args.command = Some(raw.next().ok_or("--agent needs a command")?),
+            // A debug build only: a release build reads the flag as unknown,
+            // a usage error that names it.
+            #[cfg(debug_assertions)]
+            "--codex-server" => {
+                args.codex_server = Some(raw.next().ok_or("--codex-server needs a command")?);
+            }
             "--runtime-manifest" => {
                 args.runtime_manifest = Some(PathBuf::from(
                     raw.next().ok_or("--runtime-manifest needs a file")?,
@@ -265,6 +275,7 @@ async fn run(args: Args) -> Result<(), StartError> {
         bots_dir,
         data_dir,
         args.command,
+        args.codex_server,
         runtimes,
     ));
     // The scheduler of routines, the curator's passes, and the prunes of
@@ -389,4 +400,35 @@ async fn serve(args: Args) -> ExitCode {
     };
     eprintln!("[crowbotd] failed: {message}");
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(arguments: &[&str]) -> Result<Command, String> {
+        parse_args(arguments.iter().map(|argument| (*argument).to_owned()))
+    }
+
+    /// A debug build names the scripted Codex server with `--codex-server`;
+    /// a release build refuses the flag as a usage error that names it
+    /// (`cargo test --release -p crowbotd --bin crowbotd`).
+    #[test]
+    fn only_a_debug_build_takes_codex_server() {
+        let read = parsed(&["--codex-server", "fake"]);
+        if cfg!(debug_assertions) {
+            let Ok(Command::Run(args)) = read else {
+                panic!("a debug build refused --codex-server");
+            };
+            assert_eq!(args.codex_server.as_deref(), Some("fake"));
+        } else {
+            let Err(message) = read else {
+                panic!("a release build took --codex-server");
+            };
+            assert!(
+                message.starts_with("unexpected argument: --codex-server"),
+                "{message}"
+            );
+        }
+    }
 }

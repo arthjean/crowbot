@@ -54,6 +54,14 @@ pub fn repository_folders(folder: &Path) -> Vec<PathBuf> {
 /// `.agents/skills` and `.codex/skills` of each bot's folder and of every
 /// folder above it up to its repository's root.
 pub fn codex_roots(home: Option<&Path>, workspaces: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = codex_user_roots(home);
+    roots.extend(codex_folder_roots(workspaces));
+    roots
+}
+
+/// The folders of `codex_roots` that no bot's folder names: the user's and
+/// the computer's.
+pub fn codex_user_roots(home: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(home) = home {
         roots.push(home.join(".agents").join("skills"));
@@ -61,6 +69,13 @@ pub fn codex_roots(home: Option<&Path>, workspaces: &[PathBuf]) -> Vec<PathBuf> 
     if cfg!(unix) {
         roots.push(PathBuf::from("/etc/codex/skills"));
     }
+    roots
+}
+
+/// The folders of `codex_roots` that the bots' folders name: each one's
+/// `.agents/skills` and `.codex/skills` up to its repository's root.
+pub fn codex_folder_roots(workspaces: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     for workspace in workspaces {
         for folder in repository_folders(workspace) {
             roots.push(folder.join(".agents").join("skills"));

@@ -923,6 +923,61 @@ mod tests {
     }
 
     #[test]
+    fn the_codex_runtime_is_one_codex_package_and_no_adapter_or_bun() {
+        for platform in pins::PLATFORMS {
+            let spec = pins::spec_for("codex", platform).unwrap();
+            assert_eq!(spec.label(), "codex 0.166.0", "{platform}");
+            assert_eq!(spec.artifacts.len(), 1, "{platform}");
+            let artifact = &spec.artifacts[0];
+            assert!(
+                artifact
+                    .url
+                    .starts_with("https://registry.npmjs.org/@openai/codex/-/codex-0.166.0-"),
+                "{}",
+                artifact.url
+            );
+            assert!(spec.program.starts_with("codex/package/vendor/*/bin/codex"));
+            assert!(spec.args.is_empty() && spec.env.is_empty(), "{platform}");
+        }
+    }
+
+    /// US-014 of the provider hosts PRD: the pinned Codex installs alone,
+    /// checked against its SHA-256, and answers `app-server --help`. It
+    /// sends no prompt.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "downloads the pinned Codex of this computer (about 170 MB)"]
+    async fn the_pinned_codex_installs_alone_and_answers_app_server() {
+        let root = folder("codex-pin");
+        let runtimes = Runtimes::new(root.to_path_buf(), None);
+        let quiet: Progress = Arc::new(|_, _| {});
+        let installed = runtimes.ensure("codex", quiet).await.unwrap();
+        let folder = root.join("codex").join("0.166.0");
+        let mut names = Vec::new();
+        let mut pending = vec![folder.clone()];
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).unwrap().flatten() {
+                let path = entry.path();
+                names.push(path.strip_prefix(&folder).unwrap().display().to_string());
+                if path.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.contains("bun") || name.contains("codex-acp")),
+            "{names:?}"
+        );
+        assert!(runtimes.verify("codex").is_ok());
+        let help = std::process::Command::new(&installed.program)
+            .args(["app-server", "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success(), "{help:?}");
+    }
+
+    #[test]
     fn every_pinned_runtime_has_full_hashes_and_secure_addresses() {
         for provider in ["claude", "codex", "grok"] {
             for platform in pins::PLATFORMS {

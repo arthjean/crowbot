@@ -23,10 +23,12 @@ binary=$(cargo test --locked --test daemon --no-run --message-format json 2>/dev
   grep '"kind":\["test"\]' | grep '"name":"daemon"' |
   sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
 [ -x "$binary" ] || { echo "cannot build the daemon tests" >&2; exit 1; }
-# The scripted agent the tests start, built once for every run: a run that
-# built it again could copy it over itself while another run starts it.
-cargo build --locked -p crowbotd --example fake_acp_agent 2>/dev/null
+# The scripted agent and Codex server the tests start, built once for every
+# run: a run that built one again could copy it over itself while another run
+# starts it.
+cargo build --locked -p crowbotd --example fake_acp_agent --example fake_codex_server 2>/dev/null
 export CROWBOT_FAKE_AGENT_BUILT=1
+export CROWBOT_FAKE_CODEX_SERVER_BUILT=1
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/crowbot-stress.XXXXXX")
 failed=0

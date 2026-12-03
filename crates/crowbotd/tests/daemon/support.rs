@@ -146,6 +146,37 @@ pub fn fake_agent() -> &'static Path {
     })
 }
 
+/// Set when the scripted Codex server is already built for every run.
+const CODEX_SERVER_BUILT: &str = "CROWBOT_FAKE_CODEX_SERVER_BUILT";
+
+/// The scripted `codex app-server` (`examples/fake_codex_server.rs`), built
+/// as the scripted agent is.
+pub fn fake_codex_server() -> &'static Path {
+    static SERVER: OnceLock<PathBuf> = OnceLock::new();
+    SERVER.get_or_init(|| {
+        let name = format!("fake_codex_server{}", std::env::consts::EXE_SUFFIX);
+        let server = Path::new(env!("CARGO_BIN_EXE_crowbotd"))
+            .with_file_name("examples")
+            .join(name);
+        if std::env::var_os(CODEX_SERVER_BUILT).is_some() {
+            return server;
+        }
+        let built = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "-p",
+                "crowbotd",
+                "--example",
+                "fake_codex_server",
+            ])
+            .status()
+            .unwrap();
+        assert!(built.success(), "cannot build the scripted Codex server");
+        server
+    })
+}
+
 /// The agent that the bots of a test daemon run.
 #[derive(Clone, Copy)]
 enum Agent {
@@ -170,6 +201,10 @@ enum Agent {
     /// The daemon's own providers, with the runtimes and the provider homes
     /// of the data folder `REAL_PROVIDERS` names: the user's own sign-ins.
     RealProviders,
+    /// The daemon's own providers, with the scripted Codex server named by
+    /// `--codex-server` for ChatGPT, and, when `agent` is set, the scripted
+    /// agent named by `--agent` too.
+    CodexServer { agent: bool },
 }
 
 fn daemon_command(dir: &Path, endpoint: &Endpoint, agent: Agent) -> Command {
@@ -238,6 +273,19 @@ fn daemon_command(dir: &Path, endpoint: &Endpoint, agent: Agent) -> Command {
         Agent::RealProviders => {
             let data = std::env::var_os(REAL_PROVIDERS).expect("names the daemon's data folder");
             command.arg("--data-dir").arg(data);
+        }
+        Agent::CodexServer { agent } => {
+            let server = serde_json::json!({ "command": fake_codex_server() });
+            command
+                .arg("--runtime-manifest")
+                .arg(dir.join("manifest.json"))
+                .args(["--codex-server", &server.to_string()])
+                .env("CROWBOT_TEST_BWRAP", "true")
+                .env("FAKE_AGENT_JOURNAL", dir.join("journal"));
+            if agent {
+                let env = serde_json::json!({ "FAKE_AGENT_JOURNAL": dir.join("journal") });
+                command.args(["--agent", &scripted(env)]);
+            }
         }
         Agent::Providers(variables) => {
             command
@@ -438,6 +486,16 @@ impl Daemon {
     ) -> Self {
         let mut daemon = Self::stopped(Agent::Providers(variables));
         std::fs::write(daemon.dir.join("manifest.json"), manifest.to_string()).unwrap();
+        daemon.spawn();
+        daemon
+    }
+
+    /// A daemon whose ChatGPT runs the scripted Codex server named with
+    /// `--codex-server`, and, with `agent`, whose `--agent` names the
+    /// scripted agent.
+    pub fn start_with_codex_server(agent: bool) -> Self {
+        let mut daemon = Self::stopped(Agent::CodexServer { agent });
+        std::fs::write(daemon.dir.join("manifest.json"), "{}").unwrap();
         daemon.spawn();
         daemon
     }

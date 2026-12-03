@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use crate::provider::acp::{AgentProfile, CommandFolder};
 use crate::provider::skill_roots::toml_string;
 
+pub mod app_server;
+
 pub const PROVIDER: &str = "codex";
 
 /// The mode in which Codex asks before each change: the sandbox lets it read,
@@ -63,14 +65,33 @@ const REMOVED: [&str; 15] = [
     "vendor_imports",
 ];
 
-/// The provider of a ChatGPT plan: its agent is Codex. Codex runs with a
-/// home of its own, which the daemon owns: the allowed
-/// commands, the hooks, the instructions, and the servers of the user's own
-/// Codex do not reach a bot, and what a bot writes there does not last. The
-/// user signs in to that home once, through the sign-in the agent offers.
-/// `skill_files` are the skills of other folders that Codex would load,
-/// which its config turns off.
+/// The provider of a ChatGPT plan: its agent is Codex, spoken to natively as
+/// `codex app-server` (`app_server.rs`). Codex runs with a home of its own,
+/// which the daemon owns: the allowed commands, the hooks, the instructions,
+/// and the servers of the user's own Codex do not reach a bot, and what a
+/// bot writes there does not last. The user signs in to that home once,
+/// through the sign-in Codex offers. `skill_files` are the skills of the
+/// user's and the computer's folders, which its config turns off; those of a
+/// bot's folder are turned off in the config of each thread (A1), so a new
+/// bot or a skill written in a bot's folder starts no new host.
 pub fn profile(home: &Path, skill_files: &[PathBuf]) -> AgentProfile {
+    AgentProfile {
+        name: "ChatGPT",
+        args: vec!["app-server".to_owned()],
+        env: BTreeMap::from([("CODEX_HOME".to_owned(), home.to_string_lossy().into_owned())]),
+        folders: vec![home.to_owned()],
+        files: vec![(home.join("config.toml"), config(skill_files))],
+        removed: REMOVED.iter().map(|path| home.join(path)).collect(),
+        command_folder: CommandFolder::Unnamed,
+        ..AgentProfile::generic()
+    }
+}
+
+/// The profile of an ACP agent started for ChatGPT with `--agent`, as the
+/// adapter `codex-acp` ran before the native host: the same home, and the
+/// session mode in which it asks before each change. The daemon's tests
+/// drive the ACP path of a ChatGPT bot this way.
+pub fn acp_profile(home: &Path, skill_files: &[PathBuf]) -> AgentProfile {
     let home_text = home.to_string_lossy().into_owned();
     AgentProfile {
         name: "ChatGPT",
@@ -154,7 +175,12 @@ fn sandbox_program(launch: &crate::provider::acp::Launch) -> Option<std::path::P
         .map(|folder| folder.join("bwrap"))
         .find(|candidate| runs(candidate));
     let bundled = || {
-        let codex = Path::new(launch.env.get("CODEX_PATH")?);
+        // The Codex program: the native host's own, or the one an adapter
+        // names in `CODEX_PATH`.
+        let codex = launch
+            .env
+            .get("CODEX_PATH")
+            .map_or(launch.program.as_path(), Path::new);
         let bwrap = codex
             .parent()?
             .parent()?
@@ -172,7 +198,7 @@ mod tests {
     #[test]
     fn codex_runs_in_a_home_of_the_daemon_and_in_the_mode_that_asks() {
         let home = Path::new("/data/providers/codex/home");
-        let profile = profile(home, &[]);
+        let profile = acp_profile(home, &[]);
         assert_eq!(
             profile.env.get("CODEX_HOME").map(String::as_str),
             Some(home.to_string_lossy().as_ref())
@@ -189,6 +215,20 @@ mod tests {
                 .any(|path| path.ends_with("auth.json"))
         );
         assert!(profile.hidden_sign_ins.contains(&"api-key"));
+    }
+
+    #[test]
+    fn the_native_host_runs_the_app_server_in_the_same_home() {
+        let home = Path::new("/data/providers/codex/home");
+        let native = profile(home, &[]);
+        let adapter = acp_profile(home, &[]);
+        assert_eq!(native.args, ["app-server"]);
+        assert_eq!(native.env.len(), 1);
+        assert_eq!(native.env.get("CODEX_HOME"), adapter.env.get("CODEX_HOME"));
+        assert_eq!(native.files, adapter.files);
+        assert_eq!(native.removed, adapter.removed);
+        assert_eq!(native.folders, adapter.folders);
+        assert_eq!(native.session_mode, None);
     }
 
     #[test]

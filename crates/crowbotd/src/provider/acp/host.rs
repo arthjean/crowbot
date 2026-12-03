@@ -35,6 +35,7 @@ use super::{
     accept_sign_in, allow_once_outcome, approval_request, client_info, daemon_tool,
     decline_outcome, failure, translate,
 };
+use crate::provider::codex::app_server::{self, AccountWatch};
 use crate::provider::start_clock::{Phase, StartClock};
 use crate::tools::Registry;
 
@@ -59,6 +60,23 @@ pub struct HostStart {
     pub profile: AgentProfile,
     pub launch: Launch,
     pub signed_in: bool,
+    pub protocol: HostProtocol,
+}
+
+/// The protocol the daemon speaks to a host's agent.
+pub enum HostProtocol {
+    /// The Agent Client Protocol: Claude, Grok, and a custom agent.
+    Acp,
+    /// Codex's own `app-server` protocol (`provider/codex/app_server.rs`),
+    /// with what the host tells the daemon of the provider's account.
+    AppServer(AccountWatch),
+}
+
+/// The running agent of a host, as its sessions reach it.
+#[derive(Clone)]
+pub enum HostAgent {
+    Acp(Arc<Live>),
+    AppServer(Arc<app_server::Live>),
 }
 
 /// The running agent of a host, shared by its sessions.
@@ -222,7 +240,7 @@ impl Route {
 #[derive(Clone)]
 enum Status {
     Starting,
-    Ready(Arc<Live>),
+    Ready(HostAgent),
     /// The host ended, or never started: the message and the cause.
     Ended(String, Option<FailureCause>),
     /// The session that was to start the host stopped first: a session that
@@ -303,7 +321,7 @@ impl Drop for Place {
 
 /// A session's hold on a running host.
 pub struct HostLease {
-    pub(super) live: Arc<Live>,
+    pub(crate) agent: HostAgent,
     _place: Place,
 }
 
@@ -491,9 +509,9 @@ async fn ready(place: Place, mut status: watch::Receiver<Status>) -> Result<Host
     loop {
         let now = status.borrow_and_update().clone();
         match now {
-            Status::Ready(live) => {
+            Status::Ready(agent) => {
                 return Ok(HostLease {
-                    live,
+                    agent,
                     _place: place,
                 });
             }
@@ -544,10 +562,28 @@ impl Starter {
         let running = hosts.clone();
         let task = tokio::spawn(async move {
             let ready = running.clone();
-            let result = run_host(start, clock, stopped, move |live| {
-                ready.set_status(id, Status::Ready(live));
-            })
-            .await;
+            let on_ready = move |agent| {
+                ready.set_status(id, Status::Ready(agent));
+            };
+            let result = match start.protocol {
+                HostProtocol::Acp => {
+                    run_host(
+                        start.profile,
+                        start.launch,
+                        start.signed_in,
+                        clock,
+                        stopped,
+                        move |live| on_ready(HostAgent::Acp(live)),
+                    )
+                    .await
+                }
+                HostProtocol::AppServer(account) => {
+                    app_server::run_host(&start.profile, &start.launch, account, clock, stopped, {
+                        move |live| on_ready(HostAgent::AppServer(live))
+                    })
+                    .await
+                }
+            };
             let failure = match result {
                 Ok(()) => SessionFailure::plain("the agent was stopped"),
                 Err(failure) => failure,
@@ -573,16 +609,13 @@ impl Starter {
 /// answered `initialize` (and accepted its sign-in, for an agent that wants
 /// it named), `on_ready` gets what its sessions share.
 async fn run_host(
-    start: HostStart,
+    profile: AgentProfile,
+    launch: Launch,
+    signed_in: bool,
     clock: StartClock,
     stopped: oneshot::Receiver<()>,
     on_ready: impl FnOnce(Arc<Live>) + Send + 'static,
 ) -> Result<(), SessionFailure> {
-    let HostStart {
-        profile,
-        launch,
-        signed_in,
-    } = start;
     let routes: Routes = Arc::default();
     let (ended, ended_receiver) = watch::channel(false);
     let updates = routes.clone();
@@ -663,7 +696,7 @@ async fn run_host(
 }
 
 /// The error of a session whose host's agent ended under it.
-pub(super) fn agent_ended(provider: &str) -> SessionFailure {
+pub(crate) fn agent_ended(provider: &str) -> SessionFailure {
     SessionFailure::plain(format!("The agent process of {provider} ended."))
 }
 

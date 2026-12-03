@@ -25,13 +25,16 @@ use crate::guard::{
     SESSION_IDLE_LIMIT, SUMMARY_REFUSAL, StopNote,
 };
 use crate::handoff::{self, HANDOFF_CHARACTERS};
-use crate::mcp::{SessionEndpoint, ToolSignal};
+use crate::mcp::{DirectTools, SessionEndpoint, SessionTools, ToolSignal};
 use crate::prompt::{Audience, Sections};
-use crate::provider::acp::{
-    self, AgentEvent, ApprovalAnswer, LostSessionHandoff, SessionCommand, SessionConfig,
-    SessionFailure,
-};
 use crate::provider::start_clock::{Phase, StartClock};
+use crate::provider::{
+    self,
+    acp::{
+        AgentEvent, ApprovalAnswer, LostSessionHandoff, SessionCommand, SessionConfig,
+        SessionFailure,
+    },
+};
 use crate::routines::RUN_RETRY_DELAYS;
 use crate::store::{
     BotRow, Conversation, DelegationRow, EventsPage, GoalRow, MemoryWriter, ProviderSession,
@@ -352,7 +355,7 @@ struct Session {
     /// Who the sections are written for, fixed when the session starts.
     audience: Audience,
     /// The daemon's tools for this session. Dropped with the session.
-    _endpoint: Option<SessionEndpoint>,
+    _tools: Option<SessionTools>,
     /// The provider's id of the session, once the agent started it.
     provider_session_id: Option<String>,
     /// The size of the context the agent reported last.
@@ -477,7 +480,7 @@ struct Plan {
     /// tools, opened first so that the system prompt names only the tools
     /// the session reaches.
     generation: u64,
-    endpoint: Option<SessionEndpoint>,
+    tools: Option<SessionTools>,
     /// Times the phases of the start, from the skills projection on.
     clock: StartClock,
     /// The sections the resumed provider session saw last, which a session
@@ -1924,10 +1927,10 @@ impl Actor {
         clock.enter(Phase::Plan);
         self.generation += 1;
         let generation = self.generation;
-        let endpoint = self.open_endpoint(generation);
+        let tools = self.open_tools(generation, &provider);
         let audience = Audience {
             kind: self.session_kind(),
-            tools: endpoint.is_some(),
+            tools: tools.is_some(),
         };
         let snapshot = self.daemon.sections().snapshot(self.bot_id, &audience);
         let system_prompt = Sections::system_prompt(&bot.instructions, &snapshot);
@@ -1950,7 +1953,7 @@ impl Actor {
             audience,
             note,
             generation,
-            endpoint,
+            tools,
             clock,
             held_sections,
         })
@@ -1989,7 +1992,7 @@ impl Actor {
             audience,
             note,
             generation,
-            endpoint,
+            tools: session_tools,
             clock,
             held_sections,
         } = plan;
@@ -2050,7 +2053,8 @@ impl Actor {
         });
         let settings = bot.clone();
 
-        let mcp = endpoint.as_ref().map(SessionEndpoint::command);
+        let mcp = session_tools.as_ref().and_then(SessionTools::command);
+        let dynamic = session_tools.as_ref().and_then(SessionTools::direct);
         let tools = self.daemon.tools().clone();
         let (commands, mut command_receiver) = mpsc::unbounded_channel();
         let (events, mut event_receiver) = mpsc::unbounded_channel();
@@ -2085,12 +2089,13 @@ impl Actor {
                     system_prompt,
                     mcp,
                     tools,
+                    dynamic,
                     model: settings.model,
                     effort: settings.effort,
                     clock: clock.clone(),
                 };
                 first.append(&mut sent);
-                acp::run_session(host, config, first, command_receiver, events).await
+                provider::run_session(host, config, first, command_receiver, events).await
             };
             let (result, ()) = tokio::join!(session, forward);
             if result.is_err() {
@@ -2109,7 +2114,7 @@ impl Actor {
             task: task.abort_handle(),
             sections,
             audience,
-            _endpoint: endpoint,
+            _tools: session_tools,
             provider_session_id: None,
             context_used: None,
             compacted: false,
@@ -2172,9 +2177,11 @@ impl Actor {
         }
     }
 
-    /// The endpoint the session's bridge reaches the daemon's tools through.
-    /// A session whose endpoint cannot be made runs without them.
-    fn open_endpoint(&self, generation: u64) -> Option<SessionEndpoint> {
+    /// How the session reaches the daemon's tools: answered in the daemon
+    /// for a provider whose host calls them as its own requests (Codex,
+    /// EP-004 of the provider hosts PRD), else through the endpoint of a
+    /// bridge. A session whose endpoint cannot be made runs without them.
+    fn open_tools(&self, generation: u64, provider: &str) -> Option<SessionTools> {
         let (signals, mut received) = mpsc::unbounded_channel();
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
@@ -2191,13 +2198,21 @@ impl Actor {
             outputs: Outputs::default(),
             uses: self.uses.clone(),
         };
+        if self.daemon.speaks_app_server(provider) {
+            return Some(SessionTools::Direct(DirectTools::open(
+                self.daemon.tools().clone(),
+                context,
+                self.gate.clone(),
+                signals,
+            )));
+        }
         match SessionEndpoint::open(
             self.daemon.tools().clone(),
             context,
             self.gate.clone(),
             signals,
         ) {
-            Ok(endpoint) => Some(endpoint),
+            Ok(endpoint) => Some(SessionTools::Bridge(endpoint)),
             Err(error) => {
                 eprintln!(
                     "[crowbotd] conversation {}: the session runs without the daemon's tools: {error}",

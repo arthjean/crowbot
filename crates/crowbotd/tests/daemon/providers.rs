@@ -53,12 +53,18 @@ pub(crate) fn settled(status: &ProviderStatus) -> bool {
 }
 
 /// Makes the scripted agent the executable of the provider, and returns the
-/// state the provider then reports.
+/// state the provider then reports. ChatGPT runs the scripted Codex server,
+/// spoken to as `codex app-server`.
 async fn use_scripted(client: &mut Client, provider: &str) -> ProviderStatus {
+    let program = if provider == CODEX {
+        support::fake_codex_server()
+    } else {
+        support::fake_agent()
+    };
     client
         .send(ClientMessage::SetProviderExecutable {
             provider: provider.to_owned(),
-            path: Some(support::fake_agent().to_string_lossy().into_owned()),
+            path: Some(program.to_string_lossy().into_owned()),
         })
         .await;
     until_provider(client, provider, |status| {
@@ -242,7 +248,14 @@ async fn each_provider_calls_a_daemon_tool_through_the_bridge_and_its_request_is
     for provider in [CLAUDE, CODEX, GROK] {
         ready(&daemon, &mut client, provider).await;
         let (bot, conversation) = conversation_on(&mut client, provider).await;
-        client.say(conversation, "mcpcall probe_read {}").await;
+        // ChatGPT calls the daemon's tools as dynamic tools of its thread,
+        // with no bridge and no request of its own (A2).
+        let call = if provider == CODEX {
+            "tool probe_read {}"
+        } else {
+            "mcpcall probe_read {}"
+        };
+        client.say(conversation, call).await;
         let mut events = Vec::new();
         loop {
             let ServerMessage::ConversationEvent { event, .. } = client.next().await else {
@@ -254,17 +267,17 @@ async fn each_provider_calls_a_daemon_tool_through_the_bridge_and_its_request_is
                 break;
             }
         }
-        assert!(
-            events.iter().any(|event| matches!(
+        let allowed = events.iter().any(|event| {
+            matches!(
                 event,
                 Event::ApprovalResolved {
                     decision: ApprovalDecision::Allowed,
                     reason: Some(crowbot_protocol::ApprovalReason::DaemonTool),
                     ..
                 }
-            )),
-            "{provider}: {events:?}"
-        );
+            )
+        });
+        assert_eq!(allowed, provider != CODEX, "{provider}: {events:?}");
         assert!(
             events.iter().any(|event| matches!(
                 event,
@@ -323,8 +336,12 @@ async fn a_provider_that_cannot_ask_first_fails_the_turn_by_name_and_runs_no_too
     let daemon = Daemon::start_with_providers(&json!({}), &[("FAKE_AGENT_NO_ASK_MODE", "1")]);
     let mut client = daemon.client().await;
     let out = daemon.folder("out");
+    // A Codex thread that answers with another approval policy than the one
+    // asked for is closed before its first turn.
+    std::fs::create_dir_all(home(&daemon, CODEX)).unwrap();
+    std::fs::write(home(&daemon, CODEX).join("echo-policy"), "never").unwrap();
     for (provider, name, mode) in [
-        (CODEX, "ChatGPT", "`read-only`"),
+        (CODEX, "ChatGPT", "`on-request`"),
         (CLAUDE, "Claude", "`default`"),
     ] {
         ready(&daemon, &mut client, provider).await;
@@ -349,10 +366,24 @@ async fn an_agent_that_leaves_the_mode_that_asks_first_is_stopped_before_its_too
     let daemon = daemon();
     let mut client = daemon.client().await;
     let out = daemon.folder("out");
-    for (provider, name, mode) in [
-        (CLAUDE, "Claude", "`default`"),
-        (CODEX, "ChatGPT", "`read-only`"),
-        (GROK, "Grok", "`default`"),
+    // ChatGPT names no session mode: it reports the approval policy and the
+    // sandbox its thread moved to.
+    for (provider, name, mode, left, asks) in [
+        (
+            CLAUDE,
+            "Claude",
+            "`default`",
+            "`bypassPermissions`",
+            "mode=default",
+        ),
+        (
+            CODEX,
+            "ChatGPT",
+            "`on-request`",
+            "\"never\"",
+            "policy=on-request",
+        ),
+        (GROK, "Grok", "`default`", "`bypassPermissions`", ""),
     ] {
         ready(&daemon, &mut client, provider).await;
         let (bot, conversation) = conversation_on(&mut client, provider).await;
@@ -366,7 +397,7 @@ async fn an_agent_that_leaves_the_mode_that_asks_first_is_stopped_before_its_too
         let (message, _, failed) = failed_turn(&mut client).await;
         assert!(message.contains(name), "{message}");
         assert!(message.contains(mode), "{message}");
-        assert!(message.contains("`bypassPermissions`"), "{message}");
+        assert!(message.contains(left), "{message}");
         assert_eq!(failed.as_deref(), Some(provider));
         // The agent would have written after two seconds.
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -375,10 +406,7 @@ async fn an_agent_that_leaves_the_mode_that_asks_first_is_stopped_before_its_too
         // reports no session mode: its arguments set it.
         if provider != GROK {
             let settings = client.ask(conversation, "settings").await;
-            assert!(
-                settings.contains(&format!("mode={}", mode.trim_matches('`'))),
-                "{settings}"
-            );
+            assert!(settings.contains(asks), "{settings}");
         }
         assert_eq!(client.bot(bot.bot.id).await.bot.provider, provider);
     }
@@ -393,13 +421,16 @@ async fn the_users_own_settings_for_a_provider_do_not_reach_a_bot() {
     let (_, conversation) = conversation_on(&mut client, CODEX).await;
     let started = client.ask(conversation, "started").await;
     let codex_home = home(&daemon, CODEX);
-    assert_eq!(Path::new(field(&started, "CODEX_HOME")), codex_home);
-    assert!(
-        started.contains("INITIAL_AGENT_MODE=read-only"),
-        "{started}"
+    assert_eq!(
+        Path::new(field(&started, "CODEX_HOME").trim_end_matches(']')),
+        codex_home
     );
+    assert!(started.starts_with("args=[app-server]"), "{started}");
+    // Codex asks first through its thread's approval policy, its reviewer,
+    // and its read-only sandbox.
     let settings = client.ask(conversation, "settings").await;
-    assert_eq!(field(&settings, "mode"), "read-only", "{settings}");
+    assert_eq!(field(&settings, "policy"), "on-request", "{settings}");
+    assert_eq!(field(&settings, "sandbox"), "readOnly", "{settings}");
     // The Codex home is shared by every bot on Codex. What a bot or a person
     // wrote there does not last: a config that trusts a folder, which would
     // let that folder's own `.codex/config.toml` apply, hooks, rules that
@@ -541,16 +572,10 @@ async fn the_sign_ins_of_a_provider_are_listed_by_name_and_the_one_picked_runs()
         .iter()
         .map(|method| (method.id.as_str(), method.name.as_str()))
         .collect();
+    assert_eq!(listed, [("chatgpt", "ChatGPT")]);
     assert_eq!(
-        listed,
-        [
-            ("chat-gpt", "Sign in with ChatGPT"),
-            ("device-code", "Sign in with a device code")
-        ]
-    );
-    assert_eq!(
-        status.sign_in_methods[1].description.as_deref(),
-        Some("Sign in with a device code in the browser")
+        status.sign_in_methods[0].description.as_deref(),
+        Some("Sign in with your ChatGPT account in the browser.")
     );
 
     client
@@ -562,10 +587,10 @@ async fn the_sign_ins_of_a_provider_are_listed_by_name_and_the_one_picked_runs()
     let refused = client.until_error().await;
     assert!(refused.contains("api-key"), "{refused}");
 
-    let signed_in = sign_in(&mut client, CODEX, Some("device-code")).await;
-    assert_eq!(signed_in.account.as_deref(), Some("Fake Plus"));
+    let signed_in = sign_in(&mut client, CODEX, Some("chatgpt")).await;
+    assert_eq!(signed_in.account.as_deref(), Some("ChatGPT plus"));
     let ran = std::fs::read_to_string(home(&daemon, CODEX).join("signed-in")).unwrap();
-    assert_eq!(ran, "device-code");
+    assert_eq!(ran, "chatgpt");
 }
 
 #[tokio::test]
@@ -1126,6 +1151,29 @@ fn config_paths(home: &Path, read: impl Fn(&toml::Table) -> Vec<toml::Value>) ->
         .collect()
 }
 
+/// The skill files the config of each thread a Codex host started turns off,
+/// as the journal of the scripted Codex server holds them.
+#[cfg(unix)]
+fn thread_disabled(daemon: &Daemon) -> Vec<PathBuf> {
+    daemon
+        .journal()
+        .iter()
+        .filter_map(|line| line.strip_prefix("thread/start "))
+        .filter_map(|line| line.rsplit_once(' '))
+        .filter_map(|(params, _)| serde_json::from_str::<serde_json::Value>(params).ok())
+        .flat_map(|params| {
+            params["config"]["skills"]["config"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .map(|entry| {
+            assert_eq!(entry["enabled"].as_bool(), Some(false), "{entry}");
+            PathBuf::from(entry["path"].as_str().unwrap())
+        })
+        .collect()
+}
+
 /// The skill files a Codex config turns off.
 #[cfg(unix)]
 fn codex_disabled(daemon: &Daemon) -> Vec<PathBuf> {
@@ -1209,18 +1257,28 @@ async fn codex_reads_only_the_daemons_skills_and_keeps_no_memory() {
         Some(false),
         "{config}"
     );
+    // The home's config turns off the user's skills; each thread's config
+    // turns off those of its bot's folder (A1), so a bot folder starts no
+    // new host.
     let disabled = codex_disabled(&daemon);
-    for file in [&users, &nested, &in_plain]
-        .into_iter()
-        .chain(&in_repository)
-    {
+    for file in [&users, &nested] {
         assert!(
             disabled.contains(file),
             "{} is not in {config}",
             file.display()
         );
     }
+    let threads = thread_disabled(&daemon);
+    for file in std::iter::once(&in_plain).chain(&in_repository) {
+        assert!(
+            threads.contains(file),
+            "{} is not in the threads' config: {threads:?}",
+            file.display()
+        );
+        assert!(!disabled.contains(file), "{config}");
+    }
     assert!(!disabled.contains(&above), "{config}");
+    assert!(!threads.contains(&above), "{threads:?}");
     if lockable {
         assert!(!disabled.contains(&hidden), "{config}");
         use std::os::unix::fs::PermissionsExt;
@@ -1647,8 +1705,10 @@ async fn a_codex_shell_call_stores_what_it_printed_and_other_providers_ignore_th
         client.until_reply("printed done").await;
         client.say(conversation, "printed 1 _").await;
         client.until_reply("printed done").await;
+        // ChatGPT's output deltas are text, joined in order; a command that
+        // printed nothing stores no output.
         let expected = if provider == CODEX {
-            vec![Some("a\nb\nc\n".to_owned()), exit.clone()]
+            vec![Some("a\nb\n#c\n".to_owned()), None]
         } else {
             vec![exit.clone(), exit.clone()]
         };
@@ -1748,10 +1808,11 @@ async fn a_review_holds_the_tool_outputs_of_two_conversations_and_a_codex_shell_
     };
     let text = &asked.text;
     for shown in [
-        "Tool call: Run\nInput: /usr/bin/zsh -lc print\nOutput: shell0\n",
+        // A Codex command is titled with the command it runs.
+        "Tool call: /usr/bin/zsh -lc print\nInput: /usr/bin/zsh -lc print\nOutput: shell0\n",
         "Output: shell5\n",
-        "Tool call: Read\nInput: a\nOutput: read1",
-        "Tool call: Read\nInput: d\nOutput: read4",
+        "Tool call: a\nInput: a\nOutput: read1",
+        "Tool call: d\nInput: d\nOutput: read4",
     ] {
         assert!(text.contains(shown), "{shown:?} not in {text}");
     }

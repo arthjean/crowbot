@@ -1,6 +1,6 @@
 //! The pinned runtimes. A hash here is the SHA-256 of the file its publisher
 //! serves at the address next to it: the value the publisher gives for the
-//! Claude agent and for Bun (GitHub release digests), and the value computed
+//! Claude agent (GitHub release digests), and the value computed
 //! from one download on 2026-11-15 for the others.
 
 use std::collections::BTreeMap;
@@ -17,12 +17,7 @@ pub const PLATFORMS: [&str; 6] = [
 ];
 
 const CLAUDE_VERSION: &str = "0.107.0";
-const CODEX_ADAPTER_VERSION: &str = "2.6.0";
-const CODEX_ADAPTER_SHA256: &str =
-    "8d754b69e58ec0b3820039cefe0987cb059b2ef439d20415a5e875056abaebe3";
-const CODEX_ADAPTER_BYTES: u64 = 407881;
 const CODEX_VERSION: &str = "0.166.0";
-const BUN_VERSION: &str = "1.4.4";
 const GROK_VERSION: &str = "1.0.77";
 
 fn platform() -> Option<&'static str> {
@@ -127,97 +122,56 @@ fn claude(platform: &str) -> Option<RuntimeSpec> {
     })
 }
 
+/// Codex alone, spoken to as `codex app-server` (`provider/codex/app_server.rs`):
+/// no adapter and no Bun. The program is the native binary of the npm
+/// package of the platform; the profile adds `app-server`.
 fn codex(platform: &str) -> Option<RuntimeSpec> {
-    let (bun, bun_sha256, bun_bytes, cli, cli_sha256, cli_bytes) = match platform {
+    let (cli, cli_sha256, cli_bytes) = match platform {
         "windows-x64" => (
-            "windows-x64-baseline",
-            "0f20ce6674d4f2dbcc8c5d59fdf99f7ba45f8c3b367e0f5781cbfa30a1c78d99",
-            54_731_686,
             "win32-x64",
             "47d74aed875a3c01315f042152329ae09b0bd9d26a3285802d1c85aeadce083e",
             180_706_795,
         ),
         "windows-arm64" => (
-            "windows-aarch64",
-            "2d57a0eec0cb44d95c918c3f9734f60455a1306ae5085d76fc68f44e3ee30d09",
-            49_392_935,
             "win32-arm64",
             "0af3dbf9675d199026e75d0c01ccbd231ece959ec0ff8207a5db8b4d625e0d00",
             168_971_160,
         ),
         "linux-x64" => (
-            "linux-x64-baseline",
-            "e0446eb55995772eb9894bebae9a6be368d985a8b9271ee124486f9946eedd76",
-            51_794_559,
             "linux-x64",
             "cbc00a26d3d0e2ceefc4be8891f8a81ef1e349b3b175bc0ae308762bc001fd93",
             172_325_449,
         ),
         "linux-arm64" => (
-            "linux-aarch64",
-            "baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e",
-            51_644_673,
             "linux-arm64",
             "9044e840397864fc6c539d13719b25fb26abb35d5353366cbabf7b4555406acd",
             164_402_913,
         ),
         "macos-x64" => (
-            "darwin-x64-baseline",
-            "d4a155adfbfd09155eb3ba05c9e3a544f39297d7a68616d3c7759f67ab5c47dc",
-            43_442_607,
             "darwin-x64",
             "588aad29a4779badc894daeb2e43757ed01d213366fd931fd9a5ec47f7e31e14",
             156_633_428,
         ),
         "macos-arm64" => (
-            "darwin-aarch64",
-            "c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510",
-            40_323_673,
             "darwin-arm64",
             "181d2eda8addbeca0b689c996df207293947928bdd9c88a097837ae1c7e69ca5",
             147_077_955,
         ),
         _ => return None,
     };
-    let exe = exe(platform);
     Some(RuntimeSpec {
-        name: "codex-acp".to_owned(),
-        version: format!("{CODEX_ADAPTER_VERSION}-codex-{CODEX_VERSION}-bun-{BUN_VERSION}"),
-        artifacts: vec![
-            artifact(
-                format!(
-                    "https://github.com/oven-sh/bun/releases/download/bun-v{BUN_VERSION}/bun-{bun}.zip"
-                ),
-                bun_sha256,
-                bun_bytes,
-                Unpack::Zip,
-                "bun",
-            ),
-            artifact(
-                format!(
-                    "https://registry.npmjs.org/@agentclientprotocol/codex-acp/-/codex-acp-{CODEX_ADAPTER_VERSION}.tgz"
-                ),
-                CODEX_ADAPTER_SHA256,
-                CODEX_ADAPTER_BYTES,
-                Unpack::TarGz,
-                "adapter",
-            ),
-            artifact(
-                format!(
-                    "https://registry.npmjs.org/@openai/codex/-/codex-{CODEX_VERSION}-{cli}.tgz"
-                ),
-                cli_sha256,
-                cli_bytes,
-                Unpack::TarGz,
-                "codex",
-            ),
-        ],
-        program: format!("bun/*/bun{exe}"),
-        args: vec!["{root}/adapter/package/dist/index.js".to_owned()],
-        env: BTreeMap::from([(
-            "CODEX_PATH".to_owned(),
-            format!("{{root}}/codex/package/vendor/*/bin/codex{exe}"),
-        )]),
+        name: "codex".to_owned(),
+        version: CODEX_VERSION.to_owned(),
+        artifacts: vec![artifact(
+            format!("https://registry.npmjs.org/@openai/codex/-/codex-{CODEX_VERSION}-{cli}.tgz"),
+            cli_sha256,
+            cli_bytes,
+            Unpack::TarGz,
+            "codex",
+        )],
+        program: format!("codex/package/vendor/*/bin/codex{}", exe(platform)),
+        args: Vec::new(),
+        env: BTreeMap::new(),
     })
 }
 

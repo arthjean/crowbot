@@ -43,16 +43,27 @@ fn entries(daemon: &Daemon, from: usize, entry: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a line of the journal opens a session: an ACP session, or a
+/// thread of the scripted Codex server.
+fn opens(line: &str) -> bool {
+    [
+        "session/new ",
+        "session/resume ",
+        "thread/start ",
+        "thread/resume ",
+    ]
+    .iter()
+    .any(|entry| line.starts_with(entry))
+}
+
 /// The process of the last session opened after the first `from` lines.
 fn last_opened(daemon: &Daemon, from: usize) -> String {
-    let line = daemon.until_journal(from, |line| {
-        line.starts_with("session/new ") || line.starts_with("session/resume ")
-    });
+    let line = daemon.until_journal(from, opens);
     let opened: Vec<String> = daemon
         .journal()
         .into_iter()
         .skip(from)
-        .filter(|line| line.starts_with("session/new ") || line.starts_with("session/resume "))
+        .filter(|line| opens(line))
         .collect();
     pid(opened.last().unwrap_or(&line)).to_owned()
 }
@@ -358,26 +369,28 @@ async fn an_agent_that_takes_session_options_gets_the_model_in_session_new() {
 
 #[tokio::test]
 async fn an_agent_that_takes_session_options_gets_the_level_in_session_new() {
+    // ChatGPT is spoken to natively (EP-004): Grok is the ACP agent with
+    // levels.
     let daemon = Daemon::start_with_providers(
         &serde_json::json!({}),
         &[("FAKE_AGENT_SESSION_OPTIONS", "1")],
     );
     let mut client = daemon.client().await;
-    ready(&daemon, &mut client, CODEX).await;
+    ready(&daemon, &mut client, GROK).await;
     let bot = client
         .create_bot(BotDraft {
             name: "Ada".to_owned(),
-            provider: Some(CODEX.to_owned()),
-            model: Some("gpt-smart".to_owned()),
-            effort: Some("high".to_owned()),
+            provider: Some(GROK.to_owned()),
+            model: Some("grok-smart".to_owned()),
+            effort: Some("low".to_owned()),
             ..BotDraft::default()
         })
         .await;
     let conversation = bot.current_conversation_id;
     client.open(conversation).await;
     let settings = client.ask(conversation, "settings").await;
-    assert_eq!(field(&settings, "model"), "gpt-smart", "{settings}");
-    assert_eq!(field(&settings, "effort"), "high", "{settings}");
+    assert_eq!(field(&settings, "model"), "grok-smart", "{settings}");
+    assert_eq!(field(&settings, "effort"), "low", "{settings}");
     let journal = daemon.journal();
     assert_eq!(
         entries(&daemon, 0, "session/options").len(),
@@ -468,11 +481,16 @@ async fn a_new_bot_folder_starts_a_new_grok_host_and_the_old_one_drains() {
 }
 
 /// Copies the scripted agent to a program of another path.
-fn agent_copy(daemon: &Daemon) -> String {
-    let copy = daemon
-        .folder("programs")
-        .join(support::fake_agent().file_name().unwrap());
-    std::fs::copy(support::fake_agent(), &copy).unwrap();
+/// A copy of the scripted program of the provider: the Codex server for
+/// ChatGPT, the scripted agent otherwise.
+fn agent_copy(daemon: &Daemon, provider: &str) -> String {
+    let program = if provider == CODEX {
+        support::fake_codex_server()
+    } else {
+        support::fake_agent()
+    };
+    let copy = daemon.folder("programs").join(program.file_name().unwrap());
+    std::fs::copy(program, &copy).unwrap();
     copy.to_string_lossy().into_owned()
 }
 
@@ -498,7 +516,7 @@ async fn a_new_executable_opens_the_next_session_on_a_new_host() {
     client.ask(first, "say first").await;
     let old_host = last_opened(&daemon, 0);
 
-    let copy = agent_copy(&daemon);
+    let copy = agent_copy(&daemon, CODEX);
     set_executable(&mut client, CODEX, &copy).await;
     let mark = daemon.journal().len();
     let (_, second) = conversation_on(&mut client, CODEX).await;
@@ -536,11 +554,14 @@ async fn a_new_generation_that_fails_to_start_fails_its_turn_and_the_old_host_ru
         "{:?}",
         ended[&new]
     );
-    // The old host's turn ends well, and its session runs on there.
+    // The old host's turn ends well, and its thread runs on there.
     assert_eq!(ended[&old].1, Event::TurnEnded(TurnEnd::Completed));
     let mark = daemon.journal().len();
     assert_eq!(client.ask(old, "say still").await, "still");
-    assert_eq!(daemon.journal()[mark..], [format!("prompt {old_host}")]);
+    let after = &daemon.journal()[mark..];
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(after[0].starts_with("turn/start "), "{after:?}");
+    assert_eq!(pid(&after[0]), old_host);
 }
 
 // US-005: a host starts, stops, and fails on its own.
@@ -746,10 +767,18 @@ async fn a_session_that_leaves_the_mode_that_asks_first_closes_alone() {
     let Event::TurnFailed { message, .. } = end else {
         panic!("{end:?}");
     };
-    assert!(message.contains("left the session mode"), "{message}");
+    assert!(
+        message.contains("instead of the approval policy"),
+        "{message}"
+    );
     assert!(!target.exists());
-    daemon.until_journal(0, |line| line == format!("session/close {host}"));
+    daemon.until_journal(0, |line| {
+        line.starts_with("thread/unsubscribe ") && pid(line) == host
+    });
     let mark = daemon.journal().len();
     assert_eq!(client.ask(staying, "say still").await, "still");
-    assert_eq!(daemon.journal()[mark..], [format!("prompt {host}")]);
+    let after = &daemon.journal()[mark..];
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(after[0].starts_with("turn/start "), "{after:?}");
+    assert_eq!(pid(&after[0]), host);
 }

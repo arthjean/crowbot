@@ -676,3 +676,58 @@ prewarm it waited for), and the first `world_state.build` (`request_wait`);
 the last two figures above were read from the log of this run with those
 definitions. A turn that does not complete is printed as failed with its
 error.
+
+## The native Codex host (EP-004 of the provider hosts PRD)
+
+Since EP-004, ChatGPT runs on one `codex app-server` per host generation,
+spoken to natively (`provider/codex/app_server.rs`, `app_server/thread.rs`),
+and `codex-acp` no longer runs. What the daemon does with the findings
+above:
+
+- **Approvals.** Each thread starts and resumes, and each turn starts, with
+  `approvalPolicy` `on-request`, `approvalsReviewer` `user`, the sandbox
+  `read-only` (`sandboxPolicy` `readOnly` with no network on `turn/start`). A
+  thread whose answer, or a `thread/settings/updated`, names other values
+  fails its turn by the values it reports and is unsubscribed; no tool runs.
+  The daemon answers `accept`, `decline`, or `cancel`, and a permission
+  request with what was asked (allowed) or nothing (declined), always with
+  scope `turn`; never `acceptForSession`, scope `session`, or an amendment
+  of Codex's policy. A stop sends `turn/interrupt` before it answers the
+  waiting requests with `cancel`. A command approval's
+  `additionalPermissions` writes are read as an edit of those files for the
+  floors (as the ACP path read the locations codex-acp gave them), a
+  network approval names its host to the person, and one whose
+  `availableDecisions` hold no `accept` is declined as `NoAllowOnce`.
+- **Questions with no allow-once answer.** `item/tool/requestUserInput`
+  gets `{"answers": {}}` (the protocol has no `cancel` value, which the PRD
+  named) and an elicitation `decline`; each is recorded as `NoAllowOnce`.
+  `account/chatgptAuthTokens/refresh` and `attestation/generate` get an
+  error: the daemon holds no token. The legacy requests are denied, and an
+  unknown one gets `-32601`.
+- **Daemon tools** reach Codex as the thread's `dynamicTools`, the same
+  list and schemas `tools/list` gives for the session's kind, and each
+  `item/tool/call` runs in the daemon for the thread's bot and conversation,
+  with no `--mcp-bridge` process. A thread that `codex-acp` opened and that
+  resumes natively (A9) carries no dynamic tools: Codex keeps those of the
+  thread's start.
+- **Skills.** The home's `config.toml` turns off the user's skills
+  (`.agents/skills` of the home, `/etc/codex/skills`); each thread's
+  `config` turns off those of its bot's folder up to its repository's root
+  (A1). So a new bot or a new `SKILL.md` in a bot's folder starts no new
+  host, whose generation hashes the home's files.
+- **Models** come from `model/list`. A bot's model the list does not hold
+  runs on the default with a `ModelUnavailable` event, read before
+  `thread/start`, since Codex accepts any model there.
+- **Sign-in.** `account/login/start` with type `chatgpt` gives the page,
+  which the daemon passes to the clients (Codex opens no browser for it);
+  `account/login/completed` ends it, and an `account/updated` with no
+  `authMode` shows the provider signed out on every client and retires the
+  host.
+- **Runtime.** The pinned runtime is the npm package of Codex for the
+  platform alone (`runtime/pins.rs`), started with `app-server`; Bun and the
+  adapter are gone, and an older runtime folder is left on disk unrun. An
+  executable a person sets for ChatGPT must answer `app-server --help`.
+- **Tests.** A debug daemon takes `--codex-server <command json>`, the
+  scripted server `examples/fake_codex_server.rs`; a release build refuses
+  the flag. With `--agent` and no `--codex-server`, ChatGPT runs the agent
+  over ACP with the adapter's profile.

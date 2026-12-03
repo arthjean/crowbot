@@ -590,6 +590,9 @@ pub struct SessionConfig {
     pub mcp: Option<ServerCommand>,
     /// The daemon's tools, to name the effect of a call to one of them.
     pub tools: Arc<Registry>,
+    /// The daemon's tools a host answers in the daemon, for a session with
+    /// no bridge (`mcp` is then `None`): Codex's dynamic tools.
+    pub dynamic: Option<Arc<crate::mcp::ToolSession>>,
     /// The model the session runs on. `None` keeps the agent's default.
     pub model: Option<String>,
     /// The reasoning level. `None` keeps the agent's default.
@@ -1099,8 +1102,13 @@ pub async fn run_session(
         model,
         effort,
         clock,
+        dynamic: _,
     } = config;
-    let live = lease.live.clone();
+    let host::HostAgent::Acp(live) = lease.agent.clone() else {
+        return Err(SessionFailure::plain(
+            "The host of this provider does not speak the Agent Client Protocol.",
+        ));
+    };
     let agent = &live.profile;
     let connection = live.connection.clone();
     let capabilities = &live.capabilities;

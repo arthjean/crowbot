@@ -177,6 +177,9 @@ pub struct Daemon {
     data_dir: PathBuf,
     /// The agent command given to the daemon, which every bot then runs.
     command: Option<String>,
+    /// The program a debug build speaks to as `codex app-server` for
+    /// ChatGPT, in place of the runtime (`--codex-server`).
+    codex_server: Option<String>,
     runtimes: Runtimes,
     state: Mutex<State>,
     /// Held from the check of a daemon-started turn against the bot's
@@ -206,6 +209,7 @@ impl Daemon {
         bots_dir: PathBuf,
         data_dir: PathBuf,
         command: Option<String>,
+        codex_server: Option<String>,
         runtimes: Runtimes,
     ) -> Self {
         let paused = paused_file(&data_dir);
@@ -241,6 +245,7 @@ impl Daemon {
             bots_dir,
             data_dir,
             command,
+            codex_server,
             runtimes,
             state: Mutex::new(State {
                 paused_shown: paused,

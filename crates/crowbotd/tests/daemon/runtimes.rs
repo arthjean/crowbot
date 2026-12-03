@@ -50,10 +50,15 @@ impl Publisher {
     }
 
     fn on(listener: TcpListener, pause: Duration) -> Self {
+        Self::serving(listener, pause, runtime())
+    }
+
+    /// Serves `body` in place of the scripted agent.
+    fn serving(listener: TcpListener, pause: Duration, body: Vec<u8>) -> Self {
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(AtomicUsize::new(0));
         let counted = requests.clone();
-        let body = Arc::new(runtime());
+        let body = Arc::new(body);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 counted.fetch_add(1, Ordering::SeqCst);
@@ -740,4 +745,123 @@ async fn a_runtime_can_be_installed_before_the_first_turn() {
     assert_eq!(answered.reply, "caw");
     assert!(answered.downloads.is_empty());
     assert_eq!(publisher.requests(), 1);
+}
+
+// US-014 of the provider hosts PRD: the Codex runtime is Codex alone.
+
+/// A Codex runtime of the shape of the pinned one: the npm package of the
+/// platform, whose native program is the scripted Codex server.
+#[cfg(unix)]
+fn codex_package() -> Vec<u8> {
+    let program = std::fs::read(support::fake_codex_server()).unwrap();
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(program.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    archive
+        .append_data(
+            &mut header,
+            "package/vendor/x86_64-unknown-linux-musl/bin/codex",
+            program.as_slice(),
+        )
+        .unwrap();
+    archive.into_inner().unwrap().finish().unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_codex_runtime_is_codex_alone_started_with_app_server_and_an_old_adapter_stays_unrun() {
+    let package = codex_package();
+    let publisher = Publisher::serving(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        Duration::ZERO,
+        package.clone(),
+    );
+    let manifest = json!({
+        "codex": {
+            "name": "codex",
+            "version": "0.166.0-test",
+            "artifacts": [{
+                "url": format!("http://127.0.0.1:{}/codex.tgz", publisher.port),
+                "sha256": sha256(&package),
+                "bytes": package.len(),
+                "unpack": "tar_gz",
+                "into": "codex"
+            }],
+            "program": "codex/package/vendor/*/bin/codex"
+        }
+    });
+    let daemon = Daemon::start_with_providers(&manifest, &[]);
+    // The runtime of the adapter a daemon before the native host installed:
+    // its folder stays, and nothing of it runs.
+    let runtimes = daemon.data_dir().join("runtimes").join("codex");
+    let old = runtimes.join("2.6.0-codex-0.166.0-bun-1.4.4");
+    let ran = daemon.folder("old").join("ran");
+    let bun = old.join("bun").join("bun-linux-x64-baseline").join("bun");
+    std::fs::create_dir_all(bun.parent().unwrap()).unwrap();
+    std::fs::write(&bun, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let home = daemon
+        .data_dir()
+        .join("providers")
+        .join("codex")
+        .join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("signed-in"), "earlier").unwrap();
+
+    let mut client = daemon.client().await;
+    let bot = client
+        .create_bot(BotDraft {
+            name: "Atlas".to_owned(),
+            provider: Some("codex".to_owned()),
+            ..BotDraft::default()
+        })
+        .await;
+    let conversation = bot.current_conversation_id;
+    client.open(conversation).await;
+    let started = client.ask(conversation, "started").await;
+    assert!(started.starts_with("args=[app-server]"), "{started}");
+    let installed = runtimes.join("0.166.0-test");
+    assert!(
+        started.contains(&format!(
+            "program={}",
+            installed
+                .join("codex/package/vendor/x86_64-unknown-linux-musl/bin/codex")
+                .display()
+        )),
+        "{started}"
+    );
+    assert_eq!(publisher.requests(), 1);
+    // One file downloaded: no Bun and no adapter in the install.
+    let files: Vec<String> = walk(&installed)
+        .iter()
+        .map(|path| path.strip_prefix(&installed).unwrap().display().to_string())
+        .collect();
+    assert!(
+        !files
+            .iter()
+            .any(|file| file.contains("bun") || file.contains("acp") || file.contains("adapter")),
+        "{files:?}"
+    );
+    assert!(bun.exists());
+    assert!(!ran.exists());
+}
+
+fn walk(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
 }

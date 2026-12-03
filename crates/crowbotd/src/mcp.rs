@@ -87,14 +87,67 @@ pub struct ServerCommand {
 /// for each request.
 pub struct SessionEndpoint {
     endpoint: Endpoint,
-    ended: Arc<AtomicBool>,
+    session: Arc<ToolSession>,
     accepting: JoinHandle<()>,
 }
 
 impl Drop for SessionEndpoint {
     fn drop(&mut self) {
-        self.ended.store(true, Ordering::SeqCst);
+        self.session.end();
         self.accepting.abort();
+    }
+}
+
+/// The daemon's tools of a session that calls them with no bridge: a
+/// native Codex thread, whose dynamic tools the host answers in the daemon.
+/// Dropping it ends the session's tools, as dropping an endpoint does.
+pub struct DirectTools(Arc<ToolSession>);
+
+impl DirectTools {
+    pub fn open(
+        registry: Arc<Registry>,
+        context: ToolContext,
+        gate: TurnGate,
+        signals: mpsc::UnboundedSender<ToolSignal>,
+    ) -> Self {
+        Self(ToolSession::new(registry, context, gate, signals))
+    }
+
+    pub fn session(&self) -> Arc<ToolSession> {
+        self.0.clone()
+    }
+}
+
+impl Drop for DirectTools {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// How the daemon's tools reach a provider session.
+pub enum SessionTools {
+    /// Through the MCP bridge of an endpoint of the session's own.
+    Bridge(SessionEndpoint),
+    /// Answered in the daemon, as the agent's own requests (Codex).
+    Direct(DirectTools),
+}
+
+impl SessionTools {
+    /// The bridge the agent starts as its MCP server, for a session that
+    /// has one.
+    pub fn command(&self) -> Option<ServerCommand> {
+        match self {
+            Self::Bridge(endpoint) => Some(endpoint.command()),
+            Self::Direct(_) => None,
+        }
+    }
+
+    /// The calls a session answers in the daemon, for one with no bridge.
+    pub fn direct(&self) -> Option<Arc<ToolSession>> {
+        match self {
+            Self::Bridge(_) => None,
+            Self::Direct(tools) => Some(tools.session()),
+        }
     }
 }
 
@@ -113,24 +166,18 @@ impl SessionEndpoint {
         }
         let endpoint = session_endpoint();
         let mut listener = Listener::bind(&endpoint)?;
-        let ended = Arc::new(AtomicBool::new(false));
-        let session = Arc::new(Session {
-            registry,
-            context,
-            gate,
-            signals,
-            ended: ended.clone(),
-        });
+        let session = ToolSession::new(registry, context, gate, signals);
+        let serving = session.clone();
         let accepting = tokio::spawn(async move {
             while let Ok((reader, writer)) = listener.accept().await {
                 // A connection outlives the listener, so that a bridge whose
                 // session ended is told so.
-                tokio::spawn(serve(session.clone(), reader, writer));
+                tokio::spawn(serve(serving.clone(), reader, writer));
             }
         });
         Ok(Self {
             endpoint,
-            ended,
+            session,
             accepting,
         })
     }
@@ -191,7 +238,11 @@ fn session_endpoint() -> Endpoint {
     }
 }
 
-struct Session {
+/// The daemon's tools for one provider session, whatever carries the calls:
+/// the MCP bridge of an endpoint (`SessionEndpoint`), or the dynamic tools
+/// of a native Codex thread (`provider/codex/app_server.rs`), which reach it
+/// with no bridge and no endpoint.
+pub struct ToolSession {
     registry: Arc<Registry>,
     context: ToolContext,
     /// Open while a turn of the conversation runs and no stop is asked.
@@ -200,9 +251,226 @@ struct Session {
     ended: Arc<AtomicBool>,
 }
 
+/// How a call ended, before a transport writes it.
+pub enum CallEnd {
+    /// The tool ran, or refused its arguments: its text, and whether it failed.
+    Done { text: String, failed: bool },
+    /// Nothing ran: the session, the turn, or the guards refused the call. A
+    /// JSON-RPC error of that code carries the message.
+    Refused { code: i64, message: String },
+}
+
+impl ToolSession {
+    pub fn new(
+        registry: Arc<Registry>,
+        context: ToolContext,
+        gate: TurnGate,
+        signals: mpsc::UnboundedSender<ToolSignal>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            context,
+            gate,
+            signals,
+            ended: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// The session ended: no call of it runs any more.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// The tools of the session as Codex's `thread/start` takes them in
+    /// `dynamicTools`: one function per tool, with the JSON schema of its
+    /// input, under the tool's own name.
+    pub fn dynamic_tools(&self) -> Vec<Value> {
+        self.registry
+            .for_kind(self.context.kind)
+            .map(|tool| {
+                let listing = tool.listing();
+                json!({
+                    "type": "function",
+                    "name": listing["name"],
+                    "description": listing["description"],
+                    "inputSchema": listing["inputSchema"],
+                })
+            })
+            .collect()
+    }
+
+    /// Runs one call of the agent: `call_id` is the agent's id of it, which
+    /// the turn's guards count it by.
+    pub async fn call(&self, name: &str, arguments: Value, call_id: Option<String>) -> CallEnd {
+        if self.ended.load(Ordering::SeqCst) {
+            return CallEnd::Refused {
+                code: INVALID_REQUEST,
+                message: "The session of this server ended, so its tools no longer run.".to_owned(),
+            };
+        }
+        let refuse = |message: String| {
+            self.signals
+                .send(ToolSignal::Refused {
+                    tool: name.to_owned(),
+                    message: message.clone(),
+                })
+                .ok();
+            CallEnd::Refused {
+                code: INVALID_PARAMS,
+                message,
+            }
+        };
+        let tool = self
+            .registry
+            .get(name)
+            .filter(|tool| tool.allows(self.context.kind));
+        let Some(tool) = tool else {
+            return refuse(
+                crate::delegation::closed_to(self.context.kind, name)
+                    .unwrap_or_else(|| format!("This session has no tool named {name}.")),
+            );
+        };
+        let shown_arguments = arguments.to_string();
+        let call = match tool.prepare(self.context.clone(), arguments) {
+            Ok(call) => call,
+            Err(message) => {
+                return CallEnd::Done {
+                    text: message,
+                    failed: true,
+                };
+            }
+        };
+        let permit = match self.gate.permit() {
+            Ok(permit) => permit,
+            Err(refusal) => {
+                return refuse(refusal.unwrap_or_else(|| {
+                    format!(
+                        "No turn of this conversation runs, or it is being stopped, so the tool {name} did not run."
+                    )
+                }));
+            }
+        };
+        // The turn's guards count the call before it runs: one past the
+        // bot's limit does not run, and stops the turn.
+        let (reply, admitted) = oneshot::channel();
+        let asked = self.signals.send(ToolSignal::Admit {
+            turn: permit.turn(),
+            tool_call_id: call_id.clone(),
+            reply,
+        });
+        let admitted = match asked {
+            Ok(()) => admitted.await.unwrap_or_else(|_| Err(stopped())),
+            Err(_) => Err(stopped()),
+        };
+        if let Err(message) = admitted {
+            return refuse(message);
+        }
+        if tool.effect == ToolEffect::External {
+            let mut target = format!("{name} {shown_arguments}");
+            let cut = cut_text(&mut target, APPROVAL_TARGET_BYTES);
+            let (reply, answer) = oneshot::channel();
+            let asked = self.signals.send(ToolSignal::Approval {
+                turn: permit.turn(),
+                tool_call_id: call_id.clone(),
+                title: format!("Crow Bot tool {name}"),
+                target: Some(target),
+                cut,
+                person: false,
+                reply,
+            });
+            if let Some(refused) = self.refused_by(asked, answer).await {
+                return refused;
+            }
+        }
+        let output = match call(permit).await {
+            Ok(Done::Output(output)) => Ok(output),
+            Ok(Done::Mutation(mut mutation)) => {
+                if let Some(review) = mutation.take_review() {
+                    let (reply, answer) = oneshot::channel();
+                    let asked = self.signals.send(ToolSignal::Approval {
+                        turn: permit.turn(),
+                        tool_call_id: call_id.clone(),
+                        title: review.title,
+                        target: Some(review.target),
+                        cut: false,
+                        person: true,
+                        reply,
+                    });
+                    if let Some(refused) = self.refused_by(asked, answer).await {
+                        return refused;
+                    }
+                }
+                self.apply(mutation).await
+            }
+            Err(message) => Err(message),
+        };
+        match output {
+            Ok(output) => CallEnd::Done {
+                text: self.context.outputs.deliver(output),
+                failed: false,
+            },
+            Err(message) => CallEnd::Done {
+                text: message,
+                failed: true,
+            },
+        }
+    }
+
+    /// The answer to an approval a call asked for: `None` when the call may
+    /// run, else what the agent reads.
+    async fn refused_by(
+        &self,
+        asked: Result<(), mpsc::error::SendError<ToolSignal>>,
+        answer: oneshot::Receiver<ApprovalAnswer>,
+    ) -> Option<CallEnd> {
+        let answer = match asked {
+            Ok(()) => answer.await.unwrap_or(ApprovalAnswer::Cancel),
+            Err(_) => ApprovalAnswer::Cancel,
+        };
+        match answer {
+            ApprovalAnswer::Allow => {}
+            ApprovalAnswer::Decline => {
+                return Some(CallEnd::Done {
+                    text: "A person declined this call, so the tool did not run and nothing was changed."
+                        .to_owned(),
+                    failed: true,
+                });
+            }
+            ApprovalAnswer::Cancel => {
+                return Some(CallEnd::Done {
+                    text: stopped(),
+                    failed: true,
+                });
+            }
+        }
+        // The session may have ended while a person decided.
+        if self.ended.load(Ordering::SeqCst) {
+            return Some(CallEnd::Refused {
+                code: INVALID_REQUEST,
+                message: "The session of this server ended.".to_owned(),
+            });
+        }
+        None
+    }
+
+    /// Hands a change to the conversation, which applies it only while the
+    /// permit's turn still runs with no stop asked.
+    async fn apply(&self, mutation: Mutation) -> Result<String, String> {
+        let (reply, applied) = oneshot::channel();
+        if self
+            .signals
+            .send(ToolSignal::Apply { mutation, reply })
+            .is_err()
+        {
+            return Err(stopped());
+        }
+        applied.await.unwrap_or_else(|_| Err(stopped()))
+    }
+}
+
 /// Serves one bridge: each request is answered on its own, so that a call
 /// that waits for a person does not hold the others.
-async fn serve(session: Arc<Session>, mut reader: MessageReader, mut writer: MessageWriter) {
+async fn serve(session: Arc<ToolSession>, mut reader: MessageReader, mut writer: MessageWriter) {
     let (answers, mut answered) = mpsc::unbounded_channel::<Value>();
     let writing = tokio::spawn(async move {
         while let Some(answer) = answered.recv().await {
@@ -240,7 +508,7 @@ fn tool_result(id: Value, text: String, failed: bool) -> Value {
 }
 
 /// The answer to one message; none to a notification or an answer.
-async fn answer(session: &Session, message: Value) -> Option<Value> {
+async fn answer(session: &ToolSession, message: Value) -> Option<Value> {
     let Value::Object(mut message) = message else {
         return Some(error(
             Value::Null,
@@ -296,158 +564,19 @@ fn agent_call_id(params: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn call(session: &Session, id: Value, params: Value) -> Value {
+async fn call(session: &ToolSession, id: Value, params: Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error(id, INVALID_PARAMS, "A tool call names its tool.");
     };
-    let refuse = |message: String| {
-        session
-            .signals
-            .send(ToolSignal::Refused {
-                tool: name.to_owned(),
-                message: message.clone(),
-            })
-            .ok();
-        error(id.clone(), INVALID_PARAMS, &message)
-    };
-    let tool = session
-        .registry
-        .get(name)
-        .filter(|tool| tool.allows(session.context.kind));
-    let Some(tool) = tool else {
-        return refuse(
-            crate::delegation::closed_to(session.context.kind, name)
-                .unwrap_or_else(|| format!("This session has no tool named {name}.")),
-        );
-    };
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-    let shown_arguments = arguments.to_string();
-    let call = match tool.prepare(session.context.clone(), arguments) {
-        Ok(call) => call,
-        Err(message) => return tool_result(id, message, true),
-    };
-    // Every call, of every effect, belongs to the turn that runs: none runs
-    // between turns or once a stop is asked.
-    let permit = match session.gate.permit() {
-        Ok(permit) => permit,
-        Err(refusal) => {
-            return refuse(refusal.unwrap_or_else(|| {
-                format!(
-                    "No turn of this conversation runs, or it is being stopped, so the tool {name} did not run."
-                )
-            }));
-        }
-    };
-    // The turn's budget holds before the tool runs, since the daemon runs it.
-    let (reply, admitted) = oneshot::channel();
-    let asked = session.signals.send(ToolSignal::Admit {
-        turn: permit.turn(),
-        tool_call_id: agent_call_id(&params),
-        reply,
-    });
-    let admitted = match asked {
-        Ok(()) => admitted.await.unwrap_or_else(|_| Err(stopped())),
-        Err(_) => Err(stopped()),
-    };
-    if let Err(message) = admitted {
-        return refuse(message);
+    match session.call(name, arguments, agent_call_id(&params)).await {
+        CallEnd::Done { text, failed } => tool_result(id, text, failed),
+        CallEnd::Refused { code, message } => error(id, code, &message),
     }
-    if tool.effect == ToolEffect::External {
-        let mut target = format!("{name} {shown_arguments}");
-        let cut = cut_text(&mut target, APPROVAL_TARGET_BYTES);
-        let (reply, answer) = oneshot::channel();
-        let asked = session.signals.send(ToolSignal::Approval {
-            turn: permit.turn(),
-            tool_call_id: agent_call_id(&params),
-            title: format!("Crow Bot tool {name}"),
-            target: Some(target),
-            cut,
-            person: false,
-            reply,
-        });
-        if let Some(refused) = refused_by(session, &id, asked, answer).await {
-            return refused;
-        }
-    }
-    let output = match call(permit).await {
-        Ok(Done::Output(output)) => Ok(output),
-        Ok(Done::Mutation(mut mutation)) => {
-            // A change that only a person may allow waits for one, and is
-            // applied only once allowed.
-            if let Some(review) = mutation.take_review() {
-                let (reply, answer) = oneshot::channel();
-                let asked = session.signals.send(ToolSignal::Approval {
-                    turn: permit.turn(),
-                    tool_call_id: agent_call_id(&params),
-                    title: review.title,
-                    target: Some(review.target),
-                    cut: false,
-                    person: true,
-                    reply,
-                });
-                if let Some(refused) = refused_by(session, &id, asked, answer).await {
-                    return refused;
-                }
-            }
-            apply(session, mutation).await
-        }
-        Err(message) => Err(message),
-    };
-    match output {
-        Ok(output) => tool_result(id, session.context.outputs.deliver(output), false),
-        Err(message) => tool_result(id, message, true),
-    }
-}
-
-/// Waits for the answer to an approval the call asked for: `None` once it is
-/// allowed, and otherwise what the agent receives.
-async fn refused_by(
-    session: &Session,
-    id: &Value,
-    asked: Result<(), mpsc::error::SendError<ToolSignal>>,
-    answer: oneshot::Receiver<ApprovalAnswer>,
-) -> Option<Value> {
-    let answer = match asked {
-        Ok(()) => answer.await.unwrap_or(ApprovalAnswer::Cancel),
-        Err(_) => ApprovalAnswer::Cancel,
-    };
-    match answer {
-        ApprovalAnswer::Allow => {}
-        ApprovalAnswer::Decline => {
-            return Some(tool_result(
-                id.clone(),
-                "A person declined this call, so the tool did not run and nothing was changed."
-                    .to_owned(),
-                true,
-            ));
-        }
-        ApprovalAnswer::Cancel => return Some(tool_result(id.clone(), stopped(), true)),
-    }
-    if session.ended.load(Ordering::SeqCst) {
-        return Some(error(
-            id.clone(),
-            INVALID_REQUEST,
-            "The session of this server ended.",
-        ));
-    }
-    None
 }
 
 fn stopped() -> String {
     "The turn was stopped before this call ran, so nothing was changed.".to_owned()
-}
-
-/// Hands a change to the conversation, which applies it or refuses it.
-async fn apply(session: &Session, mutation: Mutation) -> Result<String, String> {
-    let (reply, applied) = oneshot::channel();
-    if session
-        .signals
-        .send(ToolSignal::Apply { mutation, reply })
-        .is_err()
-    {
-        return Err(stopped());
-    }
-    applied.await.unwrap_or_else(|_| Err(stopped()))
 }
 
 #[cfg(test)]
@@ -455,9 +584,9 @@ mod tests {
     use super::*;
     use crate::tools::{Outputs, SessionKind, SkillUses};
 
-    fn session(kind: SessionKind) -> (Session, mpsc::UnboundedReceiver<ToolSignal>) {
+    fn session(kind: SessionKind) -> (ToolSession, mpsc::UnboundedReceiver<ToolSignal>) {
         let (signals, received) = mpsc::unbounded_channel();
-        let session = Session {
+        let session = ToolSession {
             registry: Arc::new({
                 let store = crate::store::SharedStore::in_memory();
                 let skills =
@@ -519,6 +648,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_dynamic_tools_of_a_thread_are_the_tools_its_kind_lists() {
+        for kind in [
+            SessionKind::Conversation,
+            SessionKind::Review,
+            SessionKind::Routine,
+            SessionKind::Delegated,
+        ] {
+            let (session, _) = session(kind);
+            let listed = answer(&session, json!({ "id": 1, "method": "tools/list" }))
+                .await
+                .unwrap();
+            let listed = listed["result"]["tools"].as_array().unwrap().clone();
+            let dynamic = session.dynamic_tools();
+            assert_eq!(dynamic.len(), listed.len(), "{kind:?}");
+            for (tool, listing) in dynamic.iter().zip(&listed) {
+                assert_eq!(tool["type"], "function");
+                assert_eq!(tool["name"], listing["name"]);
+                assert_eq!(tool["description"], listing["description"]);
+                assert_eq!(tool["inputSchema"], listing["inputSchema"]);
+            }
+            if kind == SessionKind::Review {
+                for tool in &dynamic {
+                    let name = tool["name"].as_str().unwrap();
+                    assert_ne!(
+                        session.registry.effect(name),
+                        Some(crowbot_protocol::ToolEffect::External),
+                        "{name}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

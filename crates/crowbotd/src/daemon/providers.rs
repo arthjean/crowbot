@@ -17,11 +17,12 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
 use super::{CUSTOM_PROVIDER, Daemon, Refusal, State, invalid};
-use crate::provider::acp::host::{self, Acquired, HostLease, HostStart, NotReady};
+use crate::provider::acp::host::{self, Acquired, HostLease, HostProtocol, HostStart, NotReady};
 use crate::provider::acp::{
     self, AgentProfile, Launch, Offer, Probe, SessionFailure, SignInCommand, SignInOption,
     SignInStart,
 };
+use crate::provider::codex::app_server::{self, AccountWatch};
 use crate::provider::start_clock::{Phase, StartClock};
 use crate::provider::{claude, codex, grok, skill_roots};
 use crate::runtime::{Installed, Progress, RuntimeError, RuntimeSpec};
@@ -179,7 +180,10 @@ impl Daemon {
     pub fn agent_profile(&self, provider: &str) -> Result<AgentProfile, String> {
         Ok(match self.known_provider(provider)? {
             claude::PROVIDER => claude::profile(),
-            codex::PROVIDER => codex::profile(&self.provider_home(codex::PROVIDER), &[]),
+            codex::PROVIDER if self.speaks_app_server(codex::PROVIDER) => {
+                codex::profile(&self.provider_home(codex::PROVIDER), &[])
+            }
+            codex::PROVIDER => codex::acp_profile(&self.provider_home(codex::PROVIDER), &[]),
             grok::PROVIDER => grok::profile(&self.provider_home(grok::PROVIDER), &[], &[]),
             _ => AgentProfile::generic(),
         })
@@ -204,9 +208,19 @@ impl Daemon {
         };
         let home = std::env::home_dir();
         Ok(match self.known_provider(id)? {
+            // The native host turns off the skills of a bot's folder in
+            // the config of each thread: its home names the user's and the
+            // computer's alone, so a new bot starts no new host.
+            codex::PROVIDER if self.speaks_app_server(codex::PROVIDER) => {
+                let roots = skill_roots::codex_user_roots(home.as_deref());
+                codex::profile(
+                    &self.provider_home(codex::PROVIDER),
+                    &skill_roots::skill_files(&roots),
+                )
+            }
             codex::PROVIDER => {
                 let roots = skill_roots::codex_roots(home.as_deref(), &workspaces()?);
-                codex::profile(
+                codex::acp_profile(
                     &self.provider_home(codex::PROVIDER),
                     &skill_roots::skill_files(&roots),
                 )
@@ -220,6 +234,56 @@ impl Daemon {
             }
             other => self.agent_profile(other)?,
         })
+    }
+
+    /// Whether the provider's host is spoken to as `codex app-server`
+    /// (`provider/codex/app_server.rs`): ChatGPT, unless the daemon was
+    /// started with `--agent` and no `--codex-server`, which runs that
+    /// command over ACP as the adapter ran.
+    pub fn speaks_app_server(&self, provider: &str) -> bool {
+        provider == codex::PROVIDER && (self.codex_server.is_some() || self.command.is_none())
+    }
+
+    /// What a native host tells of its provider's account: an account gone
+    /// (a sign-out elsewhere, an expired one) shows the provider signed out
+    /// on every client at once.
+    fn account_watch(self: &Arc<Self>, id: &'static str) -> AccountWatch {
+        let daemon = Arc::downgrade(self);
+        AccountWatch::new(move |signed_in| {
+            if let Some(daemon) = daemon.upgrade() {
+                daemon.account_changed(id, signed_in);
+            }
+        })
+    }
+
+    fn account_changed(self: &Arc<Self>, id: &'static str, signed_in: bool) {
+        let recheck = {
+            let mut state = self.state();
+            let Some(entry) = state.providers.get_mut(id) else {
+                return;
+            };
+            if signed_in {
+                entry.status.state != ProviderState::Ready && !entry.status.checking
+            } else {
+                if entry.status.state == ProviderState::SignedOut {
+                    return;
+                }
+                entry.status.state = ProviderState::SignedOut;
+                entry.status.account = None;
+                entry.models = None;
+                let status = entry.status.clone();
+                state.broadcast(&ServerMessage::ProviderChanged(status));
+                false
+            }
+        };
+        if !signed_in {
+            // The host holds no account: the next session starts another,
+            // which reads the account again.
+            self.hosts.retire(id);
+        }
+        if recheck {
+            self.check_provider(id).ok();
+        }
     }
 
     /// The name a person reads for a provider.
@@ -244,6 +308,13 @@ impl Daemon {
     ) -> Result<Source, String> {
         if id == CUSTOM_PROVIDER {
             let command = self.command.as_deref().unwrap_or_default();
+            return Ok(Source::Ready(Launch::parse(command)?.with(profile)));
+        }
+        // ChatGPT in the daemon's tests: the program `--codex-server` names,
+        // spoken to as `codex app-server`, else the ACP agent of `--agent`.
+        if id == codex::PROVIDER
+            && let Some(command) = self.codex_server.as_deref().or(self.command.as_deref())
+        {
             return Ok(Source::Ready(Launch::parse(command)?.with(profile)));
         }
         if let Some(executable) = &setting.executable {
@@ -302,6 +373,11 @@ impl Daemon {
             let source = self
                 .launch_source(id, &profile, &setting)
                 .map_err(SessionFailure::plain)?;
+            // An executable the user set for ChatGPT must be Codex itself:
+            // it is asked before its host starts.
+            let user_codex = self.speaks_app_server(id)
+                && self.codex_server.is_none()
+                && setting.executable.is_some();
             let (launch, verify) = match source {
                 Source::Ready(launch) => (launch, false),
                 Source::Installed(launch) => (launch, true),
@@ -338,13 +414,26 @@ impl Daemon {
                     lease
                 }
                 Acquired::Start(starter) => {
+                    if user_codex && !app_server::answers_app_server(&launch.program).await {
+                        return Err(SessionFailure::plain(format!(
+                            "The {} executable {} does not answer `app-server`: set the path of the `codex` program of OpenAI's Codex CLI.",
+                            profile.name,
+                            launch.program.display()
+                        )));
+                    }
                     let launch = self
                         .host_launch(id, &profile, launch, verify, clock)
                         .await?;
+                    let protocol = if self.speaks_app_server(id) {
+                        HostProtocol::AppServer(self.account_watch(id))
+                    } else {
+                        HostProtocol::Acp
+                    };
                     let start = HostStart {
                         profile,
                         launch,
                         signed_in: setting.signed_in,
+                        protocol,
                     };
                     starter.start(start, clock).await
                 }
@@ -607,6 +696,9 @@ impl Daemon {
                 return;
             }
             let probe = match profile.prepare() {
+                Ok(()) if daemon.speaks_app_server(id) => {
+                    app_server::probe(&profile, &launch).await
+                }
                 Ok(()) => acp::probe(&profile, &launch, setting.signed_in).await,
                 Err(error) => Probe::without_answer(
                     ProviderState::Unknown,
@@ -745,9 +837,32 @@ impl Daemon {
                     }
                     Source::Refused(folder) => return Err(refused_programs(&name, &folder)),
                 };
-                let catch = self.catch_page(id, &mut launch.env);
                 let named = self.clone();
                 let on_page = move |page: String| named.sign_in_page(id, page);
+                if self.speaks_app_server(id) {
+                    // Codex names the page and opens no browser: the daemon
+                    // passes it to the clients, and a cancel reaches Codex as
+                    // `account/login/cancel` before its process closes.
+                    tokio::spawn(async move {
+                        if installed && daemon.verified(id).await.is_err() {
+                            daemon.sign_in_ended(id, &SignInEnd::Finished(false));
+                            return;
+                        }
+                        let signing_in =
+                            app_server::sign_in(&launch, profile.name, on_page, cancelled);
+                        let end = match tokio::time::timeout(SIGN_IN_PATIENCE, signing_in).await {
+                            Ok(Ok(app_server::SignInEnd::Finished(done))) => {
+                                SignInEnd::Finished(done)
+                            }
+                            Ok(Ok(app_server::SignInEnd::Cancelled)) => SignInEnd::Cancelled,
+                            Ok(Err(message)) => SignInEnd::NotStarted(message),
+                            Err(_) => SignInEnd::TimedOut,
+                        };
+                        daemon.sign_in_ended(id, &end);
+                    });
+                    return Ok(());
+                }
+                let catch = self.catch_page(id, &mut launch.env);
                 tokio::spawn(async move {
                     if installed && daemon.verified(id).await.is_err() {
                         drop(catch);
@@ -950,7 +1065,13 @@ impl Daemon {
             .prepare()
             .and_then(|()| crate::private::create_folder(&folder))
             .map_err(|error| format!("Cannot prepare the folder of {name}: {error}"))?;
-        let asked = acp::read_offer(profile, &launch, folder, setting.signed_in);
+        let asked = async {
+            if self.speaks_app_server(id) {
+                app_server::read_offer(&launch, name).await
+            } else {
+                acp::read_offer(profile, &launch, folder, setting.signed_in).await
+            }
+        };
         match tokio::time::timeout(MODELS_PATIENCE, asked).await {
             Ok(Ok(offer)) => Ok(offer),
             Ok(Err(failure)) if failure.cause == Some(FailureCause::SignInRequired) => {
