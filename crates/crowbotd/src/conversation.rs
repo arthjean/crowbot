@@ -2040,8 +2040,8 @@ impl Actor {
                 // A runtime that is not installed downloads here: the turn
                 // waits for it, and a stop ends the wait.
                 let mut sent = Vec::new();
-                let (agent, launch, signed_in) = tokio::select! {
-                    launch = daemon.session_launch(&settings.provider, &clock) => launch?,
+                let host = tokio::select! {
+                    host = daemon.session_host(&settings.provider, &clock) => host?,
                     () = stopped(&mut command_receiver, &mut sent) => {
                         events
                             .send(AgentEvent::Event(Event::TurnEnded(TurnEnd::Cancelled)))
@@ -2050,8 +2050,6 @@ impl Actor {
                     }
                 };
                 let config = SessionConfig {
-                    agent,
-                    launch,
                     cwd: PathBuf::from(settings.workspace),
                     resume,
                     system_prompt,
@@ -2059,11 +2057,10 @@ impl Actor {
                     tools,
                     model: settings.model,
                     effort: settings.effort,
-                    signed_in,
                     clock: clock.clone(),
                 };
                 first.append(&mut sent);
-                acp::run_session(config, first, command_receiver, events).await
+                acp::run_session(host, config, first, command_receiver, events).await
             };
             let (result, ()) = tokio::join!(session, forward);
             if result.is_err() {
@@ -2303,8 +2300,10 @@ impl Actor {
         }
     }
 
-    /// Closes the provider process at once. Events it already sent are ignored,
-    /// and the next message starts a session that resumes the provider's own.
+    /// Closes the provider session at once: the agent's host is asked to
+    /// close it, and goes on for its other sessions. Events it already sent
+    /// are ignored, and the next message starts a session that resumes the
+    /// provider's own.
     fn close_session(&mut self) {
         if let Some(session) = self.session.take() {
             session.task.abort();

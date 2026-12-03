@@ -14,6 +14,7 @@ mod endpoint;
 mod goals;
 #[cfg(target_os = "linux")]
 mod guard;
+mod hosts;
 mod learning;
 mod memory;
 mod prompt;

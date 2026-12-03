@@ -56,6 +56,8 @@
 //! - `deaf`: never end the turn, and ignore the cancel and the end of stdin;
 //!   the process exits on its own after 20 seconds.
 //! - `crash`: exit in the middle of the turn.
+//! - `stray`: send `stray` as an update of a session the process does not
+//!   hold, then answer `after stray`.
 //! - `escape <path>`: start `sleep 120` in a session of its own, outside the
 //!   agent's process group, write its process id to the file, then answer
 //!   `escaped`. Unix only.
@@ -150,8 +152,21 @@
 //!
 //! When `FAKE_AGENT_JOURNAL` names a file, the agent appends a line to it
 //! when its process starts (`start`), when it opens a session
-//! (`session/new`, `session/resume`), and when a prompt comes (`prompt`),
-//! each followed by its process id.
+//! (`session/new`, `session/resume`), when a prompt comes (`prompt`), when a
+//! session closes (`session/close`), when it reads the options of a new
+//! session (`session/options`), when a session's config option changes
+//! (`session/set_config_option`), and when its input ends (`end`), each
+//! followed by its process id.
+//!
+//! One process holds many sessions, as a host does: each request names its
+//! session, each session keeps its own settings, cancel, and state, and a
+//! request for a session the process does not hold fails. It advertises
+//! `sessionCapabilities.close`, unless `FAKE_AGENT_NO_CLOSE` is set. With
+//! `FAKE_AGENT_SESSION_OPTIONS` it also advertises `session/options`, which
+//! returns the default config options, and applies the `configOptions` that
+//! `session/new` and `session/resume` carry. With `FAKE_AGENT_SLOW_NEW` set
+//! to a number of milliseconds, it waits that long before it answers each
+//! `session/new`.
 //!
 //! When `FAKE_AGENT_AUTH` names a file, the agent reports a sign-in: it is
 //! signed in when the file holds `authenticated`, and signed out otherwise;
@@ -182,6 +197,9 @@ const AUTH: &str = "FAKE_AGENT_AUTH";
 const JOURNAL: &str = "FAKE_AGENT_JOURNAL";
 const NO_ASK_MODE: &str = "FAKE_AGENT_NO_ASK_MODE";
 const NO_MODELS: &str = "FAKE_AGENT_NO_MODELS";
+const NO_CLOSE: &str = "FAKE_AGENT_NO_CLOSE";
+const SESSION_OPTIONS: &str = "FAKE_AGENT_SESSION_OPTIONS";
+const SLOW_NEW: &str = "FAKE_AGENT_SLOW_NEW";
 const REVIEW: &str = "FAKE_AGENT_REVIEW";
 /// How the daemon opens the prompt of a review (`review.rs`).
 const REVIEW_OPENING: &str = "You are reviewing your recent work for Crow Bot.";
@@ -377,13 +395,36 @@ struct Agent {
     /// in the same write as the end of the sign-in.
     held_page: Mutex<Option<Value>>,
     output: Mutex<()>,
-    cancelled: AtomicBool,
+    /// A turn of the process ignores the end of stdin.
     deaf: AtomicBool,
-    resumed: AtomicBool,
     next_request: AtomicU64,
     answers: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
-    session: Mutex<Session>,
+    /// The sessions the process holds, by id. A session is kept for the
+    /// life of the process, so a thread that runs its turn may hold it.
+    sessions: Mutex<HashMap<String, &'static SessionState>>,
+}
+
+/// One session of the process: what the client set, and its turn.
+#[derive(Default)]
+struct SessionState {
+    config: Mutex<Session>,
+    cancelled: AtomicBool,
+    /// The session's turn ignores the cancel.
+    deaf: AtomicBool,
+    resumed: AtomicBool,
     mcp: Mutex<Option<Mcp>>,
+}
+
+thread_local! {
+    /// The session whose request or turn the thread runs.
+    static CURRENT: std::cell::Cell<Option<&'static SessionState>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A session state that no session holds, for a request that names none.
+fn no_session() -> &'static SessionState {
+    static NONE: std::sync::OnceLock<SessionState> = std::sync::OnceLock::new();
+    NONE.get_or_init(SessionState::default)
 }
 
 /// The first MCP server of the session, which the agent starts at its first
@@ -709,13 +750,13 @@ impl Agent {
     }
 
     fn wait_for_cancel(&self) {
-        while !self.cancelled.load(Ordering::SeqCst) {
+        while !self.state().cancelled.load(Ordering::SeqCst) {
             std::thread::sleep(POLL_INTERVAL);
         }
     }
 
     fn end(&self, id: &Value) {
-        let reason = if self.cancelled.load(Ordering::SeqCst) {
+        let reason = if self.state().cancelled.load(Ordering::SeqCst) {
             "cancelled"
         } else {
             "end_turn"
@@ -781,8 +822,42 @@ impl Agent {
         }
     }
 
-    fn session(&self) -> std::sync::MutexGuard<'_, Session> {
-        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The session the thread runs a request or a turn of.
+    fn state(&self) -> &'static SessionState {
+        CURRENT
+            .with(std::cell::Cell::get)
+            .unwrap_or_else(no_session)
+    }
+
+    fn session(&self) -> std::sync::MutexGuard<'static, Session> {
+        self.state()
+            .config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes the session the request names the thread's own; `false` when
+    /// the process holds no such session.
+    fn enter(&self, params: &Value) -> bool {
+        let held = params["sessionId"].as_str().and_then(|id| {
+            self.sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(id)
+                .copied()
+        });
+        CURRENT.with(|current| current.set(held));
+        held.is_some()
+    }
+
+    /// Holds a new session state under the id, the thread's own from now on.
+    fn hold(&self, id: &str) -> &'static SessionState {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = *sessions
+            .entry(id.to_owned())
+            .or_insert_with(|| Box::leak(Box::default()));
+        CURRENT.with(|current| current.set(Some(state)));
+        state
     }
 
     /// Keeps what the client set for the session, and answers with the
@@ -795,6 +870,20 @@ impl Agent {
         session.meta = params["_meta"].clone();
         session.mcp_servers = params["mcpServers"].clone();
         session.claude = session.meta["claudeCode"].is_object();
+        // The values the client gave for the options a session starts on
+        // (the "Session options" proposal), as `set_config_option` sets them.
+        for option in params["configOptions"].as_array().into_iter().flatten() {
+            let value = option["value"].as_str().unwrap_or_default();
+            match option["configId"].as_str() {
+                Some("model") if self.flavor.models().contains(&value) => {
+                    session.model = Some(value.to_owned());
+                }
+                Some("reasoning_effort") if self.flavor.efforts().contains(&value) => {
+                    session.effort = Some(value.to_owned());
+                }
+                _ => {}
+            }
+        }
         let modes = offered_modes(&self.flavor, session.claude);
         if session.mode.is_none() {
             session.mode = match &self.flavor {
@@ -879,7 +968,7 @@ impl Agent {
     }
 
     fn prompt(&self, id: &Value, params: &Value) {
-        self.cancelled.store(false, Ordering::SeqCst);
+        self.state().cancelled.store(false, Ordering::SeqCst);
         let session = &params["sessionId"];
         let mut parts = texts(&params["prompt"]);
         let text = parts.pop().unwrap_or_default();
@@ -926,7 +1015,7 @@ impl Agent {
                 let count = numbers.next().unwrap_or(1);
                 let interval = Duration::from_millis(numbers.next().unwrap_or(1));
                 for index in 0..count {
-                    if self.cancelled.load(Ordering::SeqCst) {
+                    if self.state().cancelled.load(Ordering::SeqCst) {
                         break;
                     }
                     self.say(session, &format!("w{index} "));
@@ -1122,7 +1211,7 @@ impl Agent {
                 let inputs: Vec<&str> = fields.next().unwrap_or("a").split(',').collect();
                 let outputs: Vec<&str> = fields.next().unwrap_or("_").split(',').collect();
                 for index in 0..count {
-                    if self.cancelled.load(Ordering::SeqCst) {
+                    if self.state().cancelled.load(Ordering::SeqCst) {
                         break;
                     }
                     let call = self.start_tool(
@@ -1139,7 +1228,7 @@ impl Agent {
                     self.update_tool(session, &call, "completed", output);
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                if !self.cancelled.load(Ordering::SeqCst) {
+                if !self.state().cancelled.load(Ordering::SeqCst) {
                     self.say(session, "calls done");
                 }
             }
@@ -1147,7 +1236,7 @@ impl Agent {
                 let (count, chunks) = rest.split_once(' ').unwrap_or((rest, "_"));
                 let count: usize = count.parse().unwrap_or(1);
                 for index in 0..count {
-                    if self.cancelled.load(Ordering::SeqCst) {
+                    if self.state().cancelled.load(Ordering::SeqCst) {
                         break;
                     }
                     let call = self.start_tool(
@@ -1187,7 +1276,7 @@ impl Agent {
                     );
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                if !self.cancelled.load(Ordering::SeqCst) {
+                if !self.state().cancelled.load(Ordering::SeqCst) {
                     self.say(session, "printed done");
                 }
             }
@@ -1195,7 +1284,7 @@ impl Agent {
                 let interval = Duration::from_millis(rest.parse().unwrap_or(1));
                 let mut words = SAMPLE.split(' ').peekable();
                 while let Some(word) = words.next() {
-                    if self.cancelled.load(Ordering::SeqCst) {
+                    if self.state().cancelled.load(Ordering::SeqCst) {
                         break;
                     }
                     let chunk = match words.peek() {
@@ -1208,6 +1297,7 @@ impl Agent {
             }
             "deaf" => {
                 self.deaf.store(true, Ordering::SeqCst);
+                self.state().deaf.store(true, Ordering::SeqCst);
                 self.say(session, "deaf");
                 // Long past what a test waits for, and short enough that an
                 // agent left running ends on its own.
@@ -1215,6 +1305,10 @@ impl Agent {
                 std::process::exit(0);
             }
             "crash" => std::process::exit(3),
+            "stray" => {
+                self.say(&json!("fake-session-no-such-session"), "stray");
+                self.say(session, "after stray");
+            }
             #[cfg(unix)]
             "escape" => {
                 use std::os::unix::process::CommandExt;
@@ -1293,7 +1387,7 @@ impl Agent {
                 &format!(
                     "session={} resumed={}",
                     session.as_str().unwrap_or_default(),
-                    self.resumed.load(Ordering::SeqCst)
+                    self.state().resumed.load(Ordering::SeqCst)
                 ),
             ),
             "settings" => {
@@ -1348,11 +1442,12 @@ impl Agent {
                     }
                 }));
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                while std::time::Instant::now() < deadline && !self.cancelled.load(Ordering::SeqCst)
+                while std::time::Instant::now() < deadline
+                    && !self.state().cancelled.load(Ordering::SeqCst)
                 {
                     std::thread::sleep(POLL_INTERVAL);
                 }
-                if !self.cancelled.load(Ordering::SeqCst) {
+                if !self.state().cancelled.load(Ordering::SeqCst) {
                     std::fs::write(path, "written").ok();
                     self.say(session, "write=written");
                 }
@@ -1453,7 +1548,11 @@ impl Agent {
 
     /// The process id of the session's MCP server, started if need be.
     fn mcp_running(&self) -> Result<u32, String> {
-        let mut mcp = self.mcp.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut mcp = self
+            .state()
+            .mcp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if mcp.is_none() {
             let servers = self.session().mcp_servers.clone();
             *mcp = Some(Mcp::start(&servers[0])?);
@@ -1465,7 +1564,11 @@ impl Agent {
         if let Err(error) = self.mcp_running() {
             return json!({ "failed": error });
         }
-        let mut mcp = self.mcp.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut mcp = self
+            .state()
+            .mcp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         mcp.as_mut()
             .map_or(Value::Null, |mcp| mcp.request(method, params))
     }
@@ -1667,6 +1770,13 @@ impl Agent {
                 },
             ),
         };
+        let mut capabilities = capabilities;
+        if std::env::var_os(NO_CLOSE).is_none() {
+            capabilities["sessionCapabilities"]["close"] = json!({});
+        }
+        if std::env::var_os(SESSION_OPTIONS).is_some() {
+            capabilities["sessionCapabilities"]["options"] = json!({});
+        }
         json!({
             "protocolVersion": params["protocolVersion"],
             "agentCapabilities": capabilities,
@@ -1803,14 +1913,39 @@ impl Agent {
                 if let Some(data) = self.refuses_session() {
                     return self.error(&id, -32000, "Authentication required", data);
                 }
-                let mut opened = self.open_session(&params);
-                if method == "session/resume" {
-                    self.resumed.store(true, Ordering::SeqCst);
+                let session = if method == "session/resume" {
+                    params["sessionId"].as_str().unwrap_or_default().to_owned()
                 } else {
-                    opened["sessionId"] =
-                        format!("fake-session-{}-{}", std::process::id(), started_at()).into();
+                    format!("fake-session-{}-{}", std::process::id(), started_at())
+                };
+                let state = self.hold(&session);
+                if method == "session/resume" {
+                    state.resumed.store(true, Ordering::SeqCst);
+                }
+                let mut opened = self.open_session(&params);
+                if method == "session/new" {
+                    opened["sessionId"] = session.into();
+                    let slow = std::env::var(SLOW_NEW).ok().and_then(|ms| ms.parse().ok());
+                    std::thread::sleep(Duration::from_millis(slow.unwrap_or(0)));
                 }
                 self.respond(&id, opened);
+            }
+            "session/close" => {
+                journal(method);
+                let session = params["sessionId"].as_str().unwrap_or_default();
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(session);
+                self.respond(&id, json!({}));
+            }
+            "session/options" if std::env::var_os(SESSION_OPTIONS).is_some() => {
+                journal(method);
+                let options = self.config_options(&Session::default());
+                self.respond(&id, json!({ "configOptions": options }));
+            }
+            "session/set_mode" | "session/set_config_option" if !self.enter(&params) => {
+                self.error(&id, -32602, "unknown session", Value::Null);
             }
             "session/set_mode" => {
                 let mode = params["modeId"].as_str().unwrap_or_default();
@@ -1825,6 +1960,7 @@ impl Agent {
                 }
             }
             "session/set_config_option" => {
+                journal(method);
                 let value = params["value"].as_str().unwrap_or_default();
                 let option = params["configId"].as_str().unwrap_or_default();
                 let mut session = self.session();
@@ -1854,8 +1990,15 @@ impl Agent {
             }
             "session/prompt" => {
                 journal("prompt");
+                if !self.enter(&params) {
+                    return self.error(&id, -32602, "unknown session", Value::Null);
+                }
+                let state = self.state();
                 let agent = self.clone();
-                std::thread::spawn(move || agent.prompt(&id, &params));
+                std::thread::spawn(move || {
+                    CURRENT.with(|current| current.set(Some(state)));
+                    agent.prompt(&id, &params);
+                });
             }
             _ => self.error(
                 &id,
@@ -1871,8 +2014,11 @@ impl Agent {
         let method = message["method"].as_str().map(str::to_owned);
         match (method, id) {
             (Some(method), Value::Null) => {
-                if method == "session/cancel" && !self.deaf.load(Ordering::SeqCst) {
-                    self.cancelled.store(true, Ordering::SeqCst);
+                if method == "session/cancel" && self.enter(&message["params"]) {
+                    let state = self.state();
+                    if !state.deaf.load(Ordering::SeqCst) {
+                        state.cancelled.store(true, Ordering::SeqCst);
+                    }
                 }
             }
             (Some(method), id) => self.request(id, &method, message["params"].take()),
@@ -2020,4 +2166,5 @@ fn main() {
     while agent.deaf.load(Ordering::SeqCst) {
         std::thread::sleep(POLL_INTERVAL);
     }
+    journal("end");
 }

@@ -8,13 +8,13 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AuthCapabilities, AuthMethod, AuthState, AuthStatusRequest, AuthenticateRequest,
-    CancelNotification, ClientCapabilities, ContentBlock, Implementation, InitializeRequest,
-    McpServer, McpServerStdio, Meta, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, Implementation,
+    InitialSessionConfigOption, InitializeRequest, McpServer, McpServerStdio, Meta,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionModeId,
-    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SessionModeState, SessionOptionsRequest, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionModeRequest, StopReason, SystemPrompt, TextContent, ToolCallContent,
     ToolCallLocation, ToolCallStatus, ToolCallUpdateFields, ToolKind as AgentToolKind,
 };
@@ -30,9 +30,12 @@ use crate::approval::Request;
 use crate::mcp::{SERVER_NAME, ServerCommand};
 use crate::provider::start_clock::{Phase, StartClock};
 use crate::tools::Registry;
+use host::{HostLease, Live, Route};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
+
+pub mod host;
 
 /// What the daemon knows about a provider before it starts its agent.
 pub struct AgentProfile {
@@ -570,8 +573,6 @@ pub struct Offer {
 }
 
 pub struct SessionConfig {
-    pub agent: AgentProfile,
-    pub launch: Launch,
     pub cwd: PathBuf,
     pub resume: Option<String>,
     /// The bot's instructions and the sections the daemon adds to them
@@ -587,8 +588,6 @@ pub struct SessionConfig {
     pub model: Option<String>,
     /// The reasoning level. `None` keeps the agent's default.
     pub effort: Option<String>,
-    /// Whether a sign-in started from the daemon ended well.
-    pub signed_in: bool,
     /// Times the phases of the start (`start_clock.rs`).
     pub clock: StartClock,
 }
@@ -861,15 +860,127 @@ pub async fn read_offer(
         .map_err(SessionFailure::from)
 }
 
+/// The config options a new session of `cwd` starts on, that set the bot's
+/// model and reasoning level, for an agent that takes them in `session/new`
+/// (the "Session options" proposal), with the options a new session stands
+/// on with none. The options are read once per host.
+async fn initial_options(
+    live: &Live,
+    cwd: &Path,
+    wanted: &[(Option<String>, SessionConfigOptionCategory)],
+) -> Option<(Vec<InitialSessionConfigOption>, Vec<SessionConfigOption>)> {
+    live.capabilities.options.as_ref()?;
+    if wanted.iter().all(|(value, _)| value.is_none()) {
+        return None;
+    }
+    let mut cached = live.options.lock().await;
+    if cached.is_none() {
+        let answer = live
+            .connection
+            .send_request(SessionOptionsRequest::new(cwd.to_owned()))
+            .block_task()
+            .await
+            .ok()?;
+        *cached = Some(answer.config_options.unwrap_or_default());
+    }
+    let options = cached.clone().unwrap_or_default();
+    let initial: Vec<InitialSessionConfigOption> = wanted
+        .iter()
+        .filter_map(|(value, category)| {
+            let value = value.as_ref()?;
+            let (id, choices, _) = select_of(&options, category)?;
+            choices.iter().any(|choice| choice.id == *value).then(|| {
+                InitialSessionConfigOption::new(
+                    id,
+                    SessionConfigOptionValue::value_id(value.clone()),
+                )
+            })
+        })
+        .collect();
+    (!initial.is_empty()).then_some((initial, options))
+}
+
+/// A session open on its host: dropping it forgets its route and, when the
+/// agent can, closes it there, with `session/close`. The host itself goes
+/// on for its other sessions. A route that a later start of the same
+/// session took over is that start's: it is neither forgotten nor closed.
+struct OpenSession {
+    live: Arc<Live>,
+    id: SessionId,
+    route: Arc<Route>,
+    /// Whether the agent holds the session, so that dropping it closes it.
+    close: bool,
+}
+
+impl OpenSession {
+    /// Takes the session's route on the host.
+    fn hold(live: &Arc<Live>, id: SessionId, route: &Arc<Route>) -> Self {
+        live.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.0.to_string(), route.clone());
+        Self {
+            live: live.clone(),
+            id,
+            route: route.clone(),
+            close: true,
+        }
+    }
+}
+
+impl Drop for OpenSession {
+    fn drop(&mut self) {
+        let owned = {
+            let mut routes = self
+                .live
+                .routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let owned = routes
+                .get(self.id.0.as_ref())
+                .is_some_and(|route| Arc::ptr_eq(route, &self.route));
+            if owned {
+                routes.remove(self.id.0.as_ref());
+            }
+            owned
+        };
+        if owned && self.close {
+            close_session(&self.live, self.id.clone());
+        }
+    }
+}
+
+/// Closes a session on its host, when the agent can.
+fn close_session(live: &Live, id: SessionId) {
+    if live.capabilities.close.is_some() {
+        live.connection
+            .send_request(CloseSessionRequest::new(id))
+            .detach();
+    }
+}
+
+/// The failure of a request to the agent: when the agent's process ended
+/// meanwhile, the failure says so.
+async fn request_failed(live: &Live, error: Error) -> SessionFailure {
+    let ended = tokio::time::timeout(host::ENDED_PATIENCE, live.ended());
+    if ended.await.is_ok() {
+        host::agent_ended(live.profile.name)
+    } else {
+        SessionFailure::from(error)
+    }
+}
+
+/// Runs one session on its host: opens it, or resumes it, then sends each
+/// prompt the conversation gives, until the conversation drops it, the
+/// agent fails it, or the host's agent ends.
 pub async fn run_session(
+    lease: HostLease,
     config: SessionConfig,
     first: Vec<SessionCommand>,
     mut commands: UnboundedReceiver<SessionCommand>,
     events: UnboundedSender<AgentEvent>,
 ) -> Result<(), SessionFailure> {
     let SessionConfig {
-        agent,
-        launch,
         cwd,
         resume,
         system_prompt: instructions,
@@ -877,29 +988,12 @@ pub async fn run_session(
         tools,
         model,
         effort,
-        signed_in,
         clock,
     } = config;
-    let event_clock = clock.clone();
-    let request_clock = clock.clone();
-    let update_events = events.clone();
-    let approval_events = events.clone();
-    let command_folder = agent.command_folder;
-    let printed = agent
-        .printed_output
-        .then(|| Arc::new(Mutex::new(Printed::default())));
-    // The tool calls that name a daemon tool, by their id: ChatGPT's
-    // permission request names only the id (`docs/harness-providers.md`).
-    let daemon_calls = Arc::new(Mutex::new(HashMap::<String, String>::new()));
-    let seen_calls = daemon_calls.clone();
-    // Only a tool the daemon serves counts: a name that merely starts like
-    // one, from a server whose name starts like the daemon's, is another
-    // server's tool and asks like any other.
-    let served = tools.clone();
-    let daemon_tool = move |raw_input: Option<&Value>, meta: Option<&Meta>| {
-        daemon_tool(raw_input, meta).filter(|name| served.get(name).is_some())
-    };
-    let named_by_request = daemon_tool.clone();
+    let live = lease.live.clone();
+    let agent = &live.profile;
+    let connection = live.connection.clone();
+    let capabilities = &live.capabilities;
     let mcp_servers: Vec<McpServer> = mcp
         .into_iter()
         .map(|server| {
@@ -912,316 +1006,246 @@ pub async fn run_session(
     // which it asks first.
     let guarded_mode = agent.session_mode.or(agent.started_mode);
     let (left_mode, mut mode_left) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let route = Arc::new(Route {
+        events: events.clone(),
+        tools,
+        printed: agent.printed_output.then(|| Mutex::new(Printed::default())),
+        daemon_calls: Mutex::new(HashMap::new()),
+        guarded_mode,
+        left_mode,
+        clock: clock.clone(),
+        command_folder: agent.command_folder,
+    });
 
-    Client
-        .v1()
-        .on_receive_notification(
-            async move |notification: SessionNotification, _connection| {
-                if let SessionUpdate::CurrentModeUpdate(update) = &notification.update
-                    && guarded_mode.is_some_and(|mode| update.current_mode_id.0.as_ref() != mode)
-                {
-                    left_mode.send(update.current_mode_id.0.to_string()).ok();
-                }
-                let named = match &notification.update {
-                    SessionUpdate::ToolCall(call) => Some((
-                        call.tool_call_id.0.to_string(),
-                        daemon_tool(call.raw_input.as_ref(), call.meta.as_ref()),
-                    )),
-                    SessionUpdate::ToolCallUpdate(update) => Some((
-                        update.tool_call_id.0.to_string(),
-                        daemon_tool(update.fields.raw_input.as_ref(), update.meta.as_ref()),
-                    )),
-                    _ => None,
-                };
-                let mut tool = None;
-                if let Some((id, Some(name))) = named {
-                    seen_calls
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(id, name.clone());
-                    tool = Some(name);
-                }
-                if let SessionUpdate::UsageUpdate(usage) = &notification.update {
-                    update_events
-                        .send(AgentEvent::Usage {
-                            used: usage.used,
-                            size: usage.size,
-                            cost: usage.cost.as_ref().map(|cost| Cost {
-                                amount: cost.amount,
-                                currency: cost.currency.clone(),
-                            }),
-                        })
-                        .ok();
-                }
-                let shown = printed.as_ref().and_then(|printed| {
-                    printed
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .read(&notification.update)
-                });
-                if let Some(mut event) = translate(notification.update) {
-                    event_clock.agent_event();
-                    if let (Event::ToolCallStarted { effect, .. }, Some(tool)) = (&mut event, &tool) {
-                        *effect = tools.effect(tool);
-                    }
-                    if let (Event::ToolCallUpdated { output, .. }, Some(shown)) = (&mut event, shown)
-                    {
-                        *output = Some(shown);
-                    }
-                    update_events.send(AgentEvent::Event(event)).ok();
-                }
-                Ok(())
-            },
-            agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_request(
-            async move |request: RequestPermissionRequest,
-                        responder,
-                        connection: ConnectionTo<Agent>| {
-                request_clock.agent_event();
-                let tool_call_id = request.tool_call.tool_call_id.0.to_string();
-                let title = request.tool_call.fields.title.clone();
-                let target = approval_request(&request.tool_call.fields, command_folder);
-                let decline = decline_outcome(&request);
-                let Some(allow) = allow_once_outcome(&request) else {
-                    approval_events
-                        .send(AgentEvent::ApprovalRefused {
-                            tool_call_id,
-                            title,
-                        })
-                        .ok();
-                    return responder.respond(RequestPermissionResponse::new(decline));
-                };
-                let daemon_call = named_by_request(
-                    request.tool_call.fields.raw_input.as_ref(),
-                    request.tool_call.meta.as_ref(),
-                )
-                .or_else(|| {
-                    daemon_calls
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get(&tool_call_id)
-                        .cloned()
-                });
-                let (reply, decision) = oneshot::channel();
-                let event = if daemon_call.is_some() {
-                    AgentEvent::DaemonToolRequested {
-                        tool_call_id,
-                        title,
-                        reply,
-                    }
-                } else {
-                    AgentEvent::ApprovalNeeded {
-                        tool_call_id,
-                        title,
-                        request: target,
-                        reply,
-                    }
-                };
-                approval_events.send(event).ok();
-                connection.spawn(async move {
-                    let outcome = match decision.await {
-                        Ok(ApprovalAnswer::Allow) => allow,
-                        Ok(ApprovalAnswer::Decline) | Err(_) => decline,
-                        Ok(ApprovalAnswer::Cancel) => RequestPermissionOutcome::Cancelled,
-                    };
-                    responder.respond(RequestPermissionResponse::new(outcome))
-                })
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .connect_with(launch.agent(), |connection: ConnectionTo<Agent>| async move {
-            clock.enter(Phase::Initialize);
-            let initialized = connection
-                .send_request(
-                    InitializeRequest::new(ProtocolVersion::V1).client_info(client_info()),
-                )
-                .block_task()
-                .await?;
-            accept_sign_in(&connection, &agent, signed_in).await?;
+    let system_prompt =
+        (capabilities.system_prompt.is_some() && !instructions.is_empty()).then(|| {
+            SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+                instructions.clone(),
+            ))])
+        });
+    // An agent that takes no system prompt reads the instructions once, at
+    // the start of the first prompt of a new session.
+    let mut preface = (system_prompt.is_none() && resume.is_none() && !instructions.is_empty())
+        .then_some(instructions);
 
-            let capabilities = initialized.agent_capabilities.session_capabilities;
-            let system_prompt = (capabilities.system_prompt.is_some() && !instructions.is_empty())
-                .then(|| {
-                    SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
-                        instructions.clone(),
-                    ))])
-                });
-            // An agent that takes no system prompt reads the instructions once,
-            // at the start of the first prompt of a new session.
-            let mut preface =
-                (system_prompt.is_none() && resume.is_none() && !instructions.is_empty())
-                    .then_some(instructions);
-
-            clock.enter(Phase::Open);
-            let new_session = resume.is_none();
-            let (session_id, modes, config_options) = match resume {
-                Some(provider_session_id) => {
-                    if capabilities.resume.is_none() {
-                        return Err(failure("the agent cannot resume a session"));
-                    }
-                    let session_id = SessionId::new(provider_session_id);
-                    let mut request = ResumeSessionRequest::new(session_id.clone(), cwd);
-                    request.meta = agent.session_meta;
-                    request.system_prompt = system_prompt;
-                    request.mcp_servers = mcp_servers;
-                    let resumed = connection.send_request(request).block_task().await?;
-                    (session_id, resumed.modes, resumed.config_options)
+    clock.enter(Phase::Open);
+    let new_session = resume.is_none();
+    let wanted = [
+        (model, SessionConfigOptionCategory::Model),
+        (effort, SessionConfigOptionCategory::ThoughtLevel),
+    ];
+    let (initial, defaults) = match initial_options(&live, &cwd, &wanted).await {
+        Some((initial, defaults)) => (initial, Some(defaults)),
+        None => (Vec::new(), None),
+    };
+    let opened = match resume {
+        Some(provider_session_id) => {
+            if capabilities.resume.is_none() {
+                return Err(SessionFailure::from(failure(
+                    "the agent cannot resume a session",
+                )));
+            }
+            // The updates of a resumed session may come before its answer;
+            // a session stopped while the agent resumes it is closed there.
+            let mut open = OpenSession::hold(&live, SessionId::new(provider_session_id), &route);
+            let mut request = ResumeSessionRequest::new(open.id.clone(), cwd);
+            request.meta.clone_from(&agent.session_meta);
+            request.system_prompt = system_prompt;
+            request.mcp_servers = mcp_servers;
+            request.config_options = initial;
+            match connection.send_request(request).block_task().await {
+                Ok(resumed) => Ok((open, resumed.modes, resumed.config_options)),
+                Err(error) => {
+                    // A session the agent refused is not its to close.
+                    open.close = false;
+                    Err(error)
                 }
-                None => {
-                    let mut request = NewSessionRequest::new(cwd);
-                    request.meta = agent.session_meta;
-                    request.system_prompt = system_prompt;
-                    request.mcp_servers = mcp_servers;
-                    let created = connection.send_request(request).block_task().await?;
-                    (created.session_id, created.modes, created.config_options)
+            }
+        }
+        None => {
+            let mut request = NewSessionRequest::new(cwd);
+            request.meta.clone_from(&agent.session_meta);
+            request.system_prompt = system_prompt;
+            request.mcp_servers = mcp_servers;
+            request.config_options = initial;
+            // The request runs on a task of its own, so that a session the
+            // agent opens after this one stopped is closed, not left behind.
+            let (answer, created) = oneshot::channel();
+            let requester = connection.clone();
+            let orphans = live.clone();
+            tokio::spawn(async move {
+                let result = requester.send_request(request).block_task().await;
+                if let Err(Ok(created)) = answer.send(result) {
+                    close_session(&orphans, created.session_id);
                 }
-            };
+            });
+            match created.await {
+                Ok(Ok(created)) => Ok((
+                    OpenSession::hold(&live, created.session_id, &route),
+                    created.modes,
+                    created.config_options,
+                )),
+                Ok(Err(error)) => Err(error),
+                Err(_) => return Err(host::agent_ended(agent.name)),
+            }
+        }
+    };
+    let (open, modes, config_options) = match opened {
+        Ok(opened) => opened,
+        Err(error) => return Err(request_failed(&live, error).await),
+    };
+    let session_id = open.id.clone();
 
-            clock.enter(Phase::Settings);
-            if let Some(mode) = agent.session_mode
-                && needs_mode_change(agent.name, modes.as_ref(), mode)?
-            {
-                connection
-                    .send_request(SetSessionModeRequest::new(
+    clock.enter(Phase::Settings);
+    if let Some(mode) = agent.session_mode
+        && needs_mode_change(agent.name, modes.as_ref(), mode)?
+    {
+        connection
+            .send_request(SetSessionModeRequest::new(
+                session_id.clone(),
+                SessionModeId::new(mode),
+            ))
+            .block_task()
+            .await
+            .map_err(|error| missing_mode(agent.name, mode, &error.to_string()))?;
+    }
+    // What the agent reported before it stood in the wanted mode is past: no
+    // prompt has been sent yet.
+    while mode_left.try_recv().is_ok() {}
+
+    let mut config_options = config_options.unwrap_or_default();
+    // A session opened on the bot's settings does not stand on the
+    // provider's defaults: the offer of a new session is read from the
+    // options it would have had without them.
+    let offered = defaults.as_deref().unwrap_or(&config_options);
+    events
+        .send(AgentEvent::Offer(offer_of(offered, new_session)))
+        .ok();
+    for ((value, category), is_model) in wanted.into_iter().zip([true, false]) {
+        let Some(value) = value else {
+            continue;
+        };
+        match choice_to_set(&config_options, &category, &value) {
+            Ok(None) => {}
+            Ok(Some(option)) => {
+                let set = connection
+                    .send_request(SetSessionConfigOptionRequest::new(
                         session_id.clone(),
-                        SessionModeId::new(mode),
+                        option,
+                        SessionConfigOptionValue::value_id(value.clone()),
                     ))
                     .block_task()
                     .await
-                    .map_err(|error| missing_mode(agent.name, mode, &error.to_string()))?;
+                    .map_err(|error| {
+                        failure(&format!("the agent refused the choice `{value}`: {error}"))
+                    })?;
+                config_options = set.config_options;
             }
-            // What the agent reported before it stood in the wanted mode is
-            // past: no prompt has been sent yet.
-            while mode_left.try_recv().is_ok() {}
-
-            let mut config_options = config_options.unwrap_or_default();
-            events
-                .send(AgentEvent::Offer(offer_of(&config_options, new_session)))
-                .ok();
-            let wanted = [
-                (model, SessionConfigOptionCategory::Model, true),
-                (effort, SessionConfigOptionCategory::ThoughtLevel, false),
-            ];
-            for (value, category, is_model) in wanted {
-                let Some(value) = value else {
-                    continue;
-                };
-                match choice_to_set(&config_options, &category, &value) {
-                    Ok(None) => {}
-                    Ok(Some(option)) => {
-                        let set = connection
-                            .send_request(SetSessionConfigOptionRequest::new(
-                                session_id.clone(),
-                                option,
-                                SessionConfigOptionValue::value_id(value.clone()),
-                            ))
-                            .block_task()
-                            .await
-                            .map_err(|error| {
-                                failure(&format!("the agent refused the choice `{value}`: {error}"))
-                            })?;
-                        config_options = set.config_options;
-                    }
-                    Err(()) if is_model => {
-                        events
-                            .send(AgentEvent::ModelUnavailable { model: value })
-                            .ok();
-                    }
-                    Err(()) => {}
-                }
-            }
-
-            events
-                .send(AgentEvent::Started {
-                    provider_session_id: session_id.0.to_string(),
-                })
-                .ok();
-            if ahead {
-                clock.ready_ahead();
-            }
-
-            loop {
-                let command = match first.next() {
-                    Some(command) => command,
-                    None => match commands.recv().await {
-                        Some(command) => command,
-                        None => break,
-                    },
-                };
-                let SessionCommand::Prompt {
-                    text,
-                    handoff,
-                    note,
-                } = command
-                else {
-                    continue;
-                };
-                if let (Some(mode), Ok(left)) = (guarded_mode, mode_left.try_recv()) {
-                    return Err(left_mode_error(agent.name, mode, &left));
-                }
-                let content = preface
-                    .take()
-                    .into_iter()
-                    .chain(handoff)
-                    .chain(note)
-                    .chain([text])
-                    .map(|text| ContentBlock::Text(TextContent::new(text)))
-                    .collect();
-                clock.prompt_sent();
-                let mut answer = std::pin::pin!(
-                    connection
-                        .send_request(PromptRequest::new(session_id.clone(), content))
-                        .block_task()
-                );
-                let response = loop {
-                    tokio::select! {
-                        response = &mut answer => {
-                            clock.agent_event();
-                            break response?;
-                        }
-                        Some(left) = mode_left.recv() => {
-                            // The agent would now run tools without asking:
-                            // the turn stops, and the session closes with it.
-                            connection
-                                .send_notification(CancelNotification::new(session_id.clone()))
-                                .ok();
-                            let mode = guarded_mode.unwrap_or_default();
-                            return Err(left_mode_error(agent.name, mode, &left));
-                        }
-                        command = commands.recv() => match command {
-                            Some(SessionCommand::Cancel { approvals }) => {
-                                connection
-                                    .send_notification(CancelNotification::new(session_id.clone()))?;
-                                for approval in approvals {
-                                    approval.send(ApprovalAnswer::Cancel).ok();
-                                }
-                            }
-                            // The conversation sends one prompt at a time.
-                            Some(SessionCommand::Prompt { .. }) => {}
-                            None => return Ok(()),
-                        },
-                    }
-                };
-                if let Some(usage) = &response.usage {
-                    events
-                        .send(AgentEvent::TurnTokens {
-                            input: usage.input_tokens,
-                            output: usage.output_tokens,
-                            total: usage.total_tokens,
-                        })
-                        .ok();
-                }
+            Err(()) if is_model => {
                 events
-                    .send(AgentEvent::Event(Event::TurnEnded(turn_end(
-                        response.stop_reason,
-                    ))))
+                    .send(AgentEvent::ModelUnavailable { model: value })
                     .ok();
             }
-            Ok(())
+            Err(()) => {}
+        }
+    }
+
+    events
+        .send(AgentEvent::Started {
+            provider_session_id: session_id.0.to_string(),
         })
-        .await
-        .map_err(SessionFailure::from)
+        .ok();
+    if ahead {
+        clock.ready_ahead();
+    }
+
+    loop {
+        let command = match first.next() {
+            Some(command) => command,
+            None => tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => command,
+                    None => break,
+                },
+                () = live.ended() => {
+                    return Err(host::agent_ended(agent.name));
+                }
+            },
+        };
+        let SessionCommand::Prompt {
+            text,
+            handoff,
+            note,
+        } = command
+        else {
+            continue;
+        };
+        if let (Some(mode), Ok(left)) = (guarded_mode, mode_left.try_recv()) {
+            return Err(left_mode_error(agent.name, mode, &left).into());
+        }
+        let content = preface
+            .take()
+            .into_iter()
+            .chain(handoff)
+            .chain(note)
+            .chain([text])
+            .map(|text| ContentBlock::Text(TextContent::new(text)))
+            .collect();
+        clock.prompt_sent();
+        let mut answer = std::pin::pin!(
+            connection
+                .send_request(PromptRequest::new(session_id.clone(), content))
+                .block_task()
+        );
+        let response = loop {
+            tokio::select! {
+                response = &mut answer => {
+                    clock.agent_event();
+                    match response {
+                        Ok(response) => break response,
+                        Err(error) => return Err(request_failed(&live, error).await),
+                    }
+                }
+                Some(left) = mode_left.recv() => {
+                    // The agent would now run tools without asking: the turn
+                    // stops, and the session closes with it.
+                    connection
+                        .send_notification(CancelNotification::new(session_id.clone()))
+                        .ok();
+                    let mode = guarded_mode.unwrap_or_default();
+                    return Err(left_mode_error(agent.name, mode, &left).into());
+                }
+                command = commands.recv() => match command {
+                    Some(SessionCommand::Cancel { approvals }) => {
+                        connection
+                            .send_notification(CancelNotification::new(session_id.clone()))?;
+                        for approval in approvals {
+                            approval.send(ApprovalAnswer::Cancel).ok();
+                        }
+                    }
+                    // The conversation sends one prompt at a time.
+                    Some(SessionCommand::Prompt { .. }) => {}
+                    None => return Ok(()),
+                },
+            }
+        };
+        if let Some(usage) = &response.usage {
+            events
+                .send(AgentEvent::TurnTokens {
+                    input: usage.input_tokens,
+                    output: usage.output_tokens,
+                    total: usage.total_tokens,
+                })
+                .ok();
+        }
+        events
+            .send(AgentEvent::Event(Event::TurnEnded(turn_end(
+                response.stop_reason,
+            ))))
+            .ok();
+    }
+    drop(open);
+    Ok(())
 }
 
 const SIGN_IN_KINDS: [&str; 2] = ["authentication_failed", "oauth_org_not_allowed"];

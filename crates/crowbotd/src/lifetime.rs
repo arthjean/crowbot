@@ -220,3 +220,58 @@ fn exit_code(status: std::process::ExitStatus) -> u8 {
         .and_then(|code| u8::try_from(code).ok())
         .unwrap_or(1)
 }
+
+/// Waits until no guard the daemon started still runs, or until `deadline`,
+/// and returns whether none does. An agent connection that ends signals its
+/// process group but does not wait for it to be gone: a daemon that exited
+/// at once could leave an agent running past it. The guards are the
+/// daemon's children, read from `/proc`, since the agent connection keeps
+/// their process ids to itself.
+#[cfg(target_os = "linux")]
+pub async fn guards_ended(deadline: tokio::time::Instant) -> bool {
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(10);
+    loop {
+        if !running_guard() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(LOOK).await;
+    }
+}
+
+/// Elsewhere the guards' end is not read: Windows ends the agents with the
+/// daemon's job.
+#[cfg(not(target_os = "linux"))]
+pub async fn guards_ended(_deadline: tokio::time::Instant) -> bool {
+    true
+}
+
+/// Whether a child of the daemon that has not exited runs as a guard.
+#[cfg(target_os = "linux")]
+fn running_guard() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let daemon = std::process::id();
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .any(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // The fields after the name: the state, then the parent's id.
+            let mut fields = stat
+                .rsplit_once(')')
+                .map(|(_, rest)| rest.split_whitespace())
+                .into_iter()
+                .flatten();
+            let running = fields.next().is_some_and(|state| state != "Z");
+            let child = fields.next().and_then(|parent| parent.parse::<u32>().ok()) == Some(daemon);
+            running
+                && child
+                && std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| {
+                    line.split(|byte| *byte == 0)
+                        .any(|argument| argument == GUARD.as_bytes())
+                })
+        })
+}

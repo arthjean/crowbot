@@ -143,13 +143,56 @@ async fn a_settings_change_before_the_first_message_starts_a_new_session() {
         .await;
     let reply = client.ask(conversation, "config").await;
     assert!(reply.contains("Answer like a crow."), "{reply}");
-    let after = since(&daemon, mark);
-    assert!(
-        after.iter().any(|line| line.starts_with("start ")),
-        "{after:?}"
+    // The session started ahead is closed, and the new one opens in the same
+    // agent process, the provider's host; the close and the opening race.
+    let pid = opened.rsplit_once(' ').unwrap().1;
+    let mut after = since(&daemon, mark);
+    assert_eq!(after.pop(), Some(format!("prompt {pid}")));
+    after.sort();
+    assert_eq!(
+        after,
+        [format!("session/close {pid}"), format!("session/new {pid}")]
     );
-    let reopened = after.iter().find(|line| opens_session(line)).unwrap();
-    assert_ne!(reopened.rsplit_once(' '), opened.rsplit_once(' '));
+}
+
+#[tokio::test]
+async fn a_session_the_agent_opens_after_its_start_stopped_is_closed() {
+    // The agent answers `session/new` after the message that follows a
+    // settings change closed the session it was opening ahead.
+    let daemon = Daemon::start_with_agent_variables(&[("FAKE_AGENT_SLOW_NEW", "1500")]);
+    let mut client = daemon.client().await;
+    signed_in(&daemon, &mut client).await;
+    let (bot_id, conversation, before) = open_new(&daemon, &mut client).await;
+    let opened = until_opened(&daemon, before);
+    assert!(opened.starts_with("session/new "), "{opened}");
+    let mark = journal(&daemon).len();
+    client
+        .update_bot(
+            bot_id,
+            BotPatch {
+                instructions: Some("Answer like a crow.".to_owned()),
+                ..BotPatch::default()
+            },
+        )
+        .await;
+    client
+        .until_bot(|summary| summary.bot.instructions == "Answer like a crow.")
+        .await;
+    let reply = client.ask(conversation, "config").await;
+    assert!(reply.contains("Answer like a crow."), "{reply}");
+    // The session opened ahead is closed once the agent names it.
+    let pid = opened.rsplit_once(' ').unwrap().1;
+    assert!(
+        eventually(Duration::from_secs(10), || since(&daemon, mark)
+            .contains(&format!("session/close {pid}"))),
+        "{:?}",
+        since(&daemon, mark)
+    );
+    assert!(
+        !daemon.log().contains("ready ahead"),
+        "the session opened ahead was not stopped: {}",
+        daemon.log()
+    );
 }
 
 #[tokio::test]
@@ -331,9 +374,10 @@ async fn a_start_that_fails_ahead_leaves_the_message_to_start_and_fail_as_before
         panic!("{end:?}");
     };
     assert_eq!(cause, Some(FailureCause::SignInRequired));
+    // The message started a session again, in the provider's host.
     let after = since(&daemon, mark);
     assert!(
-        after.iter().any(|line| line.starts_with("start ")),
+        after.iter().any(|line| line.starts_with("session/new ")),
         "{after:?}"
     );
 }

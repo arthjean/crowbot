@@ -17,6 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
 use super::{CUSTOM_PROVIDER, Daemon, Refusal, State, invalid};
+use crate::provider::acp::host::{self, Acquired, HostLease, HostStart, NotReady};
 use crate::provider::acp::{
     self, AgentProfile, Launch, Offer, Probe, SessionFailure, SignInCommand, SignInOption,
     SignInStart,
@@ -86,6 +87,16 @@ fn launch_of(installed: Installed) -> Launch {
         args: installed.args,
         env: installed.env,
     }
+}
+
+/// Writes what the profile's agent reads, and removes what it must not.
+fn prepare(profile: &AgentProfile) -> Result<(), SessionFailure> {
+    profile.prepare().map_err(|error| {
+        SessionFailure::plain(format!(
+            "Cannot prepare the folder of {}: {error}",
+            profile.name
+        ))
+    })
 }
 
 fn unsupported(name: &str) -> String {
@@ -272,52 +283,108 @@ impl Daemon {
                 .is_ok_and(|source| matches!(source, Source::Ready(_) | Source::Installed(_)))
     }
 
-    /// What starts a session of the provider. A runtime that is not installed
-    /// yet is downloaded first, and every client follows the download.
-    pub async fn session_launch(
+    /// The host a session of the provider opens in (`provider/acp/host.rs`):
+    /// the running one of the same generation, or a new one. Only a new
+    /// host checks the runtime, downloading a runtime that is not installed
+    /// yet while every client follows the download, writes the profile's
+    /// files, and checks the sandbox.
+    pub async fn session_host(
         self: &Arc<Self>,
         provider: &str,
         clock: &StartClock,
-    ) -> Result<(AgentProfile, Launch, bool), SessionFailure> {
-        clock.enter(Phase::Runtime);
+    ) -> Result<HostLease, SessionFailure> {
         let id = self
             .known_provider(provider)
             .map_err(SessionFailure::plain)?;
-        let profile = self.start_profile(id).map_err(SessionFailure::plain)?;
-        let setting = self.provider_setting(id).map_err(SessionFailure::plain)?;
-        let source = self
-            .launch_source(id, &profile, &setting)
-            .map_err(SessionFailure::plain)?;
-        let ready = match source {
-            Source::Ready(launch) => Some(launch),
-            Source::Installed(launch) => self.verified(id).await.ok().map(|()| launch),
-            Source::NotInstalled(_) => None,
-            Source::Unsupported => return Err(SessionFailure::plain(unsupported(profile.name))),
-            Source::Refused(folder) => {
-                return Err(SessionFailure::plain(refused_programs(
-                    profile.name,
-                    &folder,
-                )));
+        loop {
+            let profile = self.start_profile(id).map_err(SessionFailure::plain)?;
+            let setting = self.provider_setting(id).map_err(SessionFailure::plain)?;
+            let source = self
+                .launch_source(id, &profile, &setting)
+                .map_err(SessionFailure::plain)?;
+            let (launch, verify) = match source {
+                Source::Ready(launch) => (launch, false),
+                Source::Installed(launch) => (launch, true),
+                Source::NotInstalled(_) => {
+                    clock.enter(Phase::Runtime);
+                    let installed = self
+                        .install(id, profile.name)
+                        .await
+                        .map_err(SessionFailure::plain)?;
+                    (launch_of(installed).with(&profile), false)
+                }
+                Source::Unsupported => {
+                    return Err(SessionFailure::plain(unsupported(profile.name)));
+                }
+                Source::Refused(folder) => {
+                    return Err(SessionFailure::plain(refused_programs(
+                        profile.name,
+                        &folder,
+                    )));
+                }
+            };
+            let key = host::generation(id, &profile, &launch, setting.signed_in);
+            let waited = match self.hosts.acquire(id, key) {
+                Acquired::Running(waiting) => {
+                    // The files the host read at its start are written again,
+                    // the same since its generation is the same, and what was
+                    // planted in its home since is removed before the session
+                    // reads it.
+                    let lease = waiting.ready().await;
+                    if lease.is_ok() {
+                        clock.enter(Phase::Prepare);
+                        prepare(&profile)?;
+                    }
+                    lease
+                }
+                Acquired::Start(starter) => {
+                    let launch = self
+                        .host_launch(id, &profile, launch, verify, clock)
+                        .await?;
+                    let start = HostStart {
+                        profile,
+                        launch,
+                        signed_in: setting.signed_in,
+                    };
+                    starter.start(start, clock).await
+                }
+                Acquired::Closed => {
+                    return Err(SessionFailure::plain("Crow Bot is stopping."));
+                }
+            };
+            match waited {
+                Ok(lease) => return Ok(lease),
+                Err(NotReady::Failed(failure)) => return Err(failure),
+                // The session that was starting the host stopped first.
+                Err(NotReady::Again) => {}
             }
-        };
-        let launch = match ready {
-            Some(launch) => launch,
+        }
+    }
+
+    /// Readies what a new host starts: the runtime checked (or downloaded
+    /// again), the profile's files written, and, for Codex on Linux, the
+    /// sandbox checked.
+    async fn host_launch(
+        self: &Arc<Self>,
+        id: &'static str,
+        profile: &AgentProfile,
+        launch: Launch,
+        verify: bool,
+        clock: &StartClock,
+    ) -> Result<Launch, SessionFailure> {
+        clock.enter(Phase::Runtime);
+        let launch = if verify && self.verified(id).await.is_err() {
             // A runtime that failed its check is downloaded again.
-            None => {
-                let installed = self
-                    .install(id, profile.name)
-                    .await
-                    .map_err(SessionFailure::plain)?;
-                launch_of(installed).with(&profile)
-            }
+            let installed = self
+                .install(id, profile.name)
+                .await
+                .map_err(SessionFailure::plain)?;
+            launch_of(installed).with(profile)
+        } else {
+            launch
         };
         clock.enter(Phase::Prepare);
-        profile.prepare().map_err(|error| {
-            SessionFailure::plain(format!(
-                "Cannot prepare the folder of {}: {error}",
-                profile.name
-            ))
-        })?;
+        prepare(profile)?;
         #[cfg(target_os = "linux")]
         if id == codex::PROVIDER {
             clock.enter(Phase::Sandbox);
@@ -325,7 +392,7 @@ impl Daemon {
                 .await
                 .map_err(SessionFailure::plain)?;
         }
-        Ok((profile, launch, setting.signed_in))
+        Ok(launch)
     }
 
     /// Checks the files of the installed runtime of a provider before it
@@ -761,6 +828,9 @@ impl Daemon {
 
     fn sign_in_ended(self: &Arc<Self>, id: &'static str, end: &SignInEnd) {
         if matches!(end, SignInEnd::Finished(true)) {
+            // A running agent may hold the sign-in it had at its start: the
+            // next session starts one that reads the new one.
+            self.hosts.retire(id);
             let remembered = self
                 .store
                 .with(|store| store.set_provider_signed_in(id, true));

@@ -176,12 +176,9 @@ async fn deleting_a_bot_stops_its_running_turn_first() {
     // The turn ended as cancelled before the bot went.
     assert_eq!(ended, Some(Event::TurnEnded(TurnEnd::Cancelled)));
 
-    // The provider process is gone: its heartbeat no longer moves.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let last_beat = daemon.heartbeat();
-    assert!(last_beat.is_some());
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(daemon.heartbeat(), last_beat);
+    // The provider session is closed; the agent's process, the host of the
+    // provider's other sessions, goes on.
+    daemon.until_journal(0, |line| line.starts_with("session/close "));
 
     assert!(client.bots().await.is_empty());
     client
@@ -998,10 +995,11 @@ async fn waiting_wins_over_failed_then_working_then_unread() {
         .await;
     assert_eq!(working.unread, 1);
 
-    // A turn of another conversation fails: failed wins over working.
+    // A turn of another conversation fails: failed wins over working. The
+    // agent fails that turn alone: its process runs the first one too.
     let second = new_chat(&mut client, id).await.id;
     client.open(second).await;
-    client.say(second, "crash").await;
+    client.say(second, "fail other").await;
     let failed = watcher.until_bot(|bot| bot.state == BotState::Failed).await;
     assert_eq!(failed.unread, 2);
 

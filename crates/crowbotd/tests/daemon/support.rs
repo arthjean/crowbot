@@ -152,6 +152,8 @@ enum Agent {
     /// The scripted agent, which may advertise that it takes a system prompt.
     /// It reports a sign-in, read from the file `auth` of the test folder.
     Scripted { system_prompt: bool },
+    /// The same, with no system prompt and these variables set.
+    ScriptedWith(&'static [(&'static str, &'static str)]),
     /// The scripted agent, which says nothing about a sign-in.
     Silent,
     /// An agent whose program does not exist.
@@ -187,7 +189,7 @@ fn daemon_command(dir: &Path, endpoint: &Endpoint, agent: Agent) -> Command {
     };
     let heartbeat = dir.join("heartbeat");
     match agent {
-        Agent::Scripted { system_prompt } => {
+        Agent::Scripted { .. } | Agent::ScriptedWith(_) => {
             let mut env = serde_json::json!({
                 "FAKE_AGENT_HEARTBEAT": heartbeat,
                 "FAKE_AGENT_AUTH": dir.join("auth"),
@@ -197,8 +199,16 @@ fn daemon_command(dir: &Path, endpoint: &Endpoint, agent: Agent) -> Command {
                 "FAKE_AGENT_VERIFY": dir.join("verify"),
                 "FAKE_AGENT_BUDGET": dir.join("budget"),
             });
-            if system_prompt {
-                env["FAKE_AGENT_SYSTEM_PROMPT"] = "1".into();
+            match agent {
+                Agent::Scripted {
+                    system_prompt: true,
+                } => env["FAKE_AGENT_SYSTEM_PROMPT"] = "1".into(),
+                Agent::ScriptedWith(variables) => {
+                    for (name, value) in variables {
+                        env[*name] = (*value).into();
+                    }
+                }
+                _ => {}
             }
             command.args(["--agent", &scripted(env)]);
         }
@@ -236,6 +246,7 @@ fn daemon_command(dir: &Path, endpoint: &Endpoint, agent: Agent) -> Command {
                 // program that always succeeds (`provider/codex.rs`).
                 .env("CROWBOT_TEST_BWRAP", "true")
                 .env("FAKE_AGENT_HEARTBEAT", heartbeat)
+                .env("FAKE_AGENT_JOURNAL", dir.join("journal"))
                 .envs(variables.iter().copied());
         }
     }
@@ -321,6 +332,11 @@ impl Daemon {
         Self::start_with(Agent::Scripted {
             system_prompt: false,
         })
+    }
+
+    /// A daemon whose scripted agent is started with these variables.
+    pub fn start_with_agent_variables(variables: &'static [(&'static str, &'static str)]) -> Self {
+        Self::start_with(Agent::ScriptedWith(variables))
     }
 
     /// A daemon whose guards wait `scale` times less than a real one.
@@ -646,6 +662,36 @@ impl Daemon {
     /// files of the same name with another extension.
     pub fn auth_file(&self, extension: &str) -> PathBuf {
         self.dir.join("auth").with_extension(extension)
+    }
+
+    /// What the scripted agents of the daemon did so far
+    /// (`FAKE_AGENT_JOURNAL`): one entry per line, ending with the process
+    /// id of the agent that did it.
+    pub fn journal(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("journal"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Waits until the journal holds a line after the first `from` that
+    /// `matches`, and returns the line.
+    pub fn until_journal(&self, from: usize, matches: impl Fn(&str) -> bool) -> String {
+        let mut found = None;
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                found = self
+                    .journal()
+                    .into_iter()
+                    .skip(from)
+                    .find(|line| matches(line));
+                found.is_some()
+            }),
+            "not in the journal: {:?}",
+            self.journal()
+        );
+        found.unwrap_or_default()
     }
 
     /// The counter that the scripted agent rewrites while its process is alive.

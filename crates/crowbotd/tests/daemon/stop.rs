@@ -114,12 +114,9 @@ async fn an_agent_that_ignores_the_stop_is_closed_after_ten_seconds() {
     assert!(waited >= Duration::from_millis(9_500), "{waited:?}");
     assert!(waited < Duration::from_secs(12), "{waited:?}");
 
-    // The provider process is gone: its heartbeat no longer moves.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let last_beat = daemon.heartbeat();
-    assert!(last_beat.is_some());
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(daemon.heartbeat(), last_beat);
+    // The provider session is closed; the agent's process, the host of the
+    // provider's other sessions, goes on.
+    daemon.until_journal(0, |line| line.starts_with("session/close "));
 
     client.say(id, "session").await;
     client.until_reply("resumed=true").await;

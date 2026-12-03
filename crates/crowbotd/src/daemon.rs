@@ -28,8 +28,10 @@ use tokio::sync::{Notify, oneshot};
 use crate::approval::floors::{BESIDE_DATABASE, Floors, Kept};
 use crate::checkpoints::Checkpoints;
 use crate::conversation::{self, Command, ConversationHandle, Sink};
+use crate::guard::HOST_IDLE_LIMIT;
 use crate::private;
 use crate::prompt::Sections;
+use crate::provider::acp::host::Hosts;
 use crate::runtime::Runtimes;
 use crate::skills::{self, Library};
 use crate::store::{BotRow, Expected, NewBot, SharedStore, SkillPlan, StoreError};
@@ -193,6 +195,8 @@ pub struct Daemon {
     /// When the last prune of the checkpoints started, on the routine clock;
     /// `None` until the first, which runs at the first look of the scheduler.
     checkpoints_pruned_at: Mutex<Option<i64>>,
+    /// The running agent of each provider, which holds its sessions.
+    hosts: Arc<Hosts>,
 }
 
 impl Daemon {
@@ -251,6 +255,7 @@ impl Daemon {
             skills,
             checkpoints,
             checkpoints_pruned_at: Mutex::new(None),
+            hosts: Hosts::new(crate::guard::scaled(HOST_IDLE_LIMIT)),
         }
     }
 
@@ -1038,6 +1043,8 @@ impl Daemon {
         for stopped in ended {
             tokio::time::timeout_at(deadline, stopped).await.ok();
         }
+        // Every session closed: each host's agent ends before the daemon.
+        self.hosts.stop_all(deadline).await;
     }
 
     /// Stops the running turns of a bot, then removes it and its conversations.

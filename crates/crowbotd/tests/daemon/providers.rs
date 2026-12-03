@@ -19,11 +19,11 @@ const GROK: &str = "grok";
 
 /// A daemon that installs no runtime: each provider runs the executable a
 /// test sets for it.
-fn daemon() -> Daemon {
+pub(crate) fn daemon() -> Daemon {
     Daemon::start_with_providers(&json!({}), &[])
 }
 
-fn home(daemon: &Daemon, provider: &str) -> PathBuf {
+pub(crate) fn home(daemon: &Daemon, provider: &str) -> PathBuf {
     daemon
         .data_dir()
         .join("providers")
@@ -31,7 +31,7 @@ fn home(daemon: &Daemon, provider: &str) -> PathBuf {
         .join("home")
 }
 
-async fn until_provider(
+pub(crate) async fn until_provider(
     client: &mut Client,
     provider: &str,
     matches: impl Fn(&ProviderStatus) -> bool,
@@ -48,7 +48,7 @@ async fn until_provider(
         .await
 }
 
-fn settled(status: &ProviderStatus) -> bool {
+pub(crate) fn settled(status: &ProviderStatus) -> bool {
     !status.checking && !status.signing_in
 }
 
@@ -81,7 +81,7 @@ async fn sign_in(client: &mut Client, provider: &str, method: Option<&str>) -> P
 }
 
 /// The provider runs the scripted agent, signed in the way it signs in.
-async fn ready(daemon: &Daemon, client: &mut Client, provider: &str) {
+pub(crate) async fn ready(daemon: &Daemon, client: &mut Client, provider: &str) {
     match provider {
         CODEX => {
             // The home already holds a sign-in, as after an earlier one.
@@ -101,7 +101,7 @@ async fn ready(daemon: &Daemon, client: &mut Client, provider: &str) {
     }
 }
 
-async fn bot_on(client: &mut Client, provider: &str) -> BotSummary {
+pub(crate) async fn bot_on(client: &mut Client, provider: &str) -> BotSummary {
     client
         .create_bot(BotDraft {
             name: format!("Bot on {provider}"),
@@ -112,7 +112,7 @@ async fn bot_on(client: &mut Client, provider: &str) -> BotSummary {
 }
 
 /// Creates a bot on the provider and opens its conversation.
-async fn conversation_on(client: &mut Client, provider: &str) -> (BotSummary, i64) {
+pub(crate) async fn conversation_on(client: &mut Client, provider: &str) -> (BotSummary, i64) {
     let bot = bot_on(client, provider).await;
     let conversation = bot.current_conversation_id;
     client.open(conversation).await;
@@ -189,7 +189,7 @@ fn ids(choices: &[crowbot_protocol::ModelChoice]) -> Vec<&str> {
 }
 
 /// The value of `name=` in a report of the scripted agent.
-fn field<'a>(report: &'a str, name: &str) -> &'a str {
+pub(crate) fn field<'a>(report: &'a str, name: &str) -> &'a str {
     let start = report
         .find(&format!("{name}="))
         .unwrap_or_else(|| panic!("no {name} in {report}"))
@@ -1144,7 +1144,7 @@ fn codex_disabled(daemon: &Daemon) -> Vec<PathBuf> {
 
 /// The folders whose skills a Grok config hides.
 #[cfg(unix)]
-fn grok_ignored(daemon: &Daemon) -> Vec<PathBuf> {
+pub(crate) fn grok_ignored(daemon: &Daemon) -> Vec<PathBuf> {
     config_paths(&home(daemon, GROK), |config| {
         config["skills"]["ignore"].as_array().unwrap().clone()
     })

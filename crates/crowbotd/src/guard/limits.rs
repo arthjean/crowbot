@@ -30,3 +30,7 @@ pub const RETRY_DELAYS: [Duration; 3] = [
 /// conversation (`Actor::warm`) waits for a first turn before it closes, so
 /// that a conversation opened and left costs no agent for long.
 pub const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(600);
+/// How long a provider's host runs with no session before it ends (TD9 of
+/// `tasks/prd-crow-bot-provider-hosts.md`): OpenBot's figure, the time
+/// Codex keeps the tool lists of MCP servers.
+pub const HOST_IDLE_LIMIT: Duration = Duration::from_secs(1800);
