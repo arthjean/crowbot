@@ -89,10 +89,10 @@
     {
       "id": "EP-011",
       "title": "A conversation starts without waiting for its agent",
-      "status": "IN_REVIEW",
+      "status": "DONE",
       "priority": "P1",
       "stories_total": 2,
-      "stories_done": 1
+      "stories_done": 2
     },
     {
       "id": "EP-012",
@@ -473,20 +473,20 @@
       "blocked_by": [],
       "started_at": "2026-12-02",
       "completed_at": "2026-12-02",
-      "reviewed_at": "2026-12-02"
+      "reviewed_at": "2026-12-04"
     },
     {
       "id": "US-033",
       "title": "A conversation's session starts when a client opens it",
       "epic": "EP-011",
-      "status": "IN_REVIEW",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-032"
       ],
       "started_at": "2026-12-02",
-      "completed_at": null,
-      "reviewed_at": "2026-12-02"
+      "completed_at": "2026-12-04",
+      "reviewed_at": "2026-12-04"
     },
     {
       "id": "US-034",

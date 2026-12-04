@@ -7,6 +7,7 @@
 |---------|------|--------|---------|
 | 1.0 | 2026-11-30 | Arthur Jean | Initial draft, from the parity audit of 2026-11-30 |
 | 1.1 | 2026-12-04 | Arthur Jean | `tasks/prd-crow-bot-provider-hosts.md` supersedes PD8's choice against sharing an agent process and its Non-Goal, and checks EP-011's last criterion with its US-017 |
+| 1.2 | 2026-12-04 | Arthur Jean | Review of EP-011: US-033's first criterion is narrowed to a conversation that ran last on the bot's current provider, since a session opened ahead carries no handoff (it goes with the first prompt) |
 
 ## Problem Statement
 
@@ -874,7 +875,7 @@ The first message of a conversation a client opened goes to a session that is al
 **Hermes references:** `hermes-agent/agent/agent_init.py:406-409`.
 
 **Acceptance Criteria:**
-- [ ] Given a signed-in provider whose runtime is installed, when a client opens a conversation of kind `Conversation` that has no live session, then the daemon starts its agent and opens or resumes its session without a prompt
+- [ ] Given a signed-in provider whose runtime is installed, when a client opens a conversation of kind `Conversation` that has no live session, then the daemon starts its agent and opens or resumes its session without a prompt (version 1.2: only when the conversation has no session yet on another provider, or ran last on the bot's current one; after a provider change the handoff goes with the first message, so that message starts the session)
 - [ ] Given a conversation whose session started that way, when the first message is sent, then the fake agent records no new process start and no `session/new` after the message
 - [ ] Given a session started that way, when the bot's settings change before the first message, then the session closes and the message starts a new one, as today
 - [ ] Given a core memory change between the start and the first message, when the message is sent, then its note carries the change
