@@ -6,6 +6,7 @@
 | Version | Date | Author | Summary |
 |---------|------|--------|---------|
 | 1.0 | 2026-11-30 | Arthur Jean | Initial draft, from the parity audit of 2026-11-30 |
+| 1.1 | 2026-12-04 | Arthur Jean | `tasks/prd-crow-bot-provider-hosts.md` supersedes PD8's choice against sharing an agent process and its Non-Goal, and checks EP-011's last criterion with its US-017 |
 
 ## Problem Statement
 
@@ -126,7 +127,7 @@ Constraints: the hard rules of `AGENTS.md` hold, in particular "Model usage belo
 
 **PD7. Tell the stop cause in the next note.** Hermes Agent appends its warning to the tool result of the repeated call (`hermes-agent/agent/tool_guardrails.py:282-284`). Crow Bot cannot change the result of an agent's own tool, and ACP version 1 has no way to reach a running turn (harness PRD, Non-Goals, "Steering a running turn"). The note before the next message already carries what the agent must know (`AGENTS.md`, "The harness"); it carries the stop cause too. The daemon's own tools refuse a call over the budget before it runs, since the daemon executes them.
 
-**PD8. Start the session when a client opens the conversation, after measuring.** Options: share one agent process across conversations, or start a conversation's session ahead of its first message. Sharing changes the lifetime model of `crates/crowbotd/src/lifetime.rs` (one guard per agent) and the per-session endpoint of `mcp.rs`; starting ahead reuses the existing session path. Hermes Agent warms what it can in a background thread at start (`hermes-agent/agent/agent_init.py:406-409`). US-032 measures the phases first; if it records that the phases before the prompt hold less than half of S1e's gap (A11 false; the threshold is A13), US-033 is not started and the latency question goes back to the product owner as an open question.
+**PD8. Start the session when a client opens the conversation, after measuring.** Options: share one agent process across conversations, or start a conversation's session ahead of its first message. Sharing changes the lifetime model of `crates/crowbotd/src/lifetime.rs` (one guard per agent) and the per-session endpoint of `mcp.rs`; starting ahead reuses the existing session path. Hermes Agent warms what it can in a background thread at start (`hermes-agent/agent/agent_init.py:406-409`). US-032 measures the phases first; if it records that the phases before the prompt hold less than half of S1e's gap (A11 false; the threshold is A13), US-033 is not started and the latency question goes back to the product owner as an open question. Superseded in part by `tasks/prd-crow-bot-provider-hosts.md`: once US-033 missed its target, that PRD took the other option too, one long-lived host per provider that every session shares, on top of the start ahead.
 
 **PD9. A durable parity suite.** The audit's scripts lived in a temporary folder. A suite under `crates/crowbotd/tests/parity`, marked `#[ignore]`, starts the real daemon through the test support of `crates/crowbotd/tests`, runs only when a person points it at a signed-in data folder, and so never spends model usage in CI.
 
@@ -882,7 +883,7 @@ The first message of a conversation a client opened goes to a session that is al
 - [ ] Given a start that fails, when the first message is sent, then the message runs the start as today and reports the failure as today
 - [ ] Given a session started that way with no turn for 10 minutes (`SESSION_IDLE_LIMIT`), when the time passes on the test clock, then the session closes
 - [ ] Given a routine's, a review's, or a delegated conversation, when a client opens it, then no session starts
-- [ ] Given a signed-in Codex (real provider), when a client opens a new conversation and sends "Who is Zoé?" 15 seconds later, then the time to the first agent event meets the target of "Goals"
+- [ ] Given a signed-in Codex (real provider), when a client opens a new conversation and sends "Who is Zoé?" 15 seconds later, then the time to the first agent event meets the target of "Goals" (checked by US-017 of `tasks/prd-crow-bot-provider-hosts.md`, whose version 1.1 bounds the local overhead of a first message against a live one, the upper bound of the 95% interval of the difference of medians at most 100 ms, and records the end-to-end ratio)
 
 ---
 
@@ -1171,7 +1172,7 @@ Each prompt is sent verbatim to a Codex bot on Ask first whose approvals the sui
 - **Removing the person's approval of a delegation**, which makes S6 slower than Hermes Agent's: `AGENTS.md` requires it.
 - **A warning inside a running turn.** ACP version 1 cannot reach a running turn (PD7).
 - **An exemption from `NoProgress` for tools that poll.** Hermes Agent exempts `process_manage` (`hermes-agent/agent/tool_guardrails.py:27`); Crow Bot's guard needs the same title, input, and output five times, and the audit observed no false stop.
-- **Sharing one agent process across conversations** (PD8).
+- **Sharing one agent process across conversations** (PD8). Superseded: `tasks/prd-crow-bot-provider-hosts.md` shares one host per provider across every conversation.
 - **Fewer approvals on Ask first.** Crow Bot asked 7 times where Hermes Agent asked none; that is Ask first, which the audit counts as Crow Bot ahead.
 - **A judge model for goals.** Hermes Agent's verdict comes from a second model call (`hermes-agent/hermes_cli/goals.py:1499`); the daemon calls no model (`AGENTS.md`).
 - **Changing Claude's provider home.** The full isolation of Claude stays an open decision of `AGENTS.md`.

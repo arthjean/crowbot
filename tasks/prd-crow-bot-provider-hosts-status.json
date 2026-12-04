@@ -41,10 +41,10 @@
     {
       "id": "EP-005",
       "title": "The first message is as fast as a later one",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
-      "stories_total": 4,
-      "stories_done": 0
+      "stories_total": 5,
+      "stories_done": 5
     }
   ],
   "stories": [
@@ -230,57 +230,71 @@
       "id": "US-015",
       "title": "The start log names the host",
       "epic": "EP-005",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-005",
         "US-009"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-04",
+      "completed_at": "2026-12-04",
+      "reviewed_at": "2026-12-04"
     },
     {
       "id": "US-016",
       "title": "Apps and plugins follow the product owner's decision",
       "epic": "EP-005",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-002",
         "US-009"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-04",
+      "completed_at": "2026-12-04",
+      "reviewed_at": "2026-12-04"
+    },
+    {
+      "id": "US-019",
+      "title": "A Codex thread builds its context before the first message",
+      "epic": "EP-005",
+      "status": "DONE",
+      "priority": "P0",
+      "blocked_by": [
+        "US-009"
+      ],
+      "started_at": "2026-12-04",
+      "completed_at": "2026-12-04",
+      "reviewed_at": "2026-12-04"
     },
     {
       "id": "US-017",
       "title": "Measure the first message against a live one",
       "epic": "EP-005",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [
         "US-006",
         "US-014",
-        "US-015"
+        "US-015",
+        "US-019"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-04",
+      "completed_at": "2026-12-04",
+      "reviewed_at": "2026-12-04"
     },
     {
       "id": "US-018",
       "title": "The guidance describes hosts",
       "epic": "EP-005",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-017"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-04",
+      "completed_at": "2026-12-04",
+      "reviewed_at": "2026-12-04"
     }
   ]
 }

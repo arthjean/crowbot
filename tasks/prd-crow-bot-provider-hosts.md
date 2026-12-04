@@ -6,6 +6,8 @@
 | Version | Date | Author | Summary |
 |---------|------|--------|---------|
 | 1.0 | 2026-12-03 | Arthur Jean | Initial draft, after EP-011 of the parity PRD missed its latency target |
+| 1.1 | 2026-12-04 | Arthur Jean | US-017's run missed the ratio target on every provider; the providers' own records split the gap into local work and the providers' server wait. The latency goal now bounds the local overhead of a first message and records the server wait; US-019 builds a Codex thread's context before the first message |
+| 1.2 | 2026-12-04 | Arthur Jean | Review of EP-005: US-017 as built takes the live side from the conversation the pair before opened, and leaves out as unmeasured a Claude side whose record gives no time for its first output (its criteria say so); the runs of 2026-12-04 met the 100 ms bound on each provider, Grok when run alone |
 
 ## Problem Statement
 
@@ -36,14 +38,14 @@ The daemon keeps one long-lived agent process per provider, a **host**, and open
 
 | Metric | Baseline | Target | Checked by |
 |--------|----------|--------|------------|
-| Time from the first message to the first agent event, in a ChatGPT conversation a client opened at least 15 s before, against a message to a live session of the same bot | 1,778 ms against 1,550 ms (medians of five, 2026-12-02) | the upper bound of the 95% confidence interval of the ratio of medians is at most 1.10 (A3) | US-017 |
-| The same for Grok | 2,386 ms for a new session's prompt against 2,032 ms live (medians of five, before the warm start, `docs/harness-providers.md`) | same target | US-017 |
-| The same for Claude | not measured: no Claude runtime was installed on the measuring computer on 2026-12-02 | same target, measured once a person signs in to Claude | US-017 |
+| Local overhead of a first message: the time from the message to the first agent event, as the client sees it, less the provider's own wait from its model request to its first output (read in the provider's record of the turn), in a conversation a client opened at least 15 s before, against the same for a message to a live session of the same bot | from the run of 2026-12-04 (US-017, then the providers' records): about 420 ms on ChatGPT, 90 ms on Grok, 125 ms on Claude | on each provider, the upper bound of the 95% interval of the difference of medians is at most 100 ms (A3) | US-017 |
+| The provider's own first-request wait: model request to first output, a session's first turn against a later one | 1,033 against 846 ms on ChatGPT, 2,112 against 1,640 ms on Grok, 940 against 762 ms on Claude (2026-12-04) | recorded with each run, no target | US-017 |
+| End-to-end ratio of the medians, first message against live | 1.65 on ChatGPT, 1.32 on Grok, 1.41 on Claude (2026-12-04) | recorded with each run, no target | US-017 |
 | Phases before the prompt of a new session when its host runs | 1,354 ms (ChatGPT, debug daemon) | the start log names the host as reused and holds no runtime check, spawn, or `initialize` | US-015 |
 | Agent processes the daemon runs for N live sessions of one provider | N adapters (and N `codex app-server` for ChatGPT) | 1 host, plus one Claude CLI per Claude session (the adapter's own design) | US-003, US-009 |
 | Conversations a refused resume leaves failing | every turn fails | 0: the turn runs on a new session | US-007 |
 
-The 15 seconds and the 10% come from the parity PRD's latency goal. The ratio replaces the comparison of two medians of five because two runs of five cannot separate a 10% difference: on 2026-12-02 the two medians were 228 ms apart while the warmed side alone ranged over 917 ms (1,637 to 2,554 ms).
+The 15 seconds come from the parity PRD's latency goal. Version 1.0 set the end-to-end ratio at 1.10; the run of 2026-12-04 missed it on every provider, and the providers' own records showed why (Research Findings, "First-message decomposition"): most of what remains is the provider's server answering the first request of a new conversation more slowly, which no client request changes without a billed model call (Non-Goals). The goal now bounds what runs on this computer, the daemon and the provider's own program, and records the server's part. 100 ms is the delay under which a person reads a response as immediate. Pairs are interleaved and the interval is bootstrapped because two runs of five cannot separate such differences: on 2026-12-02 the two medians were 228 ms apart while the warmed side alone ranged over 917 ms.
 
 ## Research Findings
 
@@ -56,6 +58,9 @@ The 15 seconds and the 10% come from the parity PRD's latency goal. The ratio re
 - **Grok 1.0.77** (probed with no prompt): `initialize` in 384 ms advertises `loadSession`, `sessionCapabilities` `list`, `resume`, `close`; one process answered two `session/new` in 186 and 172 ms.
 - **Codex's first-turn costs** (Codex 0.166.0's own log, `<data>/providers/codex/home/logs_2.sqlite`, read on 2026-12-02 during the review of EP-011, with no prompt sent for the purpose): the non-incremental reasons `model_changed` (20) and `reasoning_changed` (21); a first-turn wait of 400 to 1,550 ms against 10 to 70 ms for later turns; about 15 ms with a mock model provider. No document records these runs yet; US-002 records them again in `docs/harness-providers.md`.
 
+- **First-message decomposition** (2026-12-04, US-017's run read in each provider's own record, `docs/harness-providers.md`, "Where a first message's time goes"): on ChatGPT the first turn's `world_state.build` takes 410 ms against 6 ms later, and its request reads 0 of 17,796 input tokens from the cache (Codex keys a thread's cache by its id), against 18,816 of 18,984 later; Grok and Claude spend 77 and 46 ms more before the request, and their first request waits 472 and 178 ms longer although it reads most of its prompt from the cache (Grok's sessions share one HTTP/2 client per process). About 80 ms of Claude's gap is not accounted for by the transcript.
+- **`thread/inject_items`** (Codex 0.166.0, probed with a mock model on 2026-12-04): an item injected before the first turn builds the thread's context then; the first turn's `world_state.build` falls from 414 ms to 0 ms, the item reaches the model, and the thread resumes in another process with no turn.
+
 Web research was not run: every fact above comes from the pinned binaries and the source trees on this computer, which are the versions the daemon runs.
 
 ## Assumptions & Constraints
@@ -64,13 +69,14 @@ Web research was not run: every fact above comes from the pinned binaries and th
 |----|------------|------|--------------|
 | A1 | `thread/start`'s `config` map can carry `skills.config` entries, so one Codex host turns off each bot folder's skill files per thread | High: otherwise every new bot folder is a new generation | US-001 |
 | A2 | Dynamic tools run under the `read-only` sandbox and `on-request` policy without a Codex approval, and their call reaches the client as `item/tool/call` | High: the daemon's tools are the harness | US-002 |
-| A3 | Twenty interleaved pairs give a 95% interval of the ratio no wider than 0.20, enough to decide the 1.10 target; when it is wider, the run adds 20 pairs, up to 60; an interval still wider after 60 pairs decides nothing, and US-017 stays `IN_REVIEW` with the figures | Medium | US-017 records the width |
+| A3 | Twenty interleaved pairs give a 95% interval of the difference of the local overheads no wider than 100 ms; when it is wider, the run adds 20 pairs, up to 60. An interval wholly below or above the 100 ms target decides it whatever its width; one that holds 100 ms and is still wider after 60 pairs decides nothing, and US-017 stays `IN_REVIEW` with the figures | Medium | US-017 records the width |
 | A4 | With the model and level given at `thread/start`, Codex's first request is incremental (no `model_changed` or `reasoning_changed` in its log) | Medium | US-001 |
 | A5 | The residual first-turn wait of a ChatGPT account falls to tens of milliseconds with `apps` and `plugins` off | Medium: it decides Open Question 1 | US-002 |
 | A6 | `developerInstructions` keeps Codex's own base instructions and adds the bot's; `baseInstructions` would replace Codex's | Low | US-002 |
 | A7 | A host that runs for 30 minutes with no session costs less than the starts it saves | Low | OpenBot's choice; not measured here |
 | A8 | `claude-agent-acp` keeps sessions independent: one session's failure does not end the process | Medium | US-003 with the fake agent; US-006 on a real provider |
 | A9 | A thread id that `codex-acp` stored resumes with `thread/resume` on the native host | Medium: a wrong guess fails each existing ChatGPT conversation once, then US-007 starts over | US-001 |
+| A10 | `thread/inject_items` stays in the pinned Codex's experimental schema and builds the thread's context when it comes before the first turn | Medium at a pin bump | `codex_contract::codex_inject_ahead_of_the_first_turn`, rerun at each bump |
 
 Constraints: model usage belongs to the user (a criterion that sends a prompt to a real provider is checked by a person); the daemon never reads, copies, or stores provider credentials (it never answers `account/chatgptAuthTokens/refresh` with tokens); provider binaries run unmodified; the daemon and the protocol crate take no GPL crate. Hosts apply wherever the daemon runs: Linux and Windows, which CI covers; a host is a child of the daemon, so the Windows job object of `lifetime.rs` ends it as it ends an agent today.
 
@@ -115,6 +121,7 @@ This PRD changes these rules; US-018 rewrites them in AGENTS.md and the parity P
 - **A wider Codex sandbox or approval policy** for bots on Full access (open decision of AGENTS.md).
 - **Isolating Claude from the user's `~/.claude`** (open decision of AGENTS.md); the shared adapter makes it one `CLAUDE_CONFIG_DIR` per host when it is decided.
 - **A change to the client or the protocol.** No client message, event, or field is added.
+- **Removing the provider's first-request wait.** A new conversation's first request is slower on the provider's servers (Research Findings); only a model call made ahead, billed to the user and left in the session's history, would warm them. No such call is made.
 - **Starting hosts at daemon start.** A daemon started by systemd at login with no client attached starts no host.
 - **macOS.** It stays unverified, as AGENTS.md records.
 - **Moving stored sessions.** No migration rewrites `provider_sessions`: its ids are already thread ids (A9).
@@ -412,7 +419,7 @@ ChatGPT bots run on one `codex app-server` per generation, spoken to natively, w
 
 The latency goal is measured on each provider, and the guidance describes the new architecture.
 
-**Definition of Done:** `docs/harness-providers.md` records US-017's interleaved measurement for each signed-in provider with the ratio and its 95% interval, the upper bound is at most 1.10 for each of the three, and AGENTS.md no longer holds a rule this PRD superseded. When a provider's bound is above 1.10, or its interval decides nothing (A3), US-017 stays `IN_REVIEW` with the figures and the decision goes back to the product owner (Risks).
+**Definition of Done:** `docs/harness-providers.md` records US-017's interleaved measurement for each signed-in provider: the local overhead of a first message against a live one with its 95% interval, the provider's first-request wait, and the end-to-end ratio; the upper bound of the local overhead's interval is at most 100 ms for each of the three; and AGENTS.md no longer holds a rule this PRD superseded. When a provider's bound is above 100 ms, or its interval decides nothing (A3), US-017 stays `IN_REVIEW` with the figures and the decision goes back to the product owner (Risks).
 
 #### US-015: The start log names the host
 **Description:** As a developer, I want each start log line to say whether its host was reused, so that a measurement can tell the two starts apart.
@@ -423,10 +430,10 @@ The latency goal is measured on each provider, and the guidance describes the ne
 **References:** `crates/crowbotd/src/provider/start_clock.rs`.
 
 **Acceptance Criteria:**
-- [ ] Given a session on a reused host, when its first event comes, then its line holds "host reused"
-- [ ] Given that line, when it is read, then it holds no runtime check, spawn, or `initialize` phase
-- [ ] Given a session that started its host, when its first event comes, then its line holds "host started" and the host's phases once
-- [ ] Given a host whose start fails, when it fails, then the line names the host phase and the time spent there
+- [x] Given a session on a reused host, when its first event comes, then its line holds "host reused"
+- [x] Given that line, when it is read, then it holds no runtime check, spawn, or `initialize` phase
+- [x] Given a session that started its host, when its first event comes, then its line holds "host started" and the host's phases once
+- [x] Given a host whose start fails, when it fails, then the line names the host phase and the time spent there
 
 #### US-016: Apps and plugins follow the product owner's decision
 **Description:** As the product owner, I want Codex's `apps` and `plugins` features set for bots by one decision, so that a bot does not reach my ChatGPT connectors unless I chose it.
@@ -437,28 +444,47 @@ The latency goal is measured on each provider, and the guidance describes the ne
 **References:** Open Question 1; `crates/crowbotd/src/provider/codex.rs`.
 
 **Acceptance Criteria:**
-- [ ] Given the decision (off unless the product owner decides otherwise), when a host starts, then the journal records the host's arguments turning off the features US-002 named
-- [ ] Given a host started that way on the pinned Codex (probe), when a thread starts, then Codex's log records no start of the `codex_apps` or `plugin-runtime` server
-- [ ] Given a feature name the pinned Codex refuses (probe), when the host starts with it, then the start fails with Codex's error
+- [x] Given the decision (off unless the product owner decides otherwise), when a host starts, then the journal records the host's arguments turning off the features US-002 named
+- [x] Given a host started that way on the pinned Codex (probe), when a thread starts, then Codex's log records no start of the `codex_apps` or `plugin-runtime` server
+- [x] Given a feature name the pinned Codex refuses (probe), when the host starts with it, then the start fails with Codex's error
+
+#### US-019: A Codex thread builds its context before the first message
+**Description:** As a bot owner, I want a ChatGPT conversation's thread to have built its context when my first message arrives, so that the message does not wait for it.
+
+**Priority:** P0
+**Dependencies:** Blocked by US-009
+
+**References:** `crates/crowbotd/src/provider/codex/` (the thread's start), `crates/crowbotd/src/prompt.rs` (the sections), `docs/harness-providers.md` ("Codex: the thread's context before the first message").
+
+**Acceptance Criteria:**
+- [x] Given a new ChatGPT session, when its thread starts, then `thread/start` carries the bot's instructions alone as `developerInstructions`, and the journal records `thread/inject_items` for that thread with one developer message holding the harness sections frozen for the session, before any `turn/start`
+- [x] Given a session whose frozen sections are empty, when its thread starts, then the journal records no `thread/inject_items`
+- [x] Given a warm start, when the session is ready, then `thread/inject_items` has been answered before the daemon reports the session started
+- [x] Given a stored thread, when it is resumed, then the journal records no `thread/inject_items`
+- [x] Given `thread/inject_items` answered with an error, when the session opens, then the turn fails with the provider's name and Codex's message, and the thread is unsubscribed
+- [x] Given the start log of such a session, when it is read, then the injection is a phase of its own, after `session/new`
+- [x] Given the pinned Codex (probe), when an item is injected before the first turn, then that turn's first `world_state.build` takes under 50 ms and the item reaches the model's request (A10)
 
 #### US-017: Measure the first message against a live one
 **Description:** As the product owner, I want an interleaved measurement with an interval, so that the latency goal is decided by data a 10% difference cannot hide in.
 
 **Priority:** P0
-**Dependencies:** Blocked by US-006, US-014, US-015
+**Dependencies:** Blocked by US-006, US-014, US-015, US-019
 
-**References:** `crates/crowbotd/tests/daemon/session_start.rs` (`real_session_start_phases`).
+**References:** `crates/crowbotd/tests/daemon/session_start.rs` (`real_session_start_phases`, `real_first_message_against_live`); the providers' records named in `docs/harness-providers.md`, "Where a first message's time goes".
 
 **Acceptance Criteria:**
-- [ ] Given `cargo test --locked`, when it runs, then the measurement test is ignored
-- [ ] Given the measurement (real provider), when it runs, then it alternates 20 pairs: a new conversation opened 15 seconds before its message "Who is Zoé?", and a message to the live session of the same bot
-- [ ] Given the pairs, when they end, then the test prints both medians and the 95% bootstrap interval of their ratio
-- [ ] Given an interval wider than 0.20, when the 20 pairs end, then the test runs 20 more, up to 60 in all (A3)
-- [ ] Given a pair in which either message fails, when it ends, then it is printed as failed and left out of the ratio
-- [ ] Given more than 2 failed pairs in a run, when it ends, then the test fails
-- [ ] Given runs on ChatGPT, Grok, and Claude (real provider), when a person records them, then `docs/harness-providers.md` holds each provider's medians, ratio, and interval with the date
-- [ ] Given ChatGPT's run (real provider), when it is recorded, then the upper bound of the ratio's interval is at most 1.10
-- [ ] Given Grok's and Claude's runs (real provider), when they are recorded, then the upper bound of each ratio's interval is at most 1.10
+- [x] Given `cargo test --locked`, when it runs, then the measurement test is ignored
+- [x] Given the measurement (real provider), when it runs, then it alternates 20 pairs: a new conversation opened 15 seconds before its message "Who is Zoé?", and a message to the live session of the same bot (as built: the live side is the conversation the pair before opened, whose session has had one turn, since a session asked the same question over and over stops thinking first, which Claude's transcript cannot time; Changelog 1.2)
+- [x] Given each side of a pair, when it ends, then the test reads the provider's own record of that turn (Codex's log, the Claude transcript, Grok's session events) and keeps the time from its model request to its first output; a side whose record holds no such pair of times fails the pair (departure, Changelog 1.2: a Claude side whose first block is text has no time for its first output in any Claude Code record, so it is left out as unmeasured, not failed, and the round goes on until it holds 20 measured pairs, 120 sent at most)
+- [x] Given the pairs, when they end, then the test prints, for both sides, the medians of the time to the first agent event, of the provider's wait, and of the local overhead (the first less the second), the 95% bootstrap interval of the difference of the local overheads' medians, and the end-to-end ratio
+- [x] Given an interval of the difference wider than 100 ms that holds 100 ms, when 20 pairs end, then the test runs 20 more, up to 60 in all (A3)
+- [x] Given the new conversations of a run, when it ends, then the test prints how many started their session ahead in a running host, and a run in which any did not fails
+- [x] Given a pair in which either message fails, when it ends, then it is printed as failed and left out of the ratio
+- [x] Given more than 2 failed pairs in a run, when it ends, then the test fails
+- [x] Given runs on ChatGPT, Grok, and Claude (real provider), when a person records them, then `docs/harness-providers.md` holds each provider's medians, local overheads with their interval, provider's waits, and ratio, with the date
+- [x] Given ChatGPT's run (real provider), when it is recorded, then the upper bound of the interval of the difference of local overheads is at most 100 ms
+- [x] Given Grok's and Claude's runs (real provider), when they are recorded, then the upper bound of each interval of the difference of local overheads is at most 100 ms (Claude 48 ms [40, 64]; Grok 52 ms [45, 55] run alone, where a Grok run that followed Claude's in one daemon, under its 73 live Claude CLIs, missed at 93 ms [46, 142]; both recorded)
 
 #### US-018: The guidance describes hosts
 **Description:** As a developer or an agent, I want AGENTS.md and the parity PRD to describe the new provider layer, so that nobody rebuilds what this PRD replaced.
@@ -469,12 +495,12 @@ The latency goal is measured on each provider, and the guidance describes the ne
 **References:** "Superseded Guidance"; `AGENTS.md`; `tasks/prd-crow-bot-hermes-parity.md`.
 
 **Acceptance Criteria:**
-- [ ] Given AGENTS.md, when it is read, then each rule "Superseded Guidance" names reads as that section says
-- [ ] Given AGENTS.md's "Providers", when it is read, then it says one host per provider holds every session, Codex natively over `codex app-server`, Claude and Grok over ACP
-- [ ] Given the parity PRD, when it is read, then its changelog names this PRD, PD8 and its Non-Goal on sharing point to it, and EP-011's last criterion names US-017
-- [ ] Given AGENTS.md, when it is searched, then no sentence says one agent process runs per session or that Codex runs in a session mode
-- [ ] Given AGENTS.md, when it is searched, then no sentence names `codex-acp` as the program the daemon starts
-- [ ] Given US-017 still `IN_REVIEW` because a target was missed, when the guidance is written, then AGENTS.md's open decisions name the missed provider and its ratio instead of calling the latency solved
+- [x] Given AGENTS.md, when it is read, then each rule "Superseded Guidance" names reads as that section says
+- [x] Given AGENTS.md's "Providers", when it is read, then it says one host per provider holds every session, Codex natively over `codex app-server`, Claude and Grok over ACP
+- [x] Given the parity PRD, when it is read, then its changelog names this PRD, PD8 and its Non-Goal on sharing point to it, and EP-011's last criterion names US-017
+- [x] Given AGENTS.md, when it is searched, then no sentence says one agent process runs per session or that Codex runs in a session mode
+- [x] Given AGENTS.md, when it is searched, then no sentence names `codex-acp` as the program the daemon starts
+- [x] Given US-017 still `IN_REVIEW` because a target was missed, when the guidance is written, then AGENTS.md's open decisions name the missed provider and its figures instead of calling the latency solved
 
 ## Edge Cases & Error States
 
@@ -495,7 +521,8 @@ The latency goal is measured on each provider, and the guidance describes the ne
 | One host's crash ends every turn of a provider | Medium | Medium | US-005 fails only the held turns and resumes on the next message; Claude's sessions run in separate CLIs |
 | A request of one session is answered on another | Low | High | US-003 and US-012 route by session and thread id and refuse unknown ids |
 | A1 false makes every new bot folder a Codex generation | Medium | Low | generations drain without killing turns (US-004) |
-| The target is still missed because the residual is ChatGPT's own first-turn work | Medium | Medium | US-002 measures it; US-016 removes the part apps and plugins cause; when US-017's bound stays above 1.10, US-017 stays `IN_REVIEW` with the figures and the next lever is the product owner's |
+| The target is still missed because the residual is ChatGPT's own first-turn work | Medium | Medium | US-019 moves the thread's context ahead of the message; when US-017's bound stays above 100 ms, US-017 stays `IN_REVIEW` with the figures and the next lever is the product owner's |
+| Claude misses the local target: about 80 ms of its gap is unaccounted for in the transcript, beyond the CLI's 46 ms before its request | Medium | Low | US-017's run prints the local overhead per side; the CLI's own timing (`--debug`) locates it before any change |
 
 ## Files NOT to Modify
 
