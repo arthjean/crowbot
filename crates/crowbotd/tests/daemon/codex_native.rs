@@ -139,8 +139,43 @@ async fn a_debug_daemon_started_with_codex_server_speaks_to_that_command() {
     let (_, conversation) = conversation_on(&mut client, CODEX).await;
     assert_eq!(client.ask(conversation, "say caw").await, "caw");
     let started = logged(&daemon, "start");
-    assert_eq!(started[0].0, json!(["app-server"]), "{started:?}");
+    // US-016: the host turns off the account's apps and plugins.
+    assert_eq!(
+        started[0].0,
+        json!([
+            "app-server",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--disable",
+            "remote_plugin"
+        ]),
+        "{started:?}"
+    );
     assert_eq!(logged(&daemon, "initialize").len(), 1);
+}
+
+// US-016: a feature name Codex does not know fails the host's start with
+// Codex's own error, so a pin bump that renames one never turns it back on.
+#[tokio::test]
+async fn a_host_whose_codex_refuses_a_disabled_feature_fails_the_turn_with_codexs_error() {
+    let (daemon, mut client) = signed_in().await;
+    std::fs::write(home(&daemon, CODEX).join("unknown-features"), "plugins").unwrap();
+    let (_, conversation) = conversation_on(&mut client, CODEX).await;
+    let events = turn(&mut client, conversation, "say caw").await;
+    let Some(Event::TurnFailed {
+        message, provider, ..
+    }) = events.last()
+    else {
+        panic!("{events:?}");
+    };
+    assert!(
+        message.contains("Unknown feature flag: plugins"),
+        "{message}"
+    );
+    assert_eq!(provider.as_deref(), Some(CODEX));
+    assert!(logged(&daemon, "thread/start").is_empty());
 }
 
 #[tokio::test]
@@ -1191,5 +1226,244 @@ async fn a_chatgpt_executable_that_is_not_codex_fails_the_turn_by_name() {
         matches!(events.last(), Some(Event::TurnFailed { message, .. })
             if message.contains("not-codex") && message.contains("`app-server`")),
         "{events:?}"
+    );
+}
+
+// US-019: a Codex thread builds its context before the first message.
+
+/// The texts of the items each `thread/inject_items` of the journal
+/// carried, with the thread it named and the role of each item.
+fn injections(daemon: &Daemon) -> Vec<(String, Vec<(String, String)>)> {
+    logged(daemon, "thread/inject_items")
+        .into_iter()
+        .map(|(params, _)| {
+            let items = params["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    let text = item["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<String>();
+                    (item["role"].as_str().unwrap_or_default().to_owned(), text)
+                })
+                .collect();
+            (
+                params["threadId"].as_str().unwrap_or_default().to_owned(),
+                items,
+            )
+        })
+        .collect()
+}
+
+/// The thread id a `session` reply names.
+fn thread_of(said: &str) -> String {
+    said.strip_prefix("session=")
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_new_thread_gets_its_frozen_sections_injected_before_its_first_turn() {
+    let (daemon, mut client) = signed_in().await;
+    let bot = client
+        .create_bot(BotDraft {
+            name: "Ada".to_owned(),
+            provider: Some(CODEX.to_owned()),
+            instructions: "Answer like a crow.".to_owned(),
+            ..BotDraft::default()
+        })
+        .await;
+    let conversation = bot.current_conversation_id;
+    client.open(conversation).await;
+    let thread = thread_of(&client.ask(conversation, "session").await);
+
+    // The instructions alone are the thread's developer instructions.
+    let (start, _) = logged(&daemon, "thread/start").pop().unwrap();
+    assert_eq!(start["developerInstructions"], "Answer like a crow.");
+    // The sections frozen for the session come as one developer item.
+    let injected = injections(&daemon);
+    assert_eq!(injected.len(), 1, "{injected:?}");
+    assert_eq!(injected[0].0, thread);
+    assert_eq!(
+        injected[0].1,
+        [("developer".to_owned(), support::NO_SKILL_SECTION.to_owned())]
+    );
+    // Before any turn of the thread.
+    let inject_at = position(&daemon, "thread/inject_items ").unwrap();
+    let turn_at = position(&daemon, "turn/start ").unwrap();
+    assert!(inject_at < turn_at, "{:?}", daemon.journal());
+    // The thread's history holds it: the model reads it.
+    let said = client.ask(conversation, "injected").await;
+    assert_eq!(said, format!("injected=[{}]", support::NO_SKILL_SECTION));
+
+    // The start log times the injection as a phase of its own, after the
+    // thread's start.
+    assert!(support::eventually(Duration::from_secs(10), || {
+        !crate::session_start::start_lines(&daemon.log(), Some(conversation)).is_empty()
+    }));
+    let log = daemon.log();
+    let line = &crate::session_start::start_lines(&log, Some(conversation))[0];
+    let names: Vec<&str> = line.phases.iter().map(|(name, _)| name.as_str()).collect();
+    let open = names
+        .iter()
+        .position(|name| *name == "session/new")
+        .unwrap();
+    assert_eq!(names[open + 1], "thread/inject_items", "{log}");
+}
+
+#[tokio::test]
+async fn a_warm_start_is_ready_once_the_injection_is_answered() {
+    let (daemon, mut client) = signed_in().await;
+    std::fs::write(home(&daemon, CODEX).join("inject-delay-ms"), "400").unwrap();
+    let (_, conversation) = conversation_on(&mut client, CODEX).await;
+    let ready = |log: &str| {
+        log.lines()
+            .find(|line| {
+                line.starts_with(&format!(
+                    "[crowbotd] session start of conversation {conversation} "
+                )) && line.contains(" ready ahead in ")
+            })
+            .map(str::to_owned)
+    };
+    assert!(
+        support::eventually(Duration::from_secs(10), || ready(&daemon.log()).is_some()),
+        "{}",
+        daemon.log()
+    );
+    // The session was reported ready with the injection answered: its
+    // phase holds the server's delay, and no turn ran yet.
+    let line = ready(&daemon.log()).unwrap();
+    let took: u64 = line
+        .split("thread/inject_items ")
+        .nth(1)
+        .and_then(|rest| rest.split(" ms").next())
+        .and_then(|millis| millis.parse().ok())
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(took >= 400, "{line}");
+    assert!(logged(&daemon, "turn/start").is_empty());
+    assert_eq!(injections(&daemon).len(), 1);
+
+    // The first message goes to that thread, which holds the sections.
+    let said = client.ask(conversation, "injected").await;
+    assert_eq!(said, format!("injected=[{}]", support::NO_SKILL_SECTION));
+    assert_eq!(logged(&daemon, "thread/start").len(), 1);
+}
+
+#[tokio::test]
+async fn a_resumed_thread_gets_nothing_injected() {
+    let (mut daemon, mut client) = signed_in().await;
+    let (_, conversation) = conversation_on(&mut client, CODEX).await;
+    let thread = thread_of(&client.ask(conversation, "session").await);
+    assert_eq!(injections(&daemon).len(), 1);
+
+    drop(client);
+    daemon.kill();
+    daemon.spawn();
+    let mut client = daemon.client().await;
+    client.open(conversation).await;
+    let again = client.ask(conversation, "session").await;
+    assert_eq!(again, format!("session={thread} resumed=true"));
+    assert_eq!(injections(&daemon).len(), 1, "{:?}", daemon.journal());
+}
+
+#[tokio::test]
+async fn a_refused_injection_fails_the_turn_by_name_and_unsubscribes_the_thread() {
+    let (daemon, mut client) = signed_in().await;
+    std::fs::write(
+        home(&daemon, CODEX).join("refuse-inject"),
+        "inject_items is not supported here",
+    )
+    .unwrap();
+    let (_, conversation) = conversation_on(&mut client, CODEX).await;
+    let events = turn(&mut client, conversation, "say caw").await;
+    let Some(Event::TurnFailed {
+        message, provider, ..
+    }) = events.last()
+    else {
+        panic!("{events:?}");
+    };
+    assert!(message.contains("ChatGPT"), "{message}");
+    assert!(
+        message.contains("inject_items is not supported here"),
+        "{message}"
+    );
+    assert_eq!(provider.as_deref(), Some(CODEX));
+    assert!(logged(&daemon, "turn/start").is_empty());
+    daemon.until_journal(0, |line| line.starts_with("thread/unsubscribe "));
+    let (injected, _) = logged(&daemon, "thread/inject_items").pop().unwrap();
+    let (unsubscribed, _) = logged(&daemon, "thread/unsubscribe").pop().unwrap();
+    assert_eq!(unsubscribed["threadId"], injected["threadId"]);
+}
+
+#[tokio::test]
+async fn a_session_with_no_frozen_section_injects_nothing() {
+    use crowbot_protocol::HarnessSettings;
+    let (daemon, mut client) = signed_in().await;
+    let (bot, parent) = conversation_on(&mut client, CODEX).await;
+    let bot_id = bot.bot.id;
+    // A delegation needs a daily limit.
+    client
+        .send(ClientMessage::GetHarnessSettings { bot_id })
+        .await;
+    let settings = client
+        .until(|message| match message {
+            ServerMessage::HarnessSettings { settings, .. } => Some(settings),
+            _ => None,
+        })
+        .await;
+    let settings = HarnessSettings {
+        daily_turn_limit: Some(50),
+        ..settings
+    };
+    client
+        .send(ClientMessage::SetHarnessSettings { bot_id, settings })
+        .await;
+    client
+        .until(|message| match message {
+            ServerMessage::HarnessSettings { settings: set, .. } if set == settings => Some(()),
+            _ => None,
+        })
+        .await;
+    // The parent delegates to a conversation of the same bot: a session of
+    // kind `Delegated`, which lists no `skill_manage` and so gets no
+    // section from a bot with no skill and no memory.
+    client
+        .say(parent, r#"tool delegate {"task":"say done"}"#)
+        .await;
+    answer(&mut client, parent, true).await;
+    events_until_end(&mut client, parent).await;
+    // The child's thread starts, and its first turn runs.
+    assert!(
+        support::eventually(Duration::from_secs(10), || {
+            let starts = logged(&daemon, "thread/start").len();
+            let threads: std::collections::BTreeSet<String> = logged(&daemon, "turn/start")
+                .iter()
+                .filter_map(|(params, _)| params["threadId"].as_str().map(str::to_owned))
+                .collect();
+            starts == 2 && threads.len() == 2
+        }),
+        "{:?}",
+        daemon.journal()
+    );
+    let turns = logged(&daemon, "turn/start");
+    let parent_thread = turns[0].0["threadId"].as_str().unwrap().to_owned();
+    let child_thread = turns
+        .iter()
+        .filter_map(|(params, _)| params["threadId"].as_str())
+        .find(|thread| *thread != parent_thread)
+        .unwrap()
+        .to_owned();
+    // The parent's thread alone got its sections; the child's got nothing.
+    let injected = injections(&daemon);
+    assert_eq!(injected.len(), 1, "{injected:?}");
+    assert_eq!(injected[0].0, parent_thread);
+    assert!(
+        injected.iter().all(|(thread, _)| *thread != child_thread),
+        "{injected:?}"
     );
 }

@@ -2,7 +2,9 @@
 //! daemon's log as one line once the agent answers the first prompt, or once
 //! the start fails or stops (`docs/harness-providers.md`, "Session start").
 //! A prompt sent to a session that already runs logs the time to its first
-//! agent event alone.
+//! agent event alone. Each line says whether the session started its host
+//! (`host started`: its runtime check, spawn, and `initialize` are among the
+//! phases) or opened in one that ran (`host reused`: they are not).
 
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +32,9 @@ pub enum Phase {
     /// A `session/resume` the agent refused, before a new session replaces
     /// it (`Open` then times the `session/new`).
     Refused,
+    /// The frozen sections of the system prompt injected into a new Codex
+    /// thread (`thread/inject_items`), which builds its context then.
+    Inject,
     /// The session mode, the model, and the reasoning level set.
     Settings,
     /// The first prompt sent, until the first agent event.
@@ -48,6 +53,7 @@ impl Phase {
             Self::Open if resumed => "session/resume",
             Self::Open => "session/new",
             Self::Refused => "refused session/resume",
+            Self::Inject => "thread/inject_items",
             Self::Settings => "settings",
             Self::FirstEvent => "prompt to first event",
         }
@@ -67,6 +73,9 @@ struct State {
     finished: bool,
     /// When a prompt to the running session was sent, until its first event.
     prompt: Option<Instant>,
+    /// Whether the session started its host (`Some(true)`) or opened in one
+    /// that ran (`Some(false)`); `None` until the host is known.
+    host_started: Option<bool>,
 }
 
 impl State {
@@ -100,6 +109,15 @@ impl State {
         )
     }
 
+    /// What the line says of the host, after the total.
+    fn host(&self) -> &'static str {
+        match self.host_started {
+            Some(true) => ", host started",
+            Some(false) => ", host reused",
+            None => "",
+        }
+    }
+
     /// Writes the line of a start that did not reach its first event.
     fn end(&mut self, how: &str) {
         if self.finished {
@@ -111,10 +129,11 @@ impl State {
         let phase = self.phase.label(self.resumed);
         let before = self.phases();
         eprintln!(
-            "{} {how} in {phase} after {} ms ({} ms in all): {}",
+            "{} {how} in {phase} after {} ms ({} ms in all){}: {}",
             self.head(),
             spent.as_millis(),
             (now - self.started).as_millis(),
+            self.host(),
             if before.is_empty() { "-" } else { &before }
         );
     }
@@ -144,11 +163,23 @@ impl StartClock {
             done: Vec::new(),
             finished: false,
             prompt: None,
+            host_started: None,
         })))
     }
 
     fn with<T>(&self, act: impl FnOnce(&mut State) -> T) -> T {
         act(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The session starts the host it opens in.
+    pub fn host_started(&self) {
+        self.with(|state| state.host_started = Some(true));
+    }
+
+    /// The session opens in a host that runs, or that another session
+    /// starts.
+    pub fn host_reused(&self) {
+        self.with(|state| state.host_started = Some(false));
     }
 
     /// Ends the current phase and starts `phase`.
@@ -188,9 +219,10 @@ impl StartClock {
                 state.close_phase(now);
                 state.finished = true;
                 eprintln!(
-                    "{} in {} ms: {}",
+                    "{} in {} ms{}: {}",
                     state.head(),
                     (now - state.started).as_millis(),
+                    state.host(),
                     state.phases()
                 );
             } else if let Some(sent) = state.prompt.take() {
@@ -216,9 +248,10 @@ impl StartClock {
             state.close_phase(now);
             state.finished = true;
             eprintln!(
-                "{} ready ahead in {} ms: {}",
+                "{} ready ahead in {} ms{}: {}",
                 state.head(),
                 (now - state.started).as_millis(),
+                state.host(),
                 state.phases()
             );
         });
@@ -277,6 +310,16 @@ mod tests {
         clock.fail();
         clock.enter(Phase::Runtime);
         assert_eq!(clock.with(|state| state.phases()), phases);
+    }
+
+    #[test]
+    fn the_line_names_the_host_once_it_is_known() {
+        let clock = StartClock::begin("codex", 7, false);
+        assert_eq!(clock.with(|state| state.host()), "");
+        clock.host_reused();
+        assert_eq!(clock.with(|state| state.host()), ", host reused");
+        clock.host_started();
+        assert_eq!(clock.with(|state| state.host()), ", host started");
     }
 
     #[test]

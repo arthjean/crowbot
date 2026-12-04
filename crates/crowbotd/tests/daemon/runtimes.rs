@@ -827,7 +827,12 @@ async fn the_codex_runtime_is_codex_alone_started_with_app_server_and_an_old_ada
     let conversation = bot.current_conversation_id;
     client.open(conversation).await;
     let started = client.ask(conversation, "started").await;
-    assert!(started.starts_with("args=[app-server]"), "{started}");
+    assert!(
+        started.starts_with(
+            "args=[app-server --disable apps --disable plugins --disable remote_plugin]"
+        ),
+        "{started}"
+    );
     let installed = runtimes.join("0.166.0-test");
     assert!(
         started.contains(&format!(

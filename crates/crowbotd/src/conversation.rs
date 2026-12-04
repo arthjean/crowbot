@@ -26,7 +26,7 @@ use crate::guard::{
 };
 use crate::handoff::{self, HANDOFF_CHARACTERS};
 use crate::mcp::{DirectTools, SessionEndpoint, SessionTools, ToolSignal};
-use crate::prompt::{Audience, Sections};
+use crate::prompt::{Audience, Sections, SessionPrompt};
 use crate::provider::start_clock::{Phase, StartClock};
 use crate::provider::{
     self,
@@ -472,7 +472,7 @@ struct Plan {
     bot: Bot,
     resumed: Option<ProviderSession>,
     moved_from: Option<String>,
-    system_prompt: String,
+    system_prompt: SessionPrompt,
     sections: BTreeMap<String, String>,
     audience: Audience,
     note: Option<String>,

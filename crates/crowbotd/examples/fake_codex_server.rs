@@ -16,7 +16,15 @@
 //! `thread/resume`: `refuse` answers "no rollout found", `crash` exits. When
 //! the home holds the file `echo-policy`, `thread/start` and `thread/resume`
 //! answer with the approval policy it holds instead of the one asked for.
-//! `FAKE_AGENT_NO_MODELS` makes `model/list` list nothing.
+//! `FAKE_AGENT_NO_MODELS` makes `model/list` list nothing. When the home
+//! holds the file `unknown-features`, a `--disable` of a name it lists ends
+//! the server at once with status 1 and `Error: Unknown feature flag:
+//! <name>` on its standard error, as Codex 0.166.0 does.
+//! `thread/inject_items` appends the text of each item to the thread's
+//! history, which `config` and `injected` say; when the home holds the file
+//! `refuse-inject`, it answers with an error whose message is that file's
+//! text, and when it holds `inject-delay-ms`, it answers after that many
+//! milliseconds.
 //!
 //! When `FAKE_AGENT_JOURNAL` names a file, every message the server reads is
 //! a line of it: `<method> <params as JSON> <pid>` for a request or a
@@ -61,6 +69,7 @@
 //! - `hang`: a command item that never ends, until an interrupt.
 //! - `settings`, `config`, `session`, `started`: say what the thread runs
 //!   with, what it was given, its id, and how the process started.
+//! - `injected`: says the texts injected into the thread, joined by `|`.
 //! - `crash`: the process exits.
 //! - A review's prompt says `reviewed`; any other text is said back.
 
@@ -126,6 +135,8 @@ struct Thread {
     config: Value,
     tools: Vec<String>,
     resumed: bool,
+    /// The texts of the items `thread/inject_items` added, in order.
+    injected: Vec<String>,
 }
 
 impl Thread {
@@ -137,6 +148,7 @@ impl Thread {
             "cwd": self.cwd,
             "instructions": self.instructions,
             "tools": self.tools,
+            "injected": self.injected,
         })
     }
 
@@ -153,6 +165,12 @@ impl Thread {
                 .into_iter()
                 .flatten()
                 .filter_map(|tool| tool.as_str().map(str::to_owned))
+                .collect(),
+            injected: value["injected"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|text| text.as_str().map(str::to_owned))
                 .collect(),
             ..Self::default()
         }
@@ -408,6 +426,43 @@ impl Server {
                 Self::settle(&mut thread, params);
                 self.respond(id, thread.answer());
                 lock(&self.threads).insert(thread.id.clone(), thread);
+            }
+            "thread/inject_items" => {
+                let wanted = params["threadId"].as_str().unwrap_or_default().to_owned();
+                if let Some(refusal) = home_file("refuse-inject") {
+                    return self.error(id, -32600, &refusal);
+                }
+                let texts: Vec<String> = params["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|item| {
+                        item["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|part| part["text"].as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                {
+                    let mut threads = lock(&self.threads);
+                    let Some(thread) = threads.get_mut(&wanted) else {
+                        drop(threads);
+                        return self.error(id, -32600, &format!("thread not found: {wanted}"));
+                    };
+                    thread.injected.extend(texts);
+                    thread.store();
+                }
+                let delay = home_file("inject-delay-ms")
+                    .and_then(|text| text.parse().ok())
+                    .unwrap_or(0);
+                let server = self.clone();
+                let id = id.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(delay));
+                    server.respond(&id, json!({}));
+                });
             }
             "thread/unsubscribe" => {
                 let thread = params["threadId"].as_str().unwrap_or_default();
@@ -1043,13 +1098,15 @@ impl Turn {
                 self.thread.sandbox["type"].as_str().unwrap_or_default(),
             )),
             "config" => Some(format!(
-                "system=[{}] preface=[{}] model={} cwd={} skills={}",
+                "system=[{}] preface=[{}] model={} cwd={} skills={} injected=[{}]",
                 self.thread.instructions.as_deref().unwrap_or_default(),
                 self.texts[..self.texts.len().saturating_sub(1)].join("|"),
                 self.thread.model.as_deref().unwrap_or(MODELS[0]),
                 self.thread.cwd,
                 self.thread.config["skills"]["config"],
+                self.thread.injected.join("|"),
             )),
+            "injected" => Some(format!("injected=[{}]", self.thread.injected.join("|"))),
             "session" => Some(format!(
                 "session={} resumed={}",
                 self.thread.id, self.thread.resumed
@@ -1095,6 +1152,13 @@ fn main() {
     if arguments.iter().any(|argument| argument == "--help") {
         println!("Run the app server");
         return;
+    }
+    let unknown = home_file("unknown-features").unwrap_or_default();
+    for pair in arguments.windows(2) {
+        if pair[0] == "--disable" && unknown.split_whitespace().any(|name| name == pair[1]) {
+            eprintln!("Error: Unknown feature flag: {}", pair[1]);
+            std::process::exit(1);
+        }
     }
     let server = Arc::new(Server::default());
     for line in std::io::stdin().lock().lines() {

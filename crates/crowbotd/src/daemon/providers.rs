@@ -402,6 +402,7 @@ impl Daemon {
             let key = host::generation(id, &profile, &launch, setting.signed_in);
             let waited = match self.hosts.acquire(id, key) {
                 Acquired::Running(waiting) => {
+                    clock.host_reused();
                     // The files the host read at its start are written again,
                     // the same since its generation is the same, and what was
                     // planted in its home since is removed before the session
@@ -414,6 +415,7 @@ impl Daemon {
                     lease
                 }
                 Acquired::Start(starter) => {
+                    clock.host_started();
                     if user_codex && !app_server::answers_app_server(&launch.program).await {
                         return Err(SessionFailure::plain(format!(
                             "The {} executable {} does not answer `app-server`: set the path of the `codex` program of OpenAI's Codex CLI.",

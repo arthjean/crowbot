@@ -824,13 +824,23 @@ fn turn_failure(turn: &Value) -> SessionFailure {
     }
 }
 
+/// A developer message of the Responses API, as `thread/inject_items`
+/// takes it.
+fn developer_item(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{ "type": "input_text", "text": text }],
+    })
+}
+
 /// What a `thread/start` carries.
 struct Opener<'a> {
     live: &'a Arc<Live>,
     route: &'a Arc<Route>,
     events: &'a UnboundedSender<AgentEvent>,
     cwd: String,
-    system_prompt: String,
+    instructions: String,
     config: Value,
     dynamic: Option<Arc<ToolSession>>,
 }
@@ -844,12 +854,9 @@ impl Opener<'_> {
             params.insert("model".to_owned(), json!(model));
         }
         params.insert("cwd".to_owned(), json!(self.cwd));
-        if !self.system_prompt.is_empty() {
+        if !self.instructions.trim().is_empty() {
             // Codex keeps its own base instructions and adds these (A6).
-            params.insert(
-                "developerInstructions".to_owned(),
-                json!(self.system_prompt),
-            );
+            params.insert("developerInstructions".to_owned(), json!(self.instructions));
         }
         params.insert("config".to_owned(), self.config.clone());
         asks_first(&mut params);
@@ -975,7 +982,7 @@ pub async fn run_thread(
         route: &route,
         events: &events,
         cwd: cwd_text.clone(),
-        system_prompt,
+        instructions: system_prompt.instructions,
         config: thread_config.clone(),
         dynamic: dynamic.clone(),
     };
@@ -983,6 +990,7 @@ pub async fn run_thread(
     // The handoff a thread that replaces a refused one reads with its first
     // prompt, in place of the handoff of a provider change, which it holds.
     let mut lost_handoff = None;
+    let mut opened_new = resume.is_none();
     let (open, answer) = match resume {
         None => opener.start_new(model.clone()).await?,
         Some((thread, handoff)) => {
@@ -1020,6 +1028,7 @@ pub async fn run_thread(
                     );
                     clock.replaced();
                     lost_handoff = handoff();
+                    opened_new = true;
                     opener.start_new(model.clone()).await?
                 }
             }
@@ -1030,6 +1039,32 @@ pub async fn run_thread(
         return Err(left_error(name, &values, true));
     }
     let thread_id = open.id.clone();
+    if opened_new && !system_prompt.sections.trim().is_empty() {
+        // The sections frozen for the session reach a new thread before its
+        // first message, as one developer item: Codex builds the thread's
+        // context with it now, which its first turn would otherwise do
+        // after the message (`docs/harness-providers.md`, "Codex: the
+        // thread's context before the first message"). A resumed thread
+        // holds them already.
+        clock.enter(Phase::Inject);
+        if let Err(error) = live
+            .rpc
+            .request(
+                "thread/inject_items",
+                json!({ "threadId": thread_id, "items": [developer_item(&system_prompt.sections)] }),
+            )
+            .await
+        {
+            if error.ended {
+                return Err(super::agent_ended(name));
+            }
+            // `open` unsubscribes the thread as the error leaves.
+            return Err(SessionFailure::plain(format!(
+                "{name} refused the start of the thread's context: {}",
+                super::short(error.message)
+            )));
+        }
+    }
 
     clock.enter(Phase::Settings);
     events

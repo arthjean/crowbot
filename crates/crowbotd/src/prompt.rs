@@ -58,6 +58,34 @@ pub struct Snapshot {
     texts: Vec<String>,
 }
 
+/// A session's system prompt in its two parts: the bot's instructions, and
+/// the sections frozen when the session opened. An agent that takes one
+/// system prompt reads them whole; Codex reads the instructions as the
+/// thread's `developerInstructions` and the sections as an item injected
+/// before the first message (`provider/codex/app_server/thread.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionPrompt {
+    pub instructions: String,
+    /// The sections in the order of their rank, empty when none has text.
+    pub sections: String,
+}
+
+impl SessionPrompt {
+    /// The instructions first, then the sections.
+    pub fn whole(&self) -> String {
+        joined([self.instructions.as_str(), self.sections.as_str()])
+    }
+}
+
+/// The parts that hold text, a blank line between two.
+fn joined<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    parts
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// The registered sections, in the order of their rank.
 #[derive(Default)]
 pub struct Sections {
@@ -110,12 +138,11 @@ impl Sections {
     }
 
     /// The system prompt: the instructions first, then each section.
-    pub fn system_prompt(instructions: &str, snapshot: &Snapshot) -> String {
-        std::iter::once(instructions)
-            .chain(snapshot.texts.iter().map(String::as_str))
-            .filter(|part| !part.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n")
+    pub fn system_prompt(instructions: &str, snapshot: &Snapshot) -> SessionPrompt {
+        SessionPrompt {
+            instructions: instructions.to_owned(),
+            sections: joined(snapshot.texts.iter().map(String::as_str)),
+        }
     }
 
     /// The note of what changed since the versions `seen`, and the versions
@@ -222,14 +249,18 @@ mod tests {
         sections.register(late);
         sections.register(early);
         let snapshot = sections.snapshot(1, &CONVERSATION);
+        let prompt = Sections::system_prompt("Be brief.", &snapshot);
+        assert_eq!(prompt.whole(), "Be brief.\n\nCore memory\n\nSkills index");
+        assert_eq!(prompt.instructions, "Be brief.");
+        assert_eq!(prompt.sections, "Core memory\n\nSkills index");
         assert_eq!(
-            Sections::system_prompt("Be brief.", &snapshot),
-            "Be brief.\n\nCore memory\n\nSkills index"
-        );
-        assert_eq!(
-            Sections::system_prompt("", &snapshot),
+            Sections::system_prompt("", &snapshot).whole(),
             "Core memory\n\nSkills index"
         );
+        let bare = Sections::default().snapshot(1, &CONVERSATION);
+        let alone = Sections::system_prompt("Be brief.", &bare);
+        assert_eq!(alone.sections, "");
+        assert_eq!(alone.whole(), "Be brief.");
         assert_eq!(snapshot.versions["memory"], "v-Core memory");
     }
 

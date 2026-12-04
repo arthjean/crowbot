@@ -65,6 +65,26 @@ const REMOVED: [&str; 15] = [
     "vendor_imports",
 ];
 
+/// The features of a ChatGPT account that a host turns off with `--disable`:
+/// they start the `codex_apps` and `plugin-runtime` servers, which hand a
+/// bot its owner's ChatGPT connectors, and sync plugins whose skills reach
+/// every thread of the host (`docs/harness-providers.md`, A1 and A5). A bot
+/// must not inherit what its owner allowed for personal use (Open Question 1
+/// of the provider hosts PRD, off until the product owner decides
+/// otherwise). Codex refuses a name it does not know, so a pin bump that
+/// renames one fails the host's start with Codex's error.
+pub const DISABLED_FEATURES: [&str; 3] = ["apps", "plugins", "remote_plugin"];
+
+/// The arguments of a host: `app-server` with each feature of
+/// `DISABLED_FEATURES` turned off.
+fn host_args() -> Vec<String> {
+    let mut args = vec!["app-server".to_owned()];
+    for feature in DISABLED_FEATURES {
+        args.extend(["--disable".to_owned(), feature.to_owned()]);
+    }
+    args
+}
+
 /// The provider of a ChatGPT plan: its agent is Codex, spoken to natively as
 /// `codex app-server` (`app_server.rs`). Codex runs with a home of its own,
 /// which the daemon owns: the allowed commands, the hooks, the instructions,
@@ -77,7 +97,7 @@ const REMOVED: [&str; 15] = [
 pub fn profile(home: &Path, skill_files: &[PathBuf]) -> AgentProfile {
     AgentProfile {
         name: "ChatGPT",
-        args: vec!["app-server".to_owned()],
+        args: host_args(),
         env: BTreeMap::from([("CODEX_HOME".to_owned(), home.to_string_lossy().into_owned())]),
         folders: vec![home.to_owned()],
         files: vec![(home.join("config.toml"), config(skill_files))],
@@ -222,7 +242,18 @@ mod tests {
         let home = Path::new("/data/providers/codex/home");
         let native = profile(home, &[]);
         let adapter = acp_profile(home, &[]);
-        assert_eq!(native.args, ["app-server"]);
+        assert_eq!(
+            native.args,
+            [
+                "app-server",
+                "--disable",
+                "apps",
+                "--disable",
+                "plugins",
+                "--disable",
+                "remote_plugin"
+            ]
+        );
         assert_eq!(native.env.len(), 1);
         assert_eq!(native.env.get("CODEX_HOME"), adapter.env.get("CODEX_HOME"));
         assert_eq!(native.files, adapter.files);

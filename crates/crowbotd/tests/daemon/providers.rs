@@ -425,7 +425,12 @@ async fn the_users_own_settings_for_a_provider_do_not_reach_a_bot() {
         Path::new(field(&started, "CODEX_HOME").trim_end_matches(']')),
         codex_home
     );
-    assert!(started.starts_with("args=[app-server]"), "{started}");
+    assert!(
+        started.starts_with(
+            "args=[app-server --disable apps --disable plugins --disable remote_plugin]"
+        ),
+        "{started}"
+    );
     // Codex asks first through its thread's approval policy, its reviewer,
     // and its read-only sandbox.
     let settings = client.ask(conversation, "settings").await;

@@ -308,7 +308,7 @@ async fn model_and_effort(codex: &mut AppServer) -> (String, String) {
 
 /// The rows of Codex's own log (`<home>/logs_2.sqlite`) written since
 /// `since` whose text holds every one of `needles`, in order, with their time.
-fn log_rows(home: &Path, since: i128, needles: &[&str]) -> Vec<(i128, String)> {
+pub(crate) fn log_rows(home: &Path, since: i128, needles: &[&str]) -> Vec<(i128, String)> {
     let Ok(log) = Connection::open_with_flags(
         home.join("logs_2.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1399,4 +1399,264 @@ async fn codex_contract_with_prompts() {
     println!("waits: later turns: {}", summary(&later_waits));
     on.stop().await;
     off.stop().await;
+}
+
+/// The arguments with which the daemon starts a host (`DISABLED_FEATURES`
+/// in `src/provider/codex.rs`, which `codex_native.rs` checks in the
+/// journal of the fake server): each account feature turned off.
+fn host_disable_args() -> Vec<&'static str> {
+    ACCOUNT_FEATURES
+        .iter()
+        .flat_map(|feature| ["--disable", feature])
+        .collect()
+}
+
+/// US-016 of the provider hosts PRD: a Codex started as a host starts no
+/// `codex_apps` or `plugin-runtime` server when a thread starts, and a
+/// feature name the pinned Codex does not know fails its start with Codex's
+/// own error. No turn runs: only the thread's startup prewarm reaches the
+/// provider, as in `codex_contract_without_a_prompt`.
+#[tokio::test]
+#[ignore = "starts the user's pinned Codex with the daemon's Codex home; sends no prompt"]
+async fn codex_host_features_off() {
+    let Some(data) = data_folder() else {
+        return;
+    };
+    let program = codex_program(&data);
+    let home = data.join("providers").join("codex").join("home");
+    let scratch = Scratch::new("codex-features");
+    let disable = host_disable_args();
+    let mut host = AppServer::start("host", &program, &home, &disable, &scratch);
+    host.initialize().await;
+    let since = wall_nanos();
+    let (folder, _) = bot_folder(&scratch);
+    let answer = start_thread(&mut host, json!({ "cwd": folder }))
+        .await
+        .unwrap_or_else(|error| panic!("thread/start refused: {error}"));
+    let thread = thread_id(&answer);
+    // The thread's servers start while it opens; its log rows come in the
+    // background, so the probe waits for the thread's rows and some more.
+    assert!(
+        !awaited_rows(&home, since, &[&thread]).await.is_empty(),
+        "Codex logged nothing of thread {thread}"
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let apps = log_rows(&home, since, &["server_name=codex_apps"]);
+    let plugins = log_rows(&home, since, &["name: \"plugin-runtime\""]);
+    let servers: std::collections::BTreeSet<String> =
+        log_rows(&home, since, &["start_server_task{server_name="])
+            .iter()
+            .filter_map(|(_, body)| {
+                let at = body.find("start_server_task{server_name=")? + 30;
+                let rest = &body[at..];
+                Some(rest[..rest.find('}')?].to_owned())
+            })
+            .collect();
+    println!(
+        "US-016: a host started with {disable:?} opened thread {thread}; its log names the servers {servers:?}, {} rows of codex_apps, {} of plugin-runtime",
+        apps.len(),
+        plugins.len()
+    );
+    host.stop().await;
+    assert!(apps.is_empty(), "codex_apps started: {apps:?}");
+    assert!(plugins.is_empty(), "plugin-runtime started: {plugins:?}");
+
+    // A name Codex does not know: the start fails, with Codex's error.
+    let mut refused = AppServer::start(
+        "unknown-feature",
+        &program,
+        &home,
+        &["--disable", "crowbot_no_such_feature"],
+        &scratch,
+    );
+    let status = tokio::time::timeout(PATIENCE, refused.child.wait())
+        .await
+        .expect("Codex kept running with an unknown feature")
+        .unwrap();
+    let said = std::fs::read_to_string(scratch.join("unknown-feature.stderr")).unwrap();
+    println!(
+        "US-016: --disable crowbot_no_such_feature ended Codex with {status}: {}",
+        said.trim()
+    );
+    assert!(!status.success());
+    assert!(
+        said.contains("Unknown feature flag: crowbot_no_such_feature"),
+        "{said}"
+    );
+}
+
+/// The `world_state.build` rows of `thread` written since `from`, each with
+/// the time from it to the thread's next row, in milliseconds.
+fn world_states(home: &Path, from: i128, thread: &str) -> Vec<i128> {
+    let rows = log_rows(home, from, &[thread]);
+    rows.iter()
+        .enumerate()
+        .filter(|(_, (_, body))| body.contains("world_state.build: building"))
+        .filter_map(|(index, (at, _))| {
+            rows[index + 1..]
+                .iter()
+                .find(|(next, _)| next > at)
+                .map(|(next, _)| (next - at) / 1_000_000)
+        })
+        .collect()
+}
+
+/// A developer item of the kind the daemon would inject ahead of the first
+/// message: the frozen sections of the system prompt.
+fn injected_item() -> Value {
+    json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{ "type": "input_text", "text": "Crow Bot probe: the core memory and the skills index of the bot." }],
+    })
+}
+
+/// A10 of the provider hosts PRD, rerun at each pin bump: whether
+/// `thread/inject_items` sent before a thread's first turn moves the
+/// first `world_state.build` out of that turn (under 50 ms after it), with the daemon's Codex home
+/// (the user's sign-in), started with `--disable` as a host is. The model
+/// provider is `MockModel`, so no prompt reaches OpenAI. Five threads
+/// that only start, alternated with five that get one injected item first;
+/// each turn is sent 5 seconds after `thread/start`, past the startup
+/// prewarm. Then one thread kept on disk gets an item and no turn, and a
+/// second Codex process is asked to resume it.
+#[tokio::test]
+#[ignore = "starts the user's pinned Codex with the daemon's Codex home; its turns go to a local mock, no prompt reaches the provider"]
+async fn codex_inject_ahead_of_the_first_turn() {
+    let Some(data) = data_folder() else {
+        return;
+    };
+    let program = codex_program(&data);
+    let home = data.join("providers").join("codex").join("home");
+    let scratch = Scratch::new("codex-inject");
+    let mock = MockModel::start().await;
+    let provider = mock.provider_config();
+    let current = format!("model_provider=\"{MOCK_PROVIDER}\"");
+    let mut args: Vec<&str> = host_disable_args();
+    args.extend(["-c", provider.as_str(), "-c", current.as_str()]);
+    let mut host = AppServer::start("inject", &program, &home, &args, &scratch);
+    host.initialize().await;
+    account(&mut host).await;
+    let (model, effort) = model_and_effort(&mut host).await;
+    let (folder, _) = bot_folder(&scratch);
+    let thread_params = |ephemeral: bool| {
+        json!({
+            "cwd": folder,
+            "model": model,
+            "modelProvider": MOCK_PROVIDER,
+            "ephemeral": ephemeral,
+            "config": { "model_reasoning_effort": effort },
+            "developerInstructions": "Crow Bot's instruction: answer briefly.",
+        })
+    };
+    let mut plain_turns = Vec::new();
+    let mut injected_turns = Vec::new();
+    let mut injected_ahead = Vec::new();
+    let mut seen_by_model = 0;
+    for round in 0..5 {
+        for inject in [false, true] {
+            let thread = thread_id(
+                &start_thread(&mut host, thread_params(true))
+                    .await
+                    .unwrap_or_else(|error| panic!("thread/start refused: {error}")),
+            );
+            if inject {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let clock = Instant::now();
+                let answer = host
+                    .request(
+                        "thread/inject_items",
+                        json!({ "threadId": thread, "items": [injected_item()] }),
+                    )
+                    .await;
+                let took = i128::try_from(clock.elapsed().as_millis()).unwrap_or(i128::MAX);
+                if let Err(error) = &answer {
+                    panic!("thread/inject_items refused: {error}");
+                }
+                // Its log rows carry no thread id, so its answer times it.
+                println!("round {round}: inject_items answered in {took} ms");
+                injected_ahead.push(took);
+            }
+            tokio::time::sleep(Duration::from_secs(if inject { 3 } else { 5 })).await;
+            let before = mock.responses().len();
+            let clock = Instant::now();
+            let turn = run_turn(&mut host, &thread, SHORT_PROMPT, &effort, "").await;
+            let took = clock.elapsed().as_millis();
+            if !report(&format!("round {round}, injected {inject}"), &turn) {
+                continue;
+            }
+            awaited_rows(&home, turn.sent_at, &[&turn.id]).await;
+            let built = world_states(&home, turn.sent_at, &thread);
+            let first = built.first().copied();
+            println!(
+                "round {round}, injected {inject}: turn ended in {took} ms; its world_state.build {built:?} ms"
+            );
+            if inject {
+                let requests = mock.responses();
+                if requests[before..].iter().any(|request| {
+                    developer_messages(request)
+                        .iter()
+                        .any(|text| text.contains("Crow Bot probe: the core memory"))
+                }) {
+                    seen_by_model += 1;
+                }
+                injected_turns.extend(first);
+            } else {
+                plain_turns.extend(first);
+            }
+        }
+    }
+    println!(
+        "first world_state.build of the first turn: plain {:?} ms of {plain_turns:?}; after an inject {:?} ms of {injected_turns:?}; inject_items answered in {:?} ms of {injected_ahead:?}; the injected item reached the model in {seen_by_model} of 5 turns",
+        median(plain_turns.clone()),
+        median(injected_turns.clone()),
+        median(injected_ahead.clone())
+    );
+
+    // A thread kept on disk with an injected item and no turn: can another
+    // process resume it? The daemon stores a session only once a message
+    // went to it, because Codex refused to resume a thread with no turn.
+    let kept = thread_id(
+        &start_thread(&mut host, thread_params(false))
+            .await
+            .unwrap_or_else(|error| panic!("thread/start refused: {error}")),
+    );
+    host.request(
+        "thread/inject_items",
+        json!({ "threadId": kept, "items": [injected_item()] }),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("thread/inject_items refused: {error}"));
+    host.stop().await;
+    let mut other = AppServer::start("resume", &program, &home, &args, &scratch);
+    other.initialize().await;
+    let resumed = other
+        .request(
+            "thread/resume",
+            with_asks_first(json!({ "threadId": kept, "modelProvider": MOCK_PROVIDER })),
+        )
+        .await;
+    match &resumed {
+        Ok(answer) => println!(
+            "thread/resume of {kept}, injected and never turned, in another process: resumed, {} turns",
+            answer["thread"]["turns"].as_array().map_or(0, Vec::len)
+        ),
+        Err(error) => println!(
+            "thread/resume of {kept}, injected and never turned, in another process: refused: {error}"
+        ),
+    }
+    other.stop().await;
+    assert!(!plain_turns.is_empty() && !injected_turns.is_empty());
+    // A10: an item injected before the first turn builds the thread's
+    // context then, and reaches the model's request.
+    assert!(
+        injected_turns.iter().all(|took| *took < 50),
+        "a first world_state.build after an inject took {injected_turns:?} ms"
+    );
+    assert_eq!(
+        seen_by_model,
+        injected_turns.len(),
+        "the injected item reached the model in {seen_by_model} of {} turns",
+        injected_turns.len()
+    );
 }

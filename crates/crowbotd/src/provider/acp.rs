@@ -582,10 +582,10 @@ pub struct SessionConfig {
     /// when the agent refuses it.
     pub resume: Option<(String, LostSessionHandoff)>,
     /// The bot's instructions and the sections the daemon adds to them
-    /// (`prompt.rs`). They reach the agent as the system prompt of the
-    /// session, or at the start of its first prompt when the agent takes no
-    /// system prompt.
-    pub system_prompt: String,
+    /// (`prompt.rs`). Over ACP they reach the agent whole, as the system
+    /// prompt of the session, or at the start of its first prompt when the
+    /// agent takes no system prompt; Codex takes the two apart.
+    pub system_prompt: crate::prompt::SessionPrompt,
     /// The daemon's MCP server for this session: the bridge to its endpoint.
     pub mcp: Option<ServerCommand>,
     /// The daemon's tools, to name the effect of a call to one of them.
@@ -1096,7 +1096,7 @@ pub async fn run_session(
     let SessionConfig {
         cwd,
         resume,
-        system_prompt: instructions,
+        system_prompt,
         mcp,
         tools,
         model,
@@ -1104,6 +1104,7 @@ pub async fn run_session(
         clock,
         dynamic: _,
     } = config;
+    let instructions = system_prompt.whole();
     let host::HostAgent::Acp(live) = lease.agent.clone() else {
         return Err(SessionFailure::plain(
             "The host of this provider does not speak the Agent Client Protocol.",
