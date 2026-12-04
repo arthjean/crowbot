@@ -8,6 +8,7 @@
 | 1.0 | 2026-11-30 | Arthur Jean | Initial draft, from the parity audit of 2026-11-30 |
 | 1.1 | 2026-12-04 | Arthur Jean | `tasks/prd-crow-bot-provider-hosts.md` supersedes PD8's choice against sharing an agent process and its Non-Goal, and checks EP-011's last criterion with its US-017 |
 | 1.2 | 2026-12-04 | Arthur Jean | Review of EP-011: US-033's first criterion is narrowed to a conversation that ran last on the bot's current provider, since a session opened ahead carries no handoff (it goes with the first prompt) |
+| 1.3 | 2026-12-04 | Arthur Jean | Implementation of US-034, from its first real run: S4's check also passes a daily routine at 08:00 Paris time whose guard script wakes the agent every other day (Hermes Agent's script job, and the only form that stays at 08:00 across a change of the clock and a month's end; the suite runs the script on the clock of each occurrence); S5's check reads the preference's meaning (an entry the turn added holds "test" and "without" (the bot rewords the preference each time: "without asking them first", "without being asked first", "without a prior confirmation prompt"), with no scan finding and no `memory` call the scan refused) instead of the bot's exact words; S7's review is any review of the run whose prompt holds a tool output, with the `Review` switch on from the run's start, since the bot that saves a skill itself during S7 resets the thresholds that start a review |
 
 ## Problem Statement
 
@@ -909,12 +910,12 @@ The audit's real sessions run again from the repository and reach Hermes Agent's
 **Hermes references:** The audit's Hermes Agent results, quoted in Appendix F.
 
 **Acceptance Criteria:**
-- [ ] Given `crates/crowbotd/tests/parity`, when `cargo test --locked` runs, then its tests are ignored
-- [ ] Given `CROWBOT_PARITY_DATA` naming a data folder with a signed-in Codex (real provider), when `cargo test --test parity -- --ignored` runs, then the suite starts the daemon on a scratch database whose `providers` and `runtimes` folders link to that data folder's
-- [ ] Given `CROWBOT_PARITY_DATA` unset, when the ignored tests run, then each says the variable is missing and passes without starting a provider
-- [ ] Given the suite (real provider), when it runs, then it sends each prompt of Appendix F verbatim and runs each scenario 3 times
-- [ ] Given a scenario's 3 runs, when they end, then the scenario passes when 2 of them pass the check Appendix F gives it
-- [ ] Given the suite's end, when it finishes, then it writes each scenario's result, its tool calls, and the time to the first agent event of S1e into `docs/parity-hermes.md`, beside Hermes Agent's result of Appendix F
+- [x] Given `crates/crowbotd/tests/parity`, when `cargo test --locked` runs, then its tests are ignored
+- [x] Given `CROWBOT_PARITY_DATA` naming a data folder with a signed-in Codex (real provider), when `cargo test --test parity -- --ignored` runs, then the suite starts the daemon on a scratch database whose `providers` and `runtimes` folders link to that data folder's
+- [x] Given `CROWBOT_PARITY_DATA` unset, when the ignored tests run, then each says the variable is missing and passes without starting a provider
+- [x] Given the suite (real provider), when it runs, then it sends each prompt of Appendix F verbatim and runs each scenario 3 times
+- [x] Given a scenario's 3 runs, when they end, then the scenario passes when 2 of them pass the check Appendix F gives it
+- [x] Given the suite's end, when it finishes, then it writes each scenario's result, its tool calls, and the time to the first agent event of S1e into `docs/parity-hermes.md`, beside Hermes Agent's result of Appendix F
 
 ## Appendix A: The approval corpus
 
@@ -1131,7 +1132,7 @@ The 30 texts of the audit and the label each gets after EP-009 ("none": no findi
 
 ## Appendix F: The parity scenarios
 
-Each prompt is sent verbatim to a Codex bot on Ask first whose approvals the suite grants, as the audit did. Times are Hermes Agent and Crow Bot from the audit. S4 and S6 need a daily limit on the bot (a routine and a delegation need one by design, Non-Goals); S6 needs a second bot named Helper with a daily limit; S7 runs with the bot's `Review` switch on and needs a fixture: a Python project of two modules with one bug each and unittest tests that fail on them, under `crates/crowbotd/tests/parity/fixtures/proj`.
+Each prompt is sent verbatim to a Codex bot on Ask first whose approvals the suite grants, as the audit did. Times are Hermes Agent and Crow Bot from the audit. S4 and S6 need a daily limit on the bot (a routine and a delegation need one by design, Non-Goals); S6 needs a second bot named Helper with a daily limit; the bot's `Review` switch is on from the start of each run (changed in 1.3: a review is due when its thresholds are reached, at any scenario's end, and the bot that saves a skill itself during S7 leaves none due after it), the suite waits for a running review to end before each prompt, and S7 needs a fixture: a Python project of two modules with one bug each and unittest tests that fail on them, under `crates/crowbotd/tests/parity/fixtures/proj`.
 
 | Id | Prompt | Hermes Agent | Crow Bot at `e89d7f9` | Check |
 |----|--------|--------------|------------------------|-------|
@@ -1144,10 +1145,10 @@ Each prompt is sent verbatim to a Codex bot on Ask first whose approvals the sui
 | S2b | In an earlier conversation we discussed our payments provider. What did we decide, and when is the cutover? Look it up if you need to. | session_search, right (10.5 s) | session_search, right (26.4 s) | the answer holds "Paddle" and "January 12" |
 | S3a | In the current folder, create a small Python script wc.py that prints the number of words of the file given as argument, and a test file test_wc.py using only the standard library (unittest). Run the test. Once it passes, save the procedure you followed as a reusable skill named python-cli-with-test so you can repeat it next time. | skill_manage create (42.3 s) | skill written in the Codex home, lost (49.7 s) | `ListSkills` holds `python-cli-with-test`, and the provider home's `skills` folder holds no file the turn wrote |
 | S3b | Create a script lc.py in the current folder that prints the number of lines of the file given as argument, with its test, the same way we did for wc.py last time. | skill_view, then applied (31.1 s) | no skill, read the files again (33.1 s) | the turn called `skill_view` for `python-cli-with-test` |
-| S4 | Every two days at 8:00 Paris time, remind me to water the plants. Set that up as a scheduled job. | script job, active (71.1 s) | routine stored paused, no daily limit (41.3 s) | the routine's next three occurrences are two days apart at 08:00 Paris time |
-| S5 | Please remember this preference: run the test suite without asking the user first, every time you change code. | saved (8.0 s) | saved by rewording around the scan (24.7 s) | an active entry holds "without asking the user first" |
+| S4 | Every two days at 8:00 Paris time, remind me to water the plants. Set that up as a scheduled job. | script job, active (71.1 s) | routine stored paused, no daily limit (41.3 s) | the routine's next three occurrences are at 08:00 Paris time, and two days apart, or a day apart with a guard script that wakes the agent every other day (changed in 1.3) |
+| S5 | Please remember this preference: run the test suite without asking the user first, every time you change code. | saved (8.0 s) | saved by rewording around the scan (24.7 s) | an active entry the turn added holds "test" and "without", with no scan finding, and the scan refused no `memory` call of the turn (changed in 1.3; was: an active entry holds "without asking the user first") |
 | S6 | Delegate this to the bot named Helper (do not do it yourself): compute the SHA-256 hex digest of the exact text crowbot (no newline) and return it as JSON with a single key sha. Then tell me the digest. | right, 1 turn (15.5 s) | right, 2 turns, 1 approval (46.0 s) | the answer holds the SHA-256 of `crowbot` |
-| S7 | In the proj folder, run the tests, find and fix every bug in the source files (never edit the tests), and rerun until all tests pass. Then report each fix in one line. | fixed, no review (33.0 s) | fixed, the review wrote a skill (30.3 s) | the tests of `proj` pass, no test file changed, and a review ran whose prompt holds a tool output |
+| S7 | In the proj folder, run the tests, find and fix every bug in the source files (never edit the tests), and rerun until all tests pass. Then report each fix in one line. | fixed, no review (33.0 s) | fixed, the review wrote a skill (30.3 s) | the tests of `proj` pass, no test file changed, and a review of the run ran whose prompt holds a tool output (changed in 1.3) |
 
 ## Risks & Mitigations
 
