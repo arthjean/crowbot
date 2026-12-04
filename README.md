@@ -17,6 +17,8 @@ cargo run --manifest-path crates/crowbot-desktop/Cargo.toml -- --daemon target/d
 
 The client is its own Cargo workspace, so its commands run from `crates/crowbot-desktop` or with `--manifest-path`.
 
+`scripts/dev.sh` (Linux) does both in one command on your own data, and `--release` uses a release build. It first stops a daemon of an older build, which stops its running turns, and closes the windows of an older client: through the systemd unit when the unit starts this build, by a signal otherwise. A daemon that already runs this build keeps running. Arguments after the options go to the client.
+
 On Linux the client opens its window on Wayland, or on X11 when `WAYLAND_DISPLAY` is empty. On Fedora:
 
 - To build: `sudo dnf install gcc fontconfig-devel libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel`.
