@@ -12,6 +12,8 @@
 | 1.4 | 2026-12-05 | Arthur Jean | EP-002 reviewed and certified DONE. Fixed: the pause text of a changed guard script said "since you approved it" (client) and "since a person approved it" (daemon), though a Full access bot's script may never have been approved by a person; both now say "since it was recorded"; `Daemon::delegation_started` no longer sends both bots' settings, which no delegation changes any more; doc comments that still said a person allowed every routine or delegation updated |
 | 1.5 | 2026-12-05 | Arthur Jean | EP-003 implemented. The refusal of TD6 lives in the store (`Store::change_memory_as_review`), checked in the transaction of the change, so a person's entry cannot change between the check and the write; an accepted proposal stored before keeps `change_memory`, so one that names a person's entry still applies when a person accepts it. `Store::propose_memory` is kept for the unit tests only (`#[cfg(test)]`), standing for a proposal stored before. Departure: the review's instruction (`review.rs`) said that a correction waits for the person; it now tells the review to correct or retire only a wrong entry and never a person's entry. No protocol type changed, so `PROTOCOL_VERSION` stays 22 |
 | 1.6 | 2026-12-05 | Arthur Jean | EP-003 reviewed and certified DONE, with no correction. Left as it is: `ReviewChanges.proposals` and `Command::RecordProposals` still carry the `MemoryChangeProposed` events of a review's conversation to the conversation it reviewed, which no review makes any more; a remnant with no effect |
+| 1.7 | 2026-12-05 | Arthur Jean | EP-004 implemented. US-010 confirmed A1 to A4 on Codex 0.166.0 (`codex_contract::codex_full_access_pair`, a scratch Codex home with no sign-in, `docs/harness-providers.md` "Codex under the Full access pair"). The level reaches the thread through `SessionConfig.level` (thread start and resume) and each `SessionCommand::Prompt` (its turn), read from the bot's record when the prompt leaves; every reported value is read against the level the thread last sent. Departures: under `untrusted` a command request lists `accept`, an amendment, and `cancel`, never `decline`, and `cancel` ends the whole turn, so the daemon now answers a refusal `decline` whatever the list holds (measured applied, the turn goes on), on both levels; the fake Codex server applies the values of a `turn/start` and reports them in `thread/settings/updated`, lists those decisions under `untrusted`, and gains `later <ms> <command>`; the person's check on a signed-in Codex passed on 2026-12-05, driven over the protocol on a scratch daemon that shared the signed-in data folder's providers and runtimes, since the client takes no typed input from agent-desktop |
+| 1.8 | 2026-12-05 | Arthur Jean | EP-004 reviewed and certified DONE, with no correction. `codex_full_access_pair` was run again on the pinned Codex 0.166.0 and confirmed A1 to A4. Left open: on Full access an interactive shell started with `exec_command` and fed with `write_stdin` runs text the floors never read, the class of the `python3 -c` risk this PRD accepts; not measured on 0.166.0 |
 
 ## Problem Statement
 
@@ -322,19 +324,19 @@ On Full access a Codex thread runs with no sandbox under `untrusted`, so every c
 **Dependencies:** None
 
 **Acceptance Criteria:**
-- [ ] An ignored test in `crates/crowbotd/tests/daemon/codex_contract.rs` starts the pinned Codex 0.166.0 against the mock model provider of that file and sends no prompt to a real provider
-- [ ] Given `thread/start` with sandbox `danger-full-access`, approval policy `untrusted`, and reviewer `user`, when Codex answers, then the test records the echoed values
-- [ ] Given the mock model returns a call of the shell tool the request lists running `ls`, when the turn runs, then the test records whether `item/commandExecution/requestApproval` arrived before the command ran
-- [ ] Given the mock model returns a patch, when the turn runs, then the test records whether `item/fileChange/requestApproval` arrived
-- [ ] Given the mock model returns a call of a daemon dynamic tool, when the turn runs, then the test records whether `item/tool/call` arrived with no approval request before it
-- [ ] Given an accepted command that writes a file outside the thread's folder, when it runs, then the test records whether the file exists
-- [ ] Given an accepted command that connects to a TCP listener of the test on 127.0.0.1, when it runs, then the test records whether the listener got the connection
-- [ ] Given a declined command that would create a file, when the turn goes on, then the test records whether the file exists
-- [ ] Given the same `ls` call under today's pair (`read-only`, `on-request`), when the turn runs, then the test records whether a request arrived, as the baseline
-- [ ] Given a thread started under today's pair, when a `turn/start` carries the Full access values of TD7 and the mock returns the `ls` call and then an outside write, then the test records whether each asked first, whether the write happened once accepted, and any `thread/settings/updated` Codex sent
-- [ ] Given a thread started under today's pair and unsubscribed, when `thread/resume` carries the Full access values, then the test records the echoed values
-- [ ] Given a thread started under the Full access values, when a `turn/start` carries today's Ask first values and the mock returns an outside write, then the test records whether the write asked first and whether it was blocked once accepted without escalation
-- [ ] `docs/harness-providers.md` gains a section with each result and the Codex version; when A1, A2, A3, or A4 does not hold, the section says which, US-011 is set `BLOCKED`, and TD7 is reopened in this PRD's Changelog
+- [x] An ignored test in `crates/crowbotd/tests/daemon/codex_contract.rs` starts the pinned Codex 0.166.0 against the mock model provider of that file and sends no prompt to a real provider
+- [x] Given `thread/start` with sandbox `danger-full-access`, approval policy `untrusted`, and reviewer `user`, when Codex answers, then the test records the echoed values
+- [x] Given the mock model returns a call of the shell tool the request lists running `ls`, when the turn runs, then the test records whether `item/commandExecution/requestApproval` arrived before the command ran
+- [x] Given the mock model returns a patch, when the turn runs, then the test records whether `item/fileChange/requestApproval` arrived (the pinned Codex lists no `apply_patch` tool for a model of a custom provider, so the mock sends the patch as `apply_patch <<'EOF'` through `exec_command`, which Codex intercepts as a patch)
+- [x] Given the mock model returns a call of a daemon dynamic tool, when the turn runs, then the test records whether `item/tool/call` arrived with no approval request before it
+- [x] Given an accepted command that writes a file outside the thread's folder, when it runs, then the test records whether the file exists
+- [x] Given an accepted command that connects to a TCP listener of the test on 127.0.0.1, when it runs, then the test records whether the listener got the connection
+- [x] Given a declined command that would create a file, when the turn goes on, then the test records whether the file exists
+- [x] Given the same `ls` call under today's pair (`read-only`, `on-request`), when the turn runs, then the test records whether a request arrived, as the baseline
+- [x] Given a thread started under today's pair, when a `turn/start` carries the Full access values of TD7 and the mock returns the `ls` call and then an outside write, then the test records whether each asked first, whether the write happened once accepted, and any `thread/settings/updated` Codex sent
+- [x] Given a thread started under today's pair and unsubscribed, when `thread/resume` carries the Full access values, then the test records the echoed values
+- [x] Given a thread started under the Full access values, when a `turn/start` carries today's Ask first values and the mock returns an outside write, then the test records whether the write asked first and whether it was blocked once accepted without escalation
+- [x] `docs/harness-providers.md` gains a section with each result and the Codex version; when A1, A2, A3, or A4 does not hold, the section says which, US-011 is set `BLOCKED`, and TD7 is reopened in this PRD's Changelog
 
 #### US-011: Codex threads follow the bot's level
 **Description:** As the owner of a ChatGPT bot on Full access, I want its commands to write, install, and reach the network once the daemon allows them so that it can do the whole task.
@@ -343,19 +345,19 @@ On Full access a Codex thread runs with no sandbox under `untrusted`, so every c
 **Dependencies:** Blocked by US-010
 
 **Acceptance Criteria:**
-- [ ] Given a Full access bot, when its Codex thread starts or resumes, then `thread/start` or `thread/resume` carries sandbox `danger-full-access`, approval policy `untrusted`, and reviewer `user`
-- [ ] Given a Full access bot, when a turn starts, then `turn/start` carries `sandboxPolicy` `{ "type": "dangerFullAccess" }`, approval policy `untrusted`, and reviewer `user`
-- [ ] Given an Ask first bot, when its thread starts or a turn starts, then the values are today's: `on-request`, `user`, read-only with no network
-- [ ] Given a bot moved from Ask first to Full access between two turns, when the next turn starts, then its `turn/start` carries the Full access values
-- [ ] Given a bot moved from Full access to Ask first during a turn, when Codex sends a command request, then it waits for a person
-- [ ] Given a thread whose `thread/start` answer echoes values other than the ones the daemon sent for the bot's level, when the daemon reads it, then the turn fails with TD7's mismatch text ending "No tool was run.", and no tool runs
-- [ ] Given a `thread/settings/updated` reporting values other than the ones the thread last sent, when it arrives during a turn, then the daemon stops the turn and closes the thread, as today
-- [ ] Given a bot moved from Ask first to Full access between two turns, when Codex reports the Full access values in a `thread/settings/updated` after the next `turn/start`, then the turn goes on
-- [ ] Given a Full access bot whose Codex agent requests `rm -rf ~`, when the request reaches the daemon, then it is declined as `Floor`
-- [ ] Given the fake Codex server of `examples/fake_codex_server.rs` started with `untrusted`, when its scripted turn runs a command, then it sends `item/commandExecution/requestApproval` before running it
-- [ ] Given a Full access bot on the fake Codex server, when its command request reaches the daemon, then it is allowed with `ApprovalReason::PermissionLevel` and no client answering
-- [ ] Checked by a person on a signed-in Codex: a Full access bot asked to write a file outside its folder and fetch a web page does both
-- [ ] AGENTS.md's Direction item on Codex is removed, the open decision "How Codex runs on Full access" is removed, and "The daemon answers every request" names both pairs
+- [x] Given a Full access bot, when its Codex thread starts or resumes, then `thread/start` or `thread/resume` carries sandbox `danger-full-access`, approval policy `untrusted`, and reviewer `user`
+- [x] Given a Full access bot, when a turn starts, then `turn/start` carries `sandboxPolicy` `{ "type": "dangerFullAccess" }`, approval policy `untrusted`, and reviewer `user`
+- [x] Given an Ask first bot, when its thread starts or a turn starts, then the values are today's: `on-request`, `user`, read-only with no network
+- [x] Given a bot moved from Ask first to Full access between two turns, when the next turn starts, then its `turn/start` carries the Full access values
+- [x] Given a bot moved from Full access to Ask first during a turn, when Codex sends a command request, then it waits for a person
+- [x] Given a thread whose `thread/start` answer echoes values other than the ones the daemon sent for the bot's level, when the daemon reads it, then the turn fails with TD7's mismatch text ending "No tool was run.", and no tool runs
+- [x] Given a `thread/settings/updated` reporting values other than the ones the thread last sent, when it arrives during a turn, then the daemon stops the turn and closes the thread, as today
+- [x] Given a bot moved from Ask first to Full access between two turns, when Codex reports the Full access values in a `thread/settings/updated` after the next `turn/start`, then the turn goes on
+- [x] Given a Full access bot whose Codex agent requests `rm -rf ~`, when the request reaches the daemon, then it is declined as `Floor`
+- [x] Given the fake Codex server of `examples/fake_codex_server.rs` started with `untrusted`, when its scripted turn runs a command, then it sends `item/commandExecution/requestApproval` before running it
+- [x] Given a Full access bot on the fake Codex server, when its command request reaches the daemon, then it is allowed with `ApprovalReason::PermissionLevel` and no client answering
+- [x] Checked by a person on a signed-in Codex: a Full access bot asked to write a file outside its folder and fetch a web page does both (2026-12-05, Codex 0.166.0: a bot created with no level ran `echo … >` a file outside its folder and `curl -sS https://example.com`, each allowed as `permission_level` with no request shown, the turn completed; the transcript checked by Arthur in the client)
+- [x] AGENTS.md's Direction item on Codex is removed, the open decision "How Codex runs on Full access" is removed, and "The daemon answers every request" names both pairs
 
 ---
 

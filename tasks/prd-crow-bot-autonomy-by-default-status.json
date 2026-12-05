@@ -33,10 +33,10 @@
     {
       "id": "EP-004",
       "title": "Codex reaches what the daemon allowed",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "stories_total": 2,
-      "stories_done": 0
+      "stories_done": 2
     },
     {
       "id": "EP-005",
@@ -159,25 +159,25 @@
       "id": "US-010",
       "title": "Measure the Full access pair on the pinned Codex",
       "epic": "EP-004",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
     },
     {
       "id": "US-011",
       "title": "Codex threads follow the bot's level",
       "epic": "EP-004",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [
         "US-010"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
     },
     {
       "id": "US-012",
