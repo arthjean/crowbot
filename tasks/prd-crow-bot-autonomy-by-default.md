@@ -14,6 +14,8 @@
 | 1.6 | 2026-12-05 | Arthur Jean | EP-003 reviewed and certified DONE, with no correction. Left as it is: `ReviewChanges.proposals` and `Command::RecordProposals` still carry the `MemoryChangeProposed` events of a review's conversation to the conversation it reviewed, which no review makes any more; a remnant with no effect |
 | 1.7 | 2026-12-05 | Arthur Jean | EP-004 implemented. US-010 confirmed A1 to A4 on Codex 0.166.0 (`codex_contract::codex_full_access_pair`, a scratch Codex home with no sign-in, `docs/harness-providers.md` "Codex under the Full access pair"). The level reaches the thread through `SessionConfig.level` (thread start and resume) and each `SessionCommand::Prompt` (its turn), read from the bot's record when the prompt leaves; every reported value is read against the level the thread last sent. Departures: under `untrusted` a command request lists `accept`, an amendment, and `cancel`, never `decline`, and `cancel` ends the whole turn, so the daemon now answers a refusal `decline` whatever the list holds (measured applied, the turn goes on), on both levels; the fake Codex server applies the values of a `turn/start` and reports them in `thread/settings/updated`, lists those decisions under `untrusted`, and gains `later <ms> <command>`; the person's check on a signed-in Codex passed on 2026-12-05, driven over the protocol on a scratch daemon that shared the signed-in data folder's providers and runtimes, since the client takes no typed input from agent-desktop |
 | 1.8 | 2026-12-05 | Arthur Jean | EP-004 reviewed and certified DONE, with no correction. `codex_full_access_pair` was run again on the pinned Codex 0.166.0 and confirmed A1 to A4. Left open: on Full access an interactive shell started with `exec_command` and fed with `write_stdin` runs text the floors never read, the class of the `python3 -c` risk this PRD accepts; not measured on 0.166.0 |
+| 1.9 | 2026-12-05 | Arthur Jean | EP-005 implemented. `approval::answer` reads no allow rule and `rule_command` always sends `allowable: false`; `Daemon::add_approval_rule` refuses an allow draft with TD8's text before any other check; the store keeps reading allow rows and marks them `retired`. Daemon tests that need a stored allow rule write the row in SQLite, as a daemon from before EP-005 did. The client's rules page lists active rules under "Rules of this bot", retired ones under "Allow rules, no longer applied" (shown only when one exists, between the bot's rules and Add a rule), and offers Always refuse only; a waiting request offers Always refuse only. `docs/harness-providers.md` (A9, A10, the Codex notes) and `DESIGN.md` (Approval rules page, waiting approval) updated. `PROTOCOL_VERSION` is 23 |
+| 1.10 | 2026-12-05 | Arthur Jean | EP-005 reviewed and certified DONE, with no correction to the code. Added: `a_new_allow_rule_is_refused_and_nothing_is_stored` now also sends an allow draft whose program holds a space, which gets the retirement's text, proving that the refusal comes before the draft's other checks. Every epic is DONE, so the PRD is DONE |
 
 ## Problem Statement
 
@@ -374,15 +376,15 @@ The daemon stops reading allow rules and refuses new ones; refuse rules keep app
 **Dependencies:** None
 
 **Acceptance Criteria:**
-- [ ] Given a stored allow rule matching a request of a `--agent` bot that names its folder, when the request reaches an Ask first bot, then it waits for a person
-- [ ] Given an `AddApprovalRule` of kind allow, when the daemon receives it, then it is refused with TD8's text and nothing is stored
-- [ ] Given a refuse rule for `git push` on a Full access bot, when the agent requests `git push origin main`, then it is declined with the rule as its reason
-- [ ] Given a database holding an allow rule, when a client sends `ListApprovalRules`, then the reply lists it with `retired: true`
-- [ ] Given a refuse rule, when a client sends `ListApprovalRules`, then the reply lists it with `retired: false`
-- [ ] `PROTOCOL_VERSION` is one more than before this story
-- [ ] Given that allow rule, when a client sends `DeleteApprovalRule` for it, then it is deleted
-- [ ] Given a waiting request, when the daemon records it, then its `allowable` is false and its `command` still names the simple command a refuse rule can be made of
-- [ ] AGENTS.md's Direction item on allow rules is removed, and "What answers an approval without a person" names three sources (floor, refuse rule of the bot, daemon tool) before the level
+- [x] Given a stored allow rule matching a request of a `--agent` bot that names its folder, when the request reaches an Ask first bot, then it waits for a person
+- [x] Given an `AddApprovalRule` of kind allow, when the daemon receives it, then it is refused with TD8's text and nothing is stored (refused before the draft's other checks, so an allow draft with a malformed program gets this text too)
+- [x] Given a refuse rule for `git push` on a Full access bot, when the agent requests `git push origin main`, then it is declined with the rule as its reason
+- [x] Given a database holding an allow rule, when a client sends `ListApprovalRules`, then the reply lists it with `retired: true`
+- [x] Given a refuse rule, when a client sends `ListApprovalRules`, then the reply lists it with `retired: false`
+- [x] `PROTOCOL_VERSION` is one more than before this story
+- [x] Given that allow rule, when a client sends `DeleteApprovalRule` for it, then it is deleted
+- [x] Given a waiting request, when the daemon records it, then its `allowable` is false and its `command` still names the simple command a refuse rule can be made of
+- [x] AGENTS.md's Direction item on allow rules is removed, and "What answers an approval without a person" names three sources (floor, refuse rule of the bot, daemon tool) before the level
 
 #### US-013: The client offers refuse rules only
 **Description:** As a bot owner, I want the rules page and a waiting request to offer only what works so that I am not offered "always allow".
@@ -391,10 +393,10 @@ The daemon stops reading allow rules and refuses new ones; refuse rules keep app
 **Dependencies:** Blocked by US-012
 
 **Acceptance Criteria:**
-- [ ] Given a waiting request, when its row renders, then it shows no "Always allow this command" button and still offers to refuse the command
-- [ ] Given the rules page, when it renders, then adding a rule offers refuse only
-- [ ] Given a stored allow rule, when the rules page renders, then it shows under the heading "Allow rules, no longer applied", each with a delete action
-- [ ] Given the daemon refuses a delete, when it answers, then the page shows its message over the unchanged list
+- [x] Given a waiting request, when its row renders, then it shows no "Always allow this command" button and still offers to refuse the command (the client offers none even when a daemon sends `allowable: true`)
+- [x] Given the rules page, when it renders, then adding a rule offers refuse only
+- [x] Given a stored allow rule, when the rules page renders, then it shows under the heading "Allow rules, no longer applied", each with a delete action
+- [x] Given the daemon refuses a delete, when it answers, then the page shows its message over the unchanged list
 
 ## Files NOT to Modify
 
