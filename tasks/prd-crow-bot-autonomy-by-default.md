@@ -10,6 +10,8 @@
 | 1.2 | 2026-12-05 | Arthur Jean | EP-001 reviewed and certified DONE. Fixed: the floors test of `tests/daemon/approvals.rs` had lost its `#[cfg(unix)]` to the new US-001 test, which would have run it on Windows |
 | 1.3 | 2026-12-05 | Arthur Jean | EP-002 implemented. `Mutation::for_level` raises the request of `schedule` and `delegate` with `person: false`; `Store::change_routine` lost its `switch_on` argument and `create_delegation` turns no switch on. Departures: the guard script line of a `schedule` request leaves out "(TD5)", a PRD reference; the client's notices of `RoutineChanged` (created, changed) and `DelegationStarted` no longer say "You allowed", since the level may have allowed them ("The routine X was created.", "This conversation delegated to X"); on Full access a routine whose stored hash moved while the script was read (a concurrent `schedule` change) ends its run `NotStarted` instead of recording over it (`Store::record_script_hash` writes only over the hash it read); `PROTOCOL_VERSION` is 22 |
 | 1.4 | 2026-12-05 | Arthur Jean | EP-002 reviewed and certified DONE. Fixed: the pause text of a changed guard script said "since you approved it" (client) and "since a person approved it" (daemon), though a Full access bot's script may never have been approved by a person; both now say "since it was recorded"; `Daemon::delegation_started` no longer sends both bots' settings, which no delegation changes any more; doc comments that still said a person allowed every routine or delegation updated |
+| 1.5 | 2026-12-05 | Arthur Jean | EP-003 implemented. The refusal of TD6 lives in the store (`Store::change_memory_as_review`), checked in the transaction of the change, so a person's entry cannot change between the check and the write; an accepted proposal stored before keeps `change_memory`, so one that names a person's entry still applies when a person accepts it. `Store::propose_memory` is kept for the unit tests only (`#[cfg(test)]`), standing for a proposal stored before. Departure: the review's instruction (`review.rs`) said that a correction waits for the person; it now tells the review to correct or retire only a wrong entry and never a person's entry. No protocol type changed, so `PROTOCOL_VERSION` stays 22 |
+| 1.6 | 2026-12-05 | Arthur Jean | EP-003 reviewed and certified DONE, with no correction. Left as it is: `ReviewChanges.proposals` and `Command::RecordProposals` still carry the `MemoryChangeProposed` events of a review's conversation to the conversation it reviewed, which no review makes any more; a remnant with no effect |
 
 ## Problem Statement
 
@@ -294,16 +296,16 @@ A review applies its corrections and retirements, and never changes an entry a p
 **Dependencies:** None
 
 **Acceptance Criteria:**
-- [ ] Given a review session whose `memory` batch retires an entry a bot wrote, when the batch runs, then the entry is retired, the change is recorded as `MemoryChanged` of author `Review`, and no `memory_proposals` row is created
-- [ ] Given a review session whose batch corrects an entry a review wrote, when the batch runs, then the correction is applied with author `Review`
-- [ ] Given a review that changed memory, when it ends, then the conversation it reviewed records `ReviewApplied` listing the change
-- [ ] Given a review batch with an `add` and a `retire` of an entry whose author is `User`, when the batch runs, then nothing changes and the agent gets TD6's error with that entry's id
-- [ ] Given a review batch that retires an entry already retired, when the batch runs, then nothing changes and the error names the entry, as today
-- [ ] Given a conversation session (not a review) whose batch retires an entry a person wrote, when the batch runs, then it is applied, as today
-- [ ] Given a database holding a pending proposal from before, when a client reads the bot's memory, then the proposal is listed and `ResolveMemoryProposal` accepts or declines it, as today
-- [ ] Given a stored `MemoryChangeProposed` event, when the transcript renders it, then it shows as today
-- [ ] Given an applied review batch that retires an entry, when the agent gets its result, then the result does not contain "waits for the person"
-- [ ] AGENTS.md's Direction item on reviews is removed, and the "Learning from use" passage says a review applies corrections and retirements except on a person's entry
+- [x] Given a review session whose `memory` batch retires an entry a bot wrote, when the batch runs, then the entry is retired, the change is recorded as `MemoryChanged` of author `Review`, and no `memory_proposals` row is created
+- [x] Given a review session whose batch corrects an entry a review wrote, when the batch runs, then the correction is applied with author `Review`
+- [x] Given a review that changed memory, when it ends, then the conversation it reviewed records `ReviewApplied` listing the change
+- [x] Given a review batch with an `add` and a `retire` of an entry whose author is `User`, when the batch runs, then nothing changes and the agent gets TD6's error with that entry's id
+- [x] Given a review batch that retires an entry already retired, when the batch runs, then nothing changes and the error names the entry, as today
+- [x] Given a conversation session (not a review) whose batch retires an entry a person wrote, when the batch runs, then it is applied, as today
+- [x] Given a database holding a pending proposal from before, when a client reads the bot's memory, then the proposal is listed and `ResolveMemoryProposal` accepts or declines it, as today
+- [x] Given a stored `MemoryChangeProposed` event, when the transcript renders it, then it shows as today
+- [x] Given an applied review batch that retires an entry, when the agent gets its result, then the result does not contain "waits for the person"
+- [x] AGENTS.md's Direction item on reviews is removed, and the "Learning from use" passage says a review applies corrections and retirements except on a person's entry
 
 ---
 
