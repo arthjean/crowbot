@@ -1,0 +1,207 @@
+{
+  "prd": {
+    "file": "tasks/prd-crow-bot-autonomy-by-default.md",
+    "title": "Crow Bot autonomy by default",
+    "created_at": "2026-12-05",
+    "status": "IN_PROGRESS"
+  },
+  "epics": [
+    {
+      "id": "EP-001",
+      "title": "Autonomy by default",
+      "status": "DONE",
+      "priority": "P0",
+      "stories_total": 5,
+      "stories_done": 5
+    },
+    {
+      "id": "EP-002",
+      "title": "The bot schedules and delegates on its own",
+      "status": "TODO",
+      "priority": "P0",
+      "stories_total": 3,
+      "stories_done": 0
+    },
+    {
+      "id": "EP-003",
+      "title": "A review keeps memory true on its own",
+      "status": "TODO",
+      "priority": "P0",
+      "stories_total": 1,
+      "stories_done": 0
+    },
+    {
+      "id": "EP-004",
+      "title": "Codex reaches what the daemon allowed",
+      "status": "TODO",
+      "priority": "P0",
+      "stories_total": 2,
+      "stories_done": 0
+    },
+    {
+      "id": "EP-005",
+      "title": "Allow rules retired, refuse rules kept",
+      "status": "TODO",
+      "priority": "P1",
+      "stories_total": 2,
+      "stories_done": 0
+    }
+  ],
+  "stories": [
+    {
+      "id": "US-001",
+      "title": "Full access is the level of a new bot",
+      "epic": "EP-001",
+      "status": "DONE",
+      "priority": "P0",
+      "blocked_by": [],
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
+    },
+    {
+      "id": "US-002",
+      "title": "Every switch starts on and the daily limits are optional",
+      "epic": "EP-001",
+      "status": "DONE",
+      "priority": "P0",
+      "blocked_by": [],
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
+    },
+    {
+      "id": "US-003",
+      "title": "No refusal for a missing daily limit",
+      "epic": "EP-001",
+      "status": "DONE",
+      "priority": "P0",
+      "blocked_by": [
+        "US-002"
+      ],
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
+    },
+    {
+      "id": "US-004",
+      "title": "Schema step V23 turns on the switches the old rule forced off",
+      "epic": "EP-001",
+      "status": "DONE",
+      "priority": "P0",
+      "blocked_by": [
+        "US-002"
+      ],
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
+    },
+    {
+      "id": "US-005",
+      "title": "The autonomy page presents the limits as optional",
+      "epic": "EP-001",
+      "status": "DONE",
+      "priority": "P1",
+      "blocked_by": [
+        "US-002"
+      ],
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
+    },
+    {
+      "id": "US-006",
+      "title": "`schedule` is answered by the level",
+      "epic": "EP-002",
+      "status": "TODO",
+      "priority": "P0",
+      "blocked_by": [],
+      "started_at": null,
+      "completed_at": null,
+      "reviewed_at": null
+    },
+    {
+      "id": "US-007",
+      "title": "`delegate` is answered by the level",
+      "epic": "EP-002",
+      "status": "TODO",
+      "priority": "P0",
+      "blocked_by": [],
+      "started_at": null,
+      "completed_at": null,
+      "reviewed_at": null
+    },
+    {
+      "id": "US-008",
+      "title": "A changed guard script is answered by the level",
+      "epic": "EP-002",
+      "status": "TODO",
+      "priority": "P1",
+      "blocked_by": [
+        "US-006"
+      ],
+      "started_at": null,
+      "completed_at": null,
+      "reviewed_at": null
+    },
+    {
+      "id": "US-009",
+      "title": "A review applies corrections and retirements",
+      "epic": "EP-003",
+      "status": "TODO",
+      "priority": "P0",
+      "blocked_by": [],
+      "started_at": null,
+      "completed_at": null,
+      "reviewed_at": null
+    },
+    {
+      "id": "US-010",
+      "title": "Measure the Full access pair on the pinned Codex",
+      "epic": "EP-004",
+      "status": "TODO",
+      "priority": "P0",
+      "blocked_by": [],
+      "started_at": null,
+      "completed_at": null,
+      "reviewed_at": null
+    },
+    {
+      "id": "US-011",
+      "title": "Codex threads follow the bot's level",
+      "epic": "EP-004",
+      "status": "TODO",
+      "priority": "P0",
+      "blocked_by": [
+        "US-010"
+      ],
+      "started_at": null,
+      "completed_at": null,
+      "reviewed_at": null
+    },
+    {
+      "id": "US-012",
+      "title": "The daemon retires allow rules",
+      "epic": "EP-005",
+      "status": "TODO",
+      "priority": "P1",
+      "blocked_by": [],
+      "started_at": null,
+      "completed_at": null,
+      "reviewed_at": null
+    },
+    {
+      "id": "US-013",
+      "title": "The client offers refuse rules only",
+      "epic": "EP-005",
+      "status": "TODO",
+      "priority": "P1",
+      "blocked_by": [
+        "US-012"
+      ],
+      "started_at": null,
+      "completed_at": null,
+      "reviewed_at": null
+    }
+  ]
+}
