@@ -206,7 +206,8 @@ pub enum RoutinePause {
     SignInRequired,
     /// The guard script changed since a person approved it.
     ScriptChanged,
-    /// The bot has no daily limit of turns, which a routine needs.
+    /// The bot has no daily limit of turns. No daemon pauses a routine for
+    /// it any more, since the limit is optional: kept so stored events read.
     NoDailyLimit,
     #[serde(other)]
     Other,

@@ -348,6 +348,9 @@ mod tests {
     #[test]
     fn a_goal_set_again_is_a_new_goal_and_turns_its_switch_on() {
         let (store, bot, conversation) = store_with_conversation();
+        let mut settings = store.harness_settings(bot).unwrap();
+        settings.switches.goal = false;
+        store.set_harness_settings(bot, &settings).unwrap();
         assert!(store.set_goal(conversation, bot, "ship", &[]).unwrap());
         let first = store.goal(conversation).unwrap().unwrap();
         assert_eq!(first.goal.state, GoalState::Active);

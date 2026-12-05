@@ -752,6 +752,8 @@ async fn a_hit_far_from_the_loaded_page_comes_as_a_page_that_leads_to_it() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
     let chat = client.new_conversation().await;
+    // No review reads the 420 turns into a conversation of its own.
+    client.quiet(1).await;
     client.ask(chat, "say the albatross landed").await;
     for turn in 0..420 {
         client.ask(chat, &format!("say filler {turn}")).await;

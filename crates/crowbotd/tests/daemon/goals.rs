@@ -285,7 +285,9 @@ async fn a_goal_continues_with_its_failing_check_and_ends_when_the_check_passes(
     let mut client = daemon.client().await;
     let (bot_id, conversation, workspace) = bot(&mut client, "Ada").await;
     limit(&mut client, bot_id, 50).await;
-    assert!(!settings(&mut client, bot_id).await.switches.goal);
+    let mut off = settings(&mut client, bot_id).await;
+    off.switches.goal = false;
+    set_settings(&mut client, bot_id, off).await;
     let check = second_time_check();
     let goal = set_goal(&mut client, conversation, MET, std::slice::from_ref(&check)).await;
     assert_eq!(goal.state, GoalState::Active);
@@ -367,34 +369,50 @@ async fn a_goal_continues_with_its_failing_check_and_ends_when_the_check_passes(
 }
 
 #[tokio::test]
-async fn a_goal_is_refused_without_a_daily_limit_and_where_other_work_runs() {
+async fn a_goal_needs_no_daily_limit_and_a_check_holds_one_line() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
     let (bot_id, conversation, _) = bot(&mut client, "Ada").await;
+    assert_eq!(settings(&mut client, bot_id).await.daily_turn_limit, None);
+    // With no limit the goal is set, and a turn that gives no verdict
+    // pauses it; a person resumes it, still with no limit.
+    let goal = set_goal(&mut client, conversation, "say working on it", &[]).await;
+    assert_eq!(goal.state, GoalState::Active);
+    assert_eq!(
+        until_paused(&mut client, conversation).await,
+        (GoalPause::NoVerdict, 1)
+    );
     client
-        .send(ClientMessage::SetGoal {
+        .send(ClientMessage::ResumeGoal {
             conversation_id: conversation,
-            text: "ship it".to_owned(),
-            checks: Vec::new(),
         })
         .await;
-    let refused = client
+    let resumed = client
         .until(|message| match message {
-            ServerMessage::GoalRefused {
+            ServerMessage::GoalChanged {
                 conversation_id,
-                message,
-            } if conversation_id == conversation => Some(message),
-            ServerMessage::GoalChanged { .. } => panic!("the goal was set"),
+                goal: Some(goal),
+            } if conversation_id == conversation && goal.state == GoalState::Active => Some(goal),
+            ServerMessage::GoalRefused { message, .. } => panic!("refused: {message}"),
             _ => None,
         })
         .await;
-    assert!(refused.contains("each day"), "{refused}");
-    let snapshot = client.open(conversation).await;
-    assert!(snapshot.goal.is_none());
-    assert!(snapshot.queue.messages.is_empty());
-    assert!(!settings(&mut client, bot_id).await.switches.goal);
+    assert_eq!(resumed.turns, 0);
+    client
+        .send(ClientMessage::ClearGoal {
+            conversation_id: conversation,
+        })
+        .await;
+    client
+        .until(|message| match message {
+            ServerMessage::GoalChanged {
+                conversation_id,
+                goal: None,
+            } if conversation_id == conversation => Some(()),
+            _ => None,
+        })
+        .await;
     // A check holds one command.
-    limit(&mut client, bot_id, 5).await;
     client
         .send(ClientMessage::SetGoal {
             conversation_id: conversation,

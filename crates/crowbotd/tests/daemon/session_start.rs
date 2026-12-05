@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crowbot_protocol::{ApprovalDecision, BotDraft, ClientMessage, Event, ServerMessage};
+use crowbot_protocol::{
+    ApprovalDecision, BotDraft, ClientMessage, Event, PermissionLevel, ServerMessage,
+};
 
 use crate::support::{self, Client, Daemon, eventually};
 
@@ -356,6 +358,7 @@ async fn real_session_start_phases() {
             .create_bot(BotDraft {
                 name: format!("Timed {provider}"),
                 provider: Some(provider.to_owned()),
+                permission_level: Some(PermissionLevel::AskFirst),
                 ..BotDraft::default()
             })
             .await;
@@ -1016,6 +1019,7 @@ async fn real_first_message_against_live() {
             .create_bot(BotDraft {
                 name: format!("Measured {provider}"),
                 provider: Some(provider.to_owned()),
+                permission_level: Some(PermissionLevel::AskFirst),
                 ..BotDraft::default()
             })
             .await;

@@ -29,8 +29,8 @@ impl Daemon {
     }
 
     /// Stores what a person allows the daemon to start for a bot, and tells
-    /// every attached client. A switch other than `retry` needs a daily
-    /// limit of turns: no default limit is invented.
+    /// every attached client. The daily limits are optional: an empty one
+    /// is no limit.
     pub fn set_harness_settings(
         &self,
         bot_id: i64,
@@ -52,12 +52,6 @@ impl Daemon {
             return Err(invalid(
                 "daily_token_limit",
                 format!("A daily limit of tokens is between 1 and {DAILY_TOKEN_LIMIT_MAX}."),
-            ));
-        }
-        if settings.switches.need_a_limit() && settings.daily_turn_limit.is_none() {
-            return Err(invalid(
-                "daily_turn_limit",
-                "Set how many turns Crow Bot may start on its own each day before you turn this on.",
             ));
         }
         if !self

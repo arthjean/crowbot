@@ -240,6 +240,7 @@ async fn a_thread_starts_with_the_bots_settings_and_the_values_that_ask_first() 
             effort: Some("high".to_owned()),
             instructions: "Answer like a crow.".to_owned(),
             workspace: Some(folder.to_string_lossy().into_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -377,6 +378,7 @@ async fn a_skill_of_the_bots_folder_is_turned_off_in_its_threads_config() {
             name: "Skilled".to_owned(),
             provider: Some(CODEX.to_owned()),
             workspace: Some(folder.to_string_lossy().into_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -432,6 +434,7 @@ async fn a_model_the_account_does_not_offer_runs_on_the_default_and_says_so() {
             name: "Old".to_owned(),
             provider: Some(CODEX.to_owned()),
             model: Some("gpt-retired".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -1275,6 +1278,7 @@ async fn a_new_thread_gets_its_frozen_sections_injected_before_its_first_turn() 
             name: "Ada".to_owned(),
             provider: Some(CODEX.to_owned()),
             instructions: "Answer like a crow.".to_owned(),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;

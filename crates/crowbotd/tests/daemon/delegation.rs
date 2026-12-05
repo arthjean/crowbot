@@ -67,6 +67,16 @@ async fn limit(client: &mut Client, bot_id: i64, daily: Option<u32>) {
     assert_eq!(until_settings(client, bot_id).await, settings);
 }
 
+/// Turns the bot's switch of delegated turns off, as its owner may.
+async fn delegation_off(client: &mut Client, bot_id: i64) {
+    let mut settings = settings(client, bot_id).await;
+    settings.switches.delegation = false;
+    client
+        .send(ClientMessage::SetHarnessSettings { bot_id, settings })
+        .await;
+    assert_eq!(until_settings(client, bot_id).await, settings);
+}
+
 async fn level(client: &mut Client, bot_id: i64, level: PermissionLevel) {
     client
         .update_bot(
@@ -240,7 +250,7 @@ async fn a_person_allows_a_delegation_whose_value_comes_back_to_the_parent() {
     limit(&mut client, bot_id, Some(50)).await;
     // Full access answers every other request: not this one.
     level(&mut client, bot_id, PermissionLevel::FullAccess).await;
-    assert!(!settings(&mut client, bot_id).await.switches.delegation);
+    delegation_off(&mut client, bot_id).await;
     let goal = r#"mcpcall delegation_result {"value":{"count":3}}"#;
     let arguments = json!({ "task": goal, "context": "The folder holds notes." });
     client.say(parent, &delegate_call(&arguments)).await;
@@ -331,29 +341,27 @@ async fn a_goal_that_cannot_start_waits_in_the_child_s_queue_with_its_origin() {
 }
 
 #[tokio::test]
-async fn a_bot_with_no_daily_limit_delegates_nothing() {
+async fn two_bots_with_no_daily_limit_delegate() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
-    let (bot_id, parent) = bot(&mut client, "Ada").await;
-    let reply = client
-        .ask(parent, &delegate_call(&json!({ "task": "say done" })))
-        .await;
-    assert!(reply.contains("daily limit of turns is missing"), "{reply}");
-    assert_eq!(client.conversations(bot_id).await.len(), 1);
-    // A limit taken away while the request waits: the person allows a
-    // delegation that is then refused, and nothing is created.
-    limit(&mut client, bot_id, Some(50)).await;
-    client
-        .say(parent, &delegate_call(&json!({ "task": "say done" })))
-        .await;
-    let (approval, _) = until_request(&mut client, parent).await;
-    limit(&mut client, bot_id, None).await;
-    answer(&mut client, parent, approval).await;
-    let (reply, _) = until_turn(&mut client, parent).await;
-    assert!(reply.contains("Nothing was delegated."), "{reply}");
-    assert!(reply.contains("daily limit of turns is missing"), "{reply}");
-    assert_eq!(client.conversations(bot_id).await.len(), 1);
-    assert!(!settings(&mut client, bot_id).await.switches.delegation);
+    let (ada, parent) = bot(&mut client, "Ada").await;
+    let bea = client.new_bot("Bea").await.bot.id;
+    for bot_id in [ada, bea] {
+        assert_eq!(settings(&mut client, bot_id).await.daily_turn_limit, None);
+    }
+    let (child, _) = delegate(
+        &mut client,
+        parent,
+        json!({ "task": "say done", "bot": "bea" }),
+    )
+    .await;
+    assert!(
+        client
+            .conversations(bea)
+            .await
+            .iter()
+            .any(|summary| summary.id == child)
+    );
 }
 
 #[tokio::test]

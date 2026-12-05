@@ -9,10 +9,10 @@
 use std::time::{Duration, Instant};
 
 use crowbot_protocol::{
-    ApprovalReason, BotPatch, BotSkillFigures, ClientMessage, Consumption, Event, Figure,
-    HarnessSettings, Interruption, MemoryAuthor, MemoryEntry, MemoryOperation, MemoryProposal,
-    MemoryScope, OriginConsumption, ProposalDecision, ServerMessage, SkillAuthor, SkillChangeKind,
-    SkillFigures, TurnEnd, TurnOrigin, TurnRefusal, TurnSwitches, UserMessage,
+    ApprovalReason, BotPatch, BotSkillFigures, ClientMessage, Consumption, DAILY_TURN_LIMIT_MAX,
+    Event, Figure, HarnessSettings, Interruption, MemoryAuthor, MemoryEntry, MemoryOperation,
+    MemoryProposal, MemoryScope, OriginConsumption, ProposalDecision, ServerMessage, SkillAuthor,
+    SkillChangeKind, SkillFigures, TurnEnd, TurnOrigin, TurnRefusal, TurnSwitches, UserMessage,
 };
 use serde_json::json;
 
@@ -67,7 +67,14 @@ async fn allow(client: &mut Client, bot_id: i64, settings: HarnessSettings) {
 
 /// The switches of a bot with `origins` on, and retries too.
 fn with(origins: &[TurnOrigin], daily_turn_limit: u32) -> HarnessSettings {
-    let mut switches = TurnSwitches::default();
+    let mut switches = TurnSwitches {
+        routine: false,
+        review: false,
+        goal: false,
+        delegation: false,
+        retry: true,
+        budget: false,
+    };
     for origin in origins {
         match origin {
             TurnOrigin::Routine => switches.routine = true,
@@ -211,7 +218,7 @@ fn skill_document(name: &str) -> String {
 // US-026: switches and limits for daemon-started turns.
 
 #[tokio::test]
-async fn a_new_bot_retries_only_and_a_switch_waits_for_a_daily_limit() {
+async fn a_new_bot_has_every_switch_on_and_a_limit_is_optional() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
     let mut watcher = daemon.client().await;
@@ -219,33 +226,37 @@ async fn a_new_bot_retries_only_and_a_switch_waits_for_a_daily_limit() {
 
     let read = settings(&mut client, bot_id).await;
     assert_eq!(read, HarnessSettings::default());
-    assert!(read.switches.retry);
     for origin in [
         TurnOrigin::Routine,
         TurnOrigin::Review,
         TurnOrigin::Goal,
         TurnOrigin::Delegation,
+        TurnOrigin::Retry,
         TurnOrigin::Budget,
     ] {
-        assert!(!read.switches.allows(origin), "{origin:?}");
+        assert!(read.switches.allows(origin), "{origin:?}");
     }
+    assert_eq!(read.daily_turn_limit, None);
+    assert_eq!(read.daily_token_limit, None);
     assert!(!read.verification_reminder);
 
-    // A switch other than retries waits for a daily limit of turns.
+    // A switch needs no daily limit of turns.
     let mut review = with(&[TurnOrigin::Review], 3);
     review.daily_turn_limit = None;
+    allow(&mut client, bot_id, review).await;
+    assert_eq!(settings(&mut client, bot_id).await, review);
+
+    // A limit over the highest one is refused on its field.
+    let mut over = with(&[TurnOrigin::Review], 3);
+    over.daily_turn_limit = Some(DAILY_TURN_LIMIT_MAX + 1);
     client
         .send(ClientMessage::SetHarnessSettings {
             bot_id,
-            settings: review,
+            settings: over,
         })
         .await;
-    // The answer names the limit it asks for.
     assert_eq!(client.until_invalid().await, "daily_turn_limit");
-    assert_eq!(
-        settings(&mut client, bot_id).await,
-        HarnessSettings::default()
-    );
+    assert_eq!(settings(&mut client, bot_id).await, review);
 
     // A limit of zero is no limit a turn could fit in.
     let mut zero = with(&[], 3);
@@ -265,7 +276,12 @@ async fn a_new_bot_retries_only_and_a_switch_waits_for_a_daily_limit() {
         ..with(&[TurnOrigin::Review, TurnOrigin::Budget], 3)
     };
     allow(&mut client, bot_id, set).await;
-    assert_eq!(until_settings(&mut watcher, bot_id).await, set);
+    watcher
+        .until(|message| match message {
+            ServerMessage::HarnessSettings { settings, .. } if settings == set => Some(()),
+            _ => None,
+        })
+        .await;
     assert_eq!(settings(&mut client, bot_id).await, set);
 }
 
@@ -288,6 +304,7 @@ async fn a_turn_over_budget_asks_for_a_summary_only_when_the_switch_is_on() {
         .await;
 
     // With the switch off, the turn ends and nothing follows.
+    allow(&mut client, bot_id, with(&[], 5)).await;
     client.say(id, &calls(4)).await;
     assert_eq!(
         client.until_turn_ends().await,
@@ -631,10 +648,61 @@ async fn a_review_shows_each_tool_input_and_output_cut() {
 }
 
 #[tokio::test]
+async fn a_new_bot_with_no_limit_runs_a_review_once_its_threshold_is_reached() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, work) = bot(&mut client, "Eager").await;
+    assert_eq!(
+        settings(&mut client, bot_id).await,
+        HarnessSettings::default()
+    );
+    assert_eq!(
+        client.ask(work, &calls(REVIEW_TOOL_CALLS)).await,
+        "calls done"
+    );
+    let review = until_review_starts(&mut client, bot_id, &[work]).await;
+    let events = first_turn(&mut client, review).await;
+    assert!(
+        matches!(
+            events.first(),
+            Some(Event::UserText(UserMessage {
+                origin: TurnOrigin::Review,
+                ..
+            }))
+        ),
+        "{events:?}"
+    );
+    assert!(refusals(&daemon, bot_id).is_empty());
+    // A review's conversation takes no goal, limit or not.
+    client
+        .send(ClientMessage::SetGoal {
+            conversation_id: review,
+            text: "ship it".to_owned(),
+            checks: Vec::new(),
+        })
+        .await;
+    let refused = client
+        .until(|message| match message {
+            ServerMessage::GoalRefused {
+                conversation_id,
+                message,
+            } if conversation_id == review => Some(message),
+            ServerMessage::GoalChanged { .. } => panic!("the goal was set"),
+            _ => None,
+        })
+        .await;
+    assert!(refused.contains("A review takes no goal"), "{refused}");
+}
+
+#[tokio::test]
 async fn a_bot_with_reviews_off_runs_none_and_the_refusal_is_recorded() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
     let (bot_id, work) = bot(&mut client, "Quiet").await;
+    // Its owner turns reviews off, and sets no limit.
+    let mut off = HarnessSettings::default();
+    off.switches.review = false;
+    allow(&mut client, bot_id, off).await;
     assert_eq!(
         client.ask(work, &calls(REVIEW_TOOL_CALLS + 2)).await,
         "calls done"
@@ -797,6 +865,7 @@ async fn a_review_waits_for_a_failed_turn_to_be_sent_again() {
     let daemon = Daemon::start_scaled(FAST);
     let mut client = daemon.client().await;
     let (bot_id, work) = bot(&mut client, "Patient").await;
+    client.quiet(bot_id).await;
     client.ask(work, &calls(REVIEW_TOOL_CALLS)).await;
     allow(&mut client, bot_id, with(&[TurnOrigin::Review], 5)).await;
     let marker = daemon.folder("markers").join("retry");
@@ -838,6 +907,7 @@ async fn a_review_over_budget_asks_for_no_summary() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
     let (bot_id, work) = bot(&mut client, "Brief").await;
+    client.quiet(bot_id).await;
     // The work runs before the bot has a limit of tool calls.
     client.ask(work, &calls(REVIEW_TOOL_CALLS)).await;
     client

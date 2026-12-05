@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use crowbot_protocol::{
     ApprovalDecision, BotDraft, BotPatch, BotSummary, ClientMessage, Event, FailureCause,
-    ModelsState, ProviderModels, ProviderState, ProviderStatus, ServerMessage, TurnEnd,
+    ModelsState, PermissionLevel, ProviderModels, ProviderState, ProviderStatus, ServerMessage,
+    TurnEnd,
 };
 use serde_json::json;
 
@@ -112,6 +113,7 @@ pub(crate) async fn bot_on(client: &mut Client, provider: &str) -> BotSummary {
         .create_bot(BotDraft {
             name: format!("Bot on {provider}"),
             provider: Some(provider.to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await
@@ -747,6 +749,7 @@ async fn the_models_come_from_an_open_session_and_keep_the_defaults_of_the_provi
             provider: Some(CODEX.to_owned()),
             model: Some("gpt-smart".to_owned()),
             effort: Some("high".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -830,6 +833,7 @@ async fn a_model_the_provider_no_longer_offers_falls_back_to_its_default_and_say
             name: "Atlas".to_owned(),
             provider: Some(CODEX.to_owned()),
             model: Some("gpt-retired".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -1128,6 +1132,7 @@ async fn session_in(client: &mut Client, provider: &str, name: &str, folder: &Pa
             name: name.to_owned(),
             provider: Some(provider.to_owned()),
             workspace: Some(folder.to_string_lossy().into_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -1390,6 +1395,7 @@ async fn grok_reads_no_project_skill_and_keeps_no_memory() {
                 name: "Under a locked folder".to_owned(),
                 provider: Some(GROK.to_owned()),
                 workspace: Some(locked_bot.to_string_lossy().into_owned()),
+                permission_level: Some(PermissionLevel::AskFirst),
                 ..BotDraft::default()
             })
             .await;
@@ -1575,6 +1581,7 @@ async fn real_providers_list_no_skill_of_the_users_own_tools() {
                 name: format!("Skills {provider}"),
                 provider: Some(provider.to_owned()),
                 workspace: Some(probes.repository.to_string_lossy().into_owned()),
+                permission_level: Some(PermissionLevel::AskFirst),
                 ..BotDraft::default()
             })
             .await;

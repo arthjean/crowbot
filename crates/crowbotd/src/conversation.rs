@@ -3310,9 +3310,8 @@ impl Actor {
 
     /// Why a person may not set or resume a goal here, when they may not:
     /// a review, a routine's conversation, and a delegated one each have
-    /// their own work, and every turn that continues a goal needs the daily
-    /// limit of turns.
-    fn goal_refusal(&mut self) -> Option<String> {
+    /// their own work.
+    fn goal_refusal(&self) -> Option<String> {
         if self.closing.is_some() {
             return Some("This bot is being deleted.".to_owned());
         }
@@ -3327,13 +3326,7 @@ impl Actor {
         if self.delegated {
             return Some("A delegated conversation works on the task it was given, and returns it. Set the goal in another conversation of the bot.".to_owned());
         }
-        match self.store.with(|store| store.harness_settings(self.bot_id)) {
-            Ok(settings) if settings.daily_turn_limit.is_none() => Some(
-                "Set how many turns Crow Bot may start on its own each day before you set a goal: each turn that continues it is one.".to_owned(),
-            ),
-            Ok(_) => None,
-            Err(error) => Some(error.to_string()),
-        }
+        None
     }
 
     /// Sets the goal a person gave, in place of the one this conversation

@@ -711,6 +711,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_level_this_daemon_does_not_know_reads_as_ask_first() {
+        let store = store();
+        let created = store.create_bot(&new_bot("Atlas")).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE bots SET permission_level = 'later_level' WHERE id = ?1",
+                params![created.bot.id],
+            )
+            .unwrap();
+        let loaded = store.bot(created.bot.id).unwrap().unwrap();
+        assert_eq!(loaded.bot.permission_level, PermissionLevel::AskFirst);
+    }
+
+    #[test]
     fn a_bot_keeps_every_field_and_starts_with_a_current_conversation() {
         let store = store();
         let created = store.create_bot(&new_bot("Atlas")).unwrap();

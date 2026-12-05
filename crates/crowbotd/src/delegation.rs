@@ -329,15 +329,10 @@ fn depth(store: &Store, conversation_id: i64) -> Result<usize, StoreError> {
 }
 
 /// Refuses a delegation that cannot be stored now: a conversation at the
-/// depth limit, one with `RUNNING_CHILDREN` delegations running, or a bot
-/// with no daily limit of turns. Read again when a person allowed it. A
-/// session of kind `Delegated` does not list `delegate` either: the depth
-/// limit is 1 by the kinds too.
-fn refusal(
-    store: &Store,
-    conversation_id: i64,
-    bots: [i64; 2],
-) -> Result<Option<String>, StoreError> {
+/// depth limit, or one with `RUNNING_CHILDREN` delegations running. Read
+/// again when a person allowed it. A session of kind `Delegated` does not
+/// list `delegate` either: the depth limit is 1 by the kinds too.
+fn refusal(store: &Store, conversation_id: i64) -> Result<Option<String>, StoreError> {
     if depth(store, conversation_id)? >= DELEGATION_DEPTH {
         return Ok(closed_to(SessionKind::Delegated, DelegateTool::NAME));
     }
@@ -346,13 +341,6 @@ fn refusal(
         return Ok(Some(format!(
             "This conversation has {running} delegations running, the limit of {RUNNING_CHILDREN}: wait for one to return."
         )));
-    }
-    for bot_id in bots {
-        if store.harness_settings(bot_id)?.daily_turn_limit.is_none() {
-            return Ok(Some(
-                "The daily limit of turns is missing: a delegated conversation runs turns that Crow Bot starts on its own, which need the user to set how many it may start each day, for this bot and the one it delegates to. Ask the user to set it, then delegate again.".to_owned(),
-            ));
-        }
     }
     Ok(None)
 }
@@ -383,7 +371,7 @@ fn approval_text(planned: &Planned, own: bool, level: PermissionLevel, switch_on
         level_words(level)
     ));
     if switch_on {
-        lines.push("Allowing it lets Crow Bot start delegated turns on its own, within the daily limit of turns of each bot.".to_owned());
+        lines.push("Allowing it lets Crow Bot start delegated turns on its own.".to_owned());
     }
     if let Some(schema) = &new.schema {
         lines.push(format!("The value it gives back must fit: {schema}"));
@@ -446,7 +434,7 @@ impl Tool for DelegateTool {
                     Err(message) => return Ok(Err(message)),
                 };
                 let bots = [context.bot_id, target.bot.id];
-                if let Some(refused) = refusal(store, conversation_id, bots)? {
+                if let Some(refused) = refusal(store, conversation_id)? {
                     return Ok(Err(refused));
                 }
                 let switch_on = bots
@@ -493,11 +481,7 @@ fn apply(store: &Store, planned: Planned) -> Result<Applied, StoreError> {
             "The bot was deleted meanwhile, so nothing was delegated.".to_owned(),
         ));
     }
-    if let Some(refused) = refusal(
-        store,
-        new.parent_conversation_id,
-        [new.parent_bot_id, new.bot_id],
-    )? {
+    if let Some(refused) = refusal(store, new.parent_conversation_id)? {
         return Err(StoreError::Refused(format!(
             "Nothing was delegated. {refused}"
         )));

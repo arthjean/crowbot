@@ -139,6 +139,8 @@ async fn a_daemon_tool_over_the_budget_is_refused_before_it_runs() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
     let (bot_id, id) = bot(&mut client, "Saver").await;
+    // No summary follows the stopped turn: this test reads the tool alone.
+    client.quiet(bot_id).await;
     tool_call_limit(&mut client, bot_id, Some(2)).await;
 
     // The agent calls the tool before it reports the call: the turn's two

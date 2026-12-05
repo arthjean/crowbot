@@ -426,6 +426,33 @@ async fn a_routine_whose_switch_is_off_does_not_run_and_the_miss_says_why() {
     assert_eq!(refused, 1);
 }
 
+#[tokio::test]
+async fn a_routine_over_the_daily_limit_of_turns_does_not_run_and_the_miss_says_why() {
+    let t0 = start();
+    let daemon = Daemon::start_with_clock(t0, None);
+    let mut client = daemon.client().await;
+    let (bot_id, _) = bot(&mut client, "Ada").await;
+    // No limit: the routine is created active and its first run starts.
+    let routine = create(&mut client, bot_id, draft("Morning", hourly(), "say hi")).await;
+    daemon.set_clock(t0 + HOUR);
+    until_runs(&daemon, routine.id, |runs| runs == ["completed"]);
+    // A limit of one turn a day, reached by that run: the next is refused.
+    let settings = HarnessSettings {
+        daily_turn_limit: Some(1),
+        ..HarnessSettings::default()
+    };
+    client
+        .send(ClientMessage::SetHarnessSettings { bot_id, settings })
+        .await;
+    assert_eq!(until_settings(&mut client, bot_id).await, settings);
+    daemon.set_clock(t0 + 2 * HOUR);
+    until_runs(&daemon, routine.id, |runs| {
+        runs == ["completed", "not_started"]
+    });
+    let (_, _, refusal) = runs(&daemon, routine.id).remove(1);
+    assert_eq!(refusal.as_deref(), Some("turn_limit"));
+}
+
 /// Starts a daemon with an hourly routine due at `t0` plus an hour, stops it,
 /// moves the clock to `late`, starts it again, and returns it with its
 /// routine.
@@ -895,17 +922,18 @@ async fn a_routine_name_is_one_line() {
 }
 
 #[tokio::test]
-async fn a_routine_allowed_without_a_daily_limit_is_stored_paused() {
+async fn a_routine_allowed_without_a_daily_limit_is_stored_active() {
     let daemon = Daemon::start_with_clock(start(), None);
     let mut client = daemon.client().await;
     let (bot_id, conversation) = bot(&mut client, "Ada").await;
+    assert_eq!(settings(&mut client, bot_id).await.daily_turn_limit, None);
     let arguments =
         json!({ "action": "create", "name": "Nightly", "every_minutes": 60, "prompt": "say hi" });
     client
         .say(conversation, &format!("mcpcall schedule {arguments}"))
         .await;
     let (approval, target) = until_request(&mut client, conversation).await;
-    assert!(target.contains("no daily limit"), "{target}");
+    assert!(!target.contains("daily limit"), "{target}");
     answer(
         &mut client,
         conversation,
@@ -914,10 +942,11 @@ async fn a_routine_allowed_without_a_daily_limit_is_stored_paused() {
     )
     .await;
     let (reply, _) = until_turn(&mut client, conversation).await;
-    assert!(reply.contains("stored paused"), "{reply}");
+    assert!(!reply.contains("stored paused"), "{reply}");
+    assert!(reply.contains("It runs next at"), "{reply}");
     let stored = routines(&mut client, bot_id).await;
-    assert_eq!(stored[0].state, RoutineState::Paused);
-    assert!(!settings(&mut client, bot_id).await.switches.routine);
+    assert_eq!(stored[0].state, RoutineState::Active);
+    assert!(settings(&mut client, bot_id).await.switches.routine);
 }
 
 #[tokio::test]
@@ -1041,15 +1070,17 @@ async fn a_client_creates_pauses_resumes_runs_and_deletes_a_routine() {
     let daemon = Daemon::start_with_clock(t0, None);
     let mut client = daemon.client().await;
     let (bot_id, _) = bot(&mut client, "Ada").await;
-    // No daily limit: refused, and the answer asks for it.
+    // No daily limit, and the owner turned routines off: a person's routine
+    // is created active and turns the switch on.
+    let mut off = HarnessSettings::default();
+    off.switches.routine = false;
     client
-        .send(ClientMessage::CreateRoutine {
+        .send(ClientMessage::SetHarnessSettings {
             bot_id,
-            draft: draft("Morning", hourly(), "say hi"),
+            settings: off,
         })
         .await;
-    assert_eq!(client.until_invalid().await, "daily_turn_limit");
-    limit(&mut client, bot_id, false).await;
+    assert_eq!(until_settings(&mut client, bot_id).await, off);
     client
         .send(ClientMessage::CreateRoutine {
             bot_id,

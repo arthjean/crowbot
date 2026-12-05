@@ -3,7 +3,7 @@
 //! so they run only on request:
 //! `cargo test -p crowbotd --test daemon claude -- --ignored`.
 
-use crowbot_protocol::{BotDraft, Event, ServerMessage};
+use crowbot_protocol::{BotDraft, Event, PermissionLevel, ServerMessage};
 
 use crate::support::Daemon;
 
@@ -21,6 +21,7 @@ async fn a_claude_bot_answers_from_its_instructions_on_its_model() {
                 "You are a test bot. End every answer with the exact word {MARKER}."
             ),
             model: Some("haiku".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -60,6 +61,7 @@ async fn a_claude_bot_answers_from_the_runtime_the_daemon_installs_with_no_bun_a
             instructions: format!(
                 "You are a test bot. End every answer with the exact word {MARKER}."
             ),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;

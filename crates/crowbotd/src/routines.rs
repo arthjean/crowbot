@@ -453,12 +453,11 @@ fn resulting_state(old: Option<RoutineState>, paused: Option<bool>) -> RoutineSt
 
 /// What a person reads before a routine a bot proposes is stored.
 /// `changing` is the name and state of the routine a change replaces;
-/// `state` is the one it is stored in when the daily limit is set.
+/// `state` is the one it is stored in.
 pub fn approval_text(
     planned: &Planned,
     changing: Option<(&str, RoutineState)>,
     now: i64,
-    limit_set: bool,
     state: RoutineState,
     switch_on: bool,
 ) -> String {
@@ -516,31 +515,27 @@ pub fn approval_text(
             crate::scan::describe(&findings)
         ));
     }
-    if !limit_set {
-        lines.push("The bot has no daily limit of turns, so the routine is stored paused: set the limit, then resume it.".to_owned());
-    } else {
-        let was = changing.map(|(_, was)| was);
-        match (was, state) {
-            (None, RoutineState::Paused) => {
-                lines.push("It is stored paused: it runs once you resume it.".to_owned());
-            }
-            (Some(RoutineState::Paused), RoutineState::Paused) => {
-                lines.push("The routine is paused, and stays paused.".to_owned());
-            }
-            (Some(RoutineState::Paused), _) => {
-                lines.push("Allowing it resumes the routine, which is paused.".to_owned());
-            }
-            (Some(RoutineState::Finished | RoutineState::Missed), _) => {
-                lines.push("Allowing it makes the routine, which had ended, due again.".to_owned());
-            }
-            (Some(_), RoutineState::Paused) => {
-                lines.push("Allowing it pauses the routine.".to_owned());
-            }
-            _ => {}
+    let was = changing.map(|(_, was)| was);
+    match (was, state) {
+        (None, RoutineState::Paused) => {
+            lines.push("It is stored paused: it runs once you resume it.".to_owned());
         }
-        if switch_on {
-            lines.push("Allowing it lets Crow Bot start this bot's routines on its own, within its daily limit of turns.".to_owned());
+        (Some(RoutineState::Paused), RoutineState::Paused) => {
+            lines.push("The routine is paused, and stays paused.".to_owned());
         }
+        (Some(RoutineState::Paused), _) => {
+            lines.push("Allowing it resumes the routine, which is paused.".to_owned());
+        }
+        (Some(RoutineState::Finished | RoutineState::Missed), _) => {
+            lines.push("Allowing it makes the routine, which had ended, due again.".to_owned());
+        }
+        (Some(_), RoutineState::Paused) => {
+            lines.push("Allowing it pauses the routine.".to_owned());
+        }
+        _ => {}
+    }
+    if switch_on {
+        lines.push("Allowing it lets Crow Bot start this bot's routines on its own.".to_owned());
     }
     lines.push(format!("Prompt:\n{}", new.prompt));
     lines.join("\n")
@@ -709,7 +704,6 @@ impl Tool for ScheduleTool {
     ) -> ToolFuture<Mutation> {
         let store = self.0.clone();
         let bot_id = context.bot_id;
-        let conversation_id = context.conversation_id;
         Box::pin(async move {
             if input.action == ScheduleAction::List {
                 return Ok(permit.mutation(move |store| {
@@ -759,44 +753,34 @@ impl Tool for ScheduleTool {
                     None => "Give the `id` of the routine to change, from `list`.".to_owned(),
                 });
             }
-            let limit_set = settings.daily_turn_limit.is_some();
             let was = changing.as_ref().map(|row| row.routine.state);
             let state = resulting_state(was, input.paused);
-            let switch_on =
-                limit_set && state == RoutineState::Active && !settings.switches.routine;
+            let switch_on = state == RoutineState::Active && !settings.switches.routine;
             let target = approval_text(
                 &planned,
                 changing
                     .as_ref()
                     .map(|row| (row.routine.name.as_str(), row.routine.state)),
                 now,
-                limit_set,
                 state,
                 switch_on,
             );
             let routine_id = changing.as_ref().map(|row| row.routine.id);
             let paused = input.paused;
-            let mutation = permit.mutation(move |store| {
-                apply(store, bot_id, conversation_id, routine_id, planned, paused)
-            });
+            let mutation = permit.mutation(move |store| apply(store, routine_id, planned, paused));
             Ok(mutation.for_person("Crow Bot tool schedule", target))
         })
     }
 }
 
-/// Stores the routine a person allowed. Without a daily limit of turns, it
-/// is stored paused; with one, a routine stored active turns the bot's
-/// `routine` switch on.
+/// Stores the routine a person allowed. A routine stored active turns the
+/// bot's `routine` switch on.
 fn apply(
     store: &Store,
-    bot_id: i64,
-    _conversation_id: i64,
     routine_id: Option<i64>,
     planned: Planned,
     paused: Option<bool>,
 ) -> Result<Applied, StoreError> {
-    let settings = store.harness_settings(bot_id)?;
-    let limit_set = settings.daily_turn_limit.is_some();
     let mut new = planned.new;
     let now = crate::clock::now_ms();
     new.next_ms = planned.checked.first(now);
@@ -805,10 +789,10 @@ fn apply(
         None => None,
     };
     new.state = resulting_state(was, paused);
-    if !limit_set || new.next_ms.is_none() {
+    if new.next_ms.is_none() {
         new.state = RoutineState::Paused;
     }
-    let switch_on = limit_set && new.state == RoutineState::Active;
+    let switch_on = new.state == RoutineState::Active;
     let (id, kind) = match routine_id {
         Some(id) => {
             if !store.change_routine(id, &new, switch_on)? {
@@ -832,9 +816,7 @@ fn apply(
         ),
         _ => format!("The user allowed the change of the routine {id}."),
     };
-    if !limit_set {
-        output.push_str(" It is stored paused: the bot has no daily limit of turns, which a routine needs. The user sets it, then resumes the routine.");
-    } else if new.state == RoutineState::Paused {
+    if new.state == RoutineState::Paused {
         output.push_str(" It is paused.");
     } else if let Some(next) = new.next_ms {
         output.push_str(&format!(

@@ -8,7 +8,8 @@ pub use crowbot_protocol::scratch::Scratch;
 use crowbot_protocol::transport::{self, MessageReader, MessageWriter};
 use crowbot_protocol::{
     BotDraft, BotPatch, BotSummary, ClientMessage, ConversationSnapshot, ConversationSummary,
-    Endpoint, Event, PROTOCOL_VERSION, QueueState, ServerMessage, TimedEvent,
+    Endpoint, Event, HarnessSettings, PROTOCOL_VERSION, PermissionLevel, QueueState, ServerMessage,
+    TimedEvent, TurnSwitches,
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -942,12 +943,45 @@ impl Client {
         id
     }
 
+    /// Creates a bot on Ask first, so that a gated request waits for this
+    /// client; a test of the default level names none with `create_bot`.
     pub async fn new_bot(&mut self, name: &str) -> BotSummary {
         self.create_bot(BotDraft {
             name: name.to_owned(),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await
+    }
+
+    /// Turns every switch of the bot off but retries, as its owner may, so
+    /// that the daemon starts no review, summary, routine, goal, or
+    /// delegated turn a test does not ask for.
+    pub async fn quiet(&mut self, bot_id: i64) {
+        let settings = HarnessSettings {
+            switches: TurnSwitches {
+                routine: false,
+                review: false,
+                goal: false,
+                delegation: false,
+                retry: true,
+                budget: false,
+            },
+            ..HarnessSettings::default()
+        };
+        self.send(ClientMessage::SetHarnessSettings { bot_id, settings })
+            .await;
+        self.until(|message| match message {
+            ServerMessage::HarnessSettings {
+                bot_id: about,
+                settings: stored,
+            } if about == bot_id && stored == settings => Some(()),
+            ServerMessage::InvalidField { field, message } => {
+                panic!("the daemon refused {field}: {message}")
+            }
+            _ => None,
+        })
+        .await;
     }
 
     pub async fn create_bot(&mut self, draft: BotDraft) -> BotSummary {

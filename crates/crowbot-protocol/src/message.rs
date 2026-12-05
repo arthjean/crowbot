@@ -255,8 +255,7 @@ pub enum ClientMessage {
     },
     /// Sets what the daemon may start on its own for a bot, and how much of
     /// it a day. This message is the only way they change: no daemon tool,
-    /// prompt, or file changes them. A switch other than `retry` is refused
-    /// while no daily limit of turns is set.
+    /// prompt, or file changes them. The daily limits are optional.
     SetHarnessSettings {
         bot_id: i64,
         settings: HarnessSettings,
@@ -278,9 +277,8 @@ pub enum ClientMessage {
     ListRoutines {
         bot_id: i64,
     },
-    /// Creates a routine, as a person, in a conversation of its own. It is
-    /// refused while the bot has no daily limit of turns; once created, the
-    /// bot's `routine` switch is on.
+    /// Creates a routine, as a person, in a conversation of its own; once
+    /// created, the bot's `routine` switch is on.
     CreateRoutine {
         bot_id: i64,
         draft: RoutineDraft,

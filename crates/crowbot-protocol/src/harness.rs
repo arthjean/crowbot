@@ -11,21 +11,22 @@ pub const DAILY_TURN_LIMIT_MAX: u32 = 10_000;
 pub const DAILY_TOKEN_LIMIT_MAX: u64 = 1_000_000_000_000;
 
 /// One switch per origin of a turn the daemon starts. A turn whose switch is
-/// off does not start. Every switch but `retry` starts off, and only a
-/// person turns one on, through a client message.
+/// off does not start. Every switch starts on, a switch missing from stored
+/// settings included, and only a person turns one off, through a client
+/// message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnSwitches {
-    #[serde(default)]
+    #[serde(default = "on")]
     pub routine: bool,
-    #[serde(default)]
+    #[serde(default = "on")]
     pub review: bool,
-    #[serde(default)]
+    #[serde(default = "on")]
     pub goal: bool,
-    #[serde(default)]
+    #[serde(default = "on")]
     pub delegation: bool,
     #[serde(default = "on")]
     pub retry: bool,
-    #[serde(default)]
+    #[serde(default = "on")]
     pub budget: bool,
 }
 
@@ -36,12 +37,12 @@ fn on() -> bool {
 impl Default for TurnSwitches {
     fn default() -> Self {
         Self {
-            routine: false,
-            review: false,
-            goal: false,
-            delegation: false,
+            routine: true,
+            review: true,
+            goal: true,
+            delegation: true,
             retry: true,
-            budget: false,
+            budget: true,
         }
     }
 }
@@ -59,12 +60,6 @@ impl TurnSwitches {
             TurnOrigin::Budget => self.budget,
         }
     }
-
-    /// The origins whose switch is on, other than `Retry`: each needs a
-    /// daily limit of turns.
-    pub fn need_a_limit(&self) -> bool {
-        self.routine || self.review || self.goal || self.delegation || self.budget
-    }
 }
 
 /// What the daemon may start on its own for one bot, and how much of it a
@@ -73,8 +68,9 @@ impl TurnSwitches {
 pub struct HarnessSettings {
     #[serde(default)]
     pub switches: TurnSwitches,
-    /// The turns the daemon may start for the bot in one local day. A switch
-    /// other than `retry` turns on only once it is set.
+    /// The turns the daemon may start for the bot in one local day. Optional:
+    /// empty is no limit, a guard against a runaway cost and not a
+    /// permission.
     #[serde(default)]
     pub daily_turn_limit: Option<u32>,
     /// The tokens the daemon-started turns of one local day may consume, as
@@ -198,24 +194,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_bot_retries_and_starts_nothing_else() {
+    fn a_new_bot_has_every_switch_on_and_no_limit() {
         let settings: HarnessSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings, HarnessSettings::default());
         let switches = settings.switches;
-        assert!(switches.retry);
         for origin in [
+            TurnOrigin::User,
             TurnOrigin::Routine,
             TurnOrigin::Review,
             TurnOrigin::Goal,
             TurnOrigin::Delegation,
+            TurnOrigin::Retry,
             TurnOrigin::Budget,
         ] {
-            assert!(!switches.allows(origin), "{origin:?}");
+            assert!(switches.allows(origin), "{origin:?}");
         }
-        assert!(switches.allows(TurnOrigin::User));
-        assert!(!switches.need_a_limit());
         assert!(!settings.verification_reminder);
         assert_eq!(settings.daily_turn_limit, None);
+        assert_eq!(settings.daily_token_limit, None);
+    }
+
+    #[test]
+    fn a_stored_switch_reads_as_written_and_a_missing_one_as_on() {
+        let settings: HarnessSettings =
+            serde_json::from_str(r#"{"switches":{"review":false},"daily_turn_limit":5}"#).unwrap();
+        assert!(!settings.switches.review);
+        assert!(settings.switches.routine);
+        assert!(settings.switches.goal);
+        assert!(settings.switches.delegation);
+        assert!(settings.switches.retry);
+        assert!(settings.switches.budget);
+        assert_eq!(settings.daily_turn_limit, Some(5));
     }
 
     #[test]

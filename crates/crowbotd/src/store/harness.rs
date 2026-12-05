@@ -110,6 +110,50 @@ impl Store {
         }
     }
 
+    /// Turns every switch on in the settings that hold no daily limit of
+    /// turns (schema step 23). Before it, a switch other than `retry` needed
+    /// that limit, so such a bot held its switches off whatever its owner
+    /// wanted; settings with a limit stay as stored, since their owner could
+    /// have turned a switch off on purpose. Settings that do not parse are
+    /// left as they are, and every other field of a row is kept as written.
+    pub(super) fn turn_forced_switches_on(&self) -> Result<(), StoreError> {
+        let rows = {
+            let mut statement = self
+                .connection
+                .prepare("SELECT bot_id, settings FROM harness_settings")?;
+            statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (bot_id, json) in rows {
+            let Ok(serde_json::Value::Object(mut settings)) = serde_json::from_str(&json) else {
+                continue;
+            };
+            if settings
+                .get("daily_turn_limit")
+                .is_some_and(|limit| !limit.is_null())
+            {
+                continue;
+            }
+            let switches = settings
+                .entry("switches")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let Some(switches) = switches.as_object_mut() else {
+                continue;
+            };
+            for name in ["routine", "review", "goal", "delegation", "retry", "budget"] {
+                switches.insert(name.to_owned(), serde_json::Value::Bool(true));
+            }
+            self.connection.execute(
+                "UPDATE harness_settings SET settings = ?2 WHERE bot_id = ?1",
+                params![bot_id, serde_json::Value::Object(settings).to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Stores the settings of a bot. `false` means the bot does not exist.
     pub fn set_harness_settings(
         &self,
@@ -342,7 +386,7 @@ mod tests {
             HarnessSettings::default()
         );
         let mut settings = HarnessSettings::default();
-        settings.switches.review = true;
+        settings.switches.review = false;
         settings.daily_turn_limit = Some(4);
         assert!(store.set_harness_settings(bot, &settings).unwrap());
         assert_eq!(store.harness_settings(bot).unwrap(), settings);

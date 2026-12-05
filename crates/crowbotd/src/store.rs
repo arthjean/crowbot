@@ -40,7 +40,7 @@ use crowbot_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 const TITLE_LENGTH: usize = 80;
 
 /// Streamed text waits at most this long in memory before it reaches the database.
@@ -842,6 +842,9 @@ impl Store {
         }
         if version < 22 {
             transaction.execute_batch(SCHEMA_V22)?;
+        }
+        if version < 23 {
+            self.turn_forced_switches_on()?;
         }
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
@@ -2211,6 +2214,91 @@ mod tests {
     }
 
     #[test]
+    fn a_version_22_database_turns_on_the_switches_the_old_rule_forced_off() {
+        let connection = Connection::open_in_memory().unwrap();
+        for schema in [
+            SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+            SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15,
+            SCHEMA_V16, SCHEMA_V17, SCHEMA_V18, SCHEMA_V19, SCHEMA_V20, SCHEMA_V21, SCHEMA_V22,
+        ] {
+            connection.execute_batch(schema).unwrap();
+        }
+        connection.pragma_update(None, "user_version", 22).unwrap();
+        let off = r#"{"switches":{"routine":false,"review":false,"goal":false,"delegation":false,"retry":true,"budget":false}"#;
+        connection
+            .execute_batch(&format!(
+                r##"INSERT INTO bots (name, avatar_color, avatar_glyph, provider, workspace, permission_level, created_at_ms)
+                    VALUES ('Atlas', '#3b82f6', 'A', 'claude', '/work', 'ask_first', 5),
+                        ('Owl', '#10b981', 'O', 'claude', '/work', 'full_access', 6),
+                        ('Fox', '#e8483f', 'F', 'claude', '/work', 'ask_first', 7),
+                        ('Elk', '#e8483f', 'E', 'claude', '/work', 'ask_first', 8);
+                 INSERT INTO conversations (bot_id, provider, cwd, created_at_ms)
+                    VALUES (1, 'claude', '/work', 9);
+                 INSERT INTO harness_settings (bot_id, settings) VALUES
+                    (1, '{off},"daily_turn_limit":null,"daily_token_limit":900,"verification_reminder":true}}'),
+                    (2, '{off},"daily_turn_limit":12,"daily_token_limit":null,"verification_reminder":false}}'),
+                    (3, 'not json'),
+                    (4, '{{"verification_reminder":true}}');
+                 INSERT INTO routines (bot_id, conversation_id, name, schedule, prompt, skills,
+                        state, next_ms, created_at_ms, updated_at_ms)
+                    VALUES (1, 1, 'Morning', '{{"kind":"once","at_ms":99}}', 'go', '[]', 'paused', 99, 9, 9);"##
+            ))
+            .unwrap();
+        let before: Vec<String> = ["2", "3"]
+            .iter()
+            .map(|id| {
+                connection
+                    .query_row(
+                        "SELECT settings FROM harness_settings WHERE bot_id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let store = Store::from_connection(connection).unwrap();
+        assert_eq!(version(&store), SCHEMA_VERSION);
+        let forced = store.harness_settings(1).unwrap();
+        assert_eq!(forced.switches, crowbot_protocol::TurnSwitches::default());
+        assert_eq!(forced.daily_turn_limit, None);
+        assert_eq!(forced.daily_token_limit, Some(900));
+        assert!(forced.verification_reminder);
+        let empty = store.harness_settings(4).unwrap();
+        assert_eq!(empty.switches, crowbot_protocol::TurnSwitches::default());
+        assert!(empty.verification_reminder);
+        let after: Vec<String> = [2, 3]
+            .iter()
+            .map(|id| {
+                store
+                    .connection
+                    .query_row(
+                        "SELECT settings FROM harness_settings WHERE bot_id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(after, before);
+        assert!(!store.harness_settings(2).unwrap().switches.review);
+        let levels: Vec<_> = store
+            .bots()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.bot.permission_level)
+            .collect();
+        use crowbot_protocol::PermissionLevel::{AskFirst, FullAccess};
+        assert_eq!(levels, [AskFirst, FullAccess, AskFirst, AskFirst]);
+        let state: String = store
+            .connection
+            .query_row("SELECT state FROM routines WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "paused");
+    }
+
+    #[test]
     fn a_version_4_database_gains_drafts_and_keeps_its_rows() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(SCHEMA_V1).unwrap();
@@ -2292,6 +2380,14 @@ mod tests {
 
     #[test]
     fn a_database_from_a_newer_daemon_is_refused() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(matches!(
+            Store::from_connection(connection),
+            Err(StoreError::NewerSchema(24))
+        ));
         let connection = Connection::open_in_memory().unwrap();
         connection.pragma_update(None, "user_version", 99).unwrap();
         assert!(matches!(

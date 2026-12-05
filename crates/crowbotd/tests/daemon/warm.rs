@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crowbot_protocol::{
     BotDraft, BotPatch, ClientMessage, Event, FailureCause, MemoryOperation, MemoryScope,
-    ProviderState, ServerMessage,
+    PermissionLevel, ProviderState, ServerMessage,
 };
 use serde_json::json;
 
@@ -329,6 +329,7 @@ async fn opening_a_conversation_downloads_no_runtime() {
         .create_bot(BotDraft {
             name: "Crow".to_owned(),
             provider: Some("claude".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;

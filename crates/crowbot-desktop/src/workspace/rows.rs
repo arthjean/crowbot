@@ -1394,6 +1394,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stored_pause_for_want_of_a_daily_limit_reads_as_before() {
+        let stored =
+            r#"{"type":"routine_paused","data":{"routine_id":4,"cause":"no_daily_limit"}}"#;
+        let Ok(crowbot_protocol::Event::RoutinePaused { cause, .. }) = serde_json::from_str(stored)
+        else {
+            panic!("the stored event does not read");
+        };
+        assert_eq!(cause, RoutinePause::NoDailyLimit);
+        assert_eq!(
+            routine_paused_text(cause),
+            "Crow Bot paused this routine: the bot has no daily limit of turns."
+        );
+    }
+
+    #[test]
     fn a_day_reads_as_today_yesterday_or_its_date() {
         let now = Local
             .with_ymd_and_hms(2026, 11, 14, 15, 0, 0)

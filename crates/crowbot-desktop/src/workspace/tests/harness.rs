@@ -12,7 +12,9 @@ use crowbot_protocol::{
 };
 
 use super::*;
-use crate::workspace::bot_pages::{PanelPage, proposal_lines, usage_detail};
+use crate::workspace::bot_pages::{
+    LIMIT_HELP, PanelPage, SWITCHES_NOTE, proposal_lines, usage_detail,
+};
 
 const BOT: i64 = 1;
 
@@ -884,7 +886,7 @@ fn a_refused_routine_action_shows_the_daemons_message_and_keeps_the_list(cx: &mu
     assert_eq!(notice(&workspace, cx), None);
     assert!(shown(cx, "routine-7"));
 
-    // A resume refused for want of a daily limit says so too.
+    // A resume the daemon refuses on the field of the limit says so too.
     click(cx, "routine-toggle-7");
     let limit =
         "Set how many turns Crow Bot may start on its own each day before you resume a routine.";
@@ -1169,43 +1171,99 @@ fn the_autonomy_page_has_a_switch_per_origin_and_a_daily_limit(cx: &mut TestAppC
         assert!(shown(cx, selector), "{selector}");
     }
 
-    // With no daily limit the daemon refuses the switch: the field of the
-    // limit is marked and the switch stays off.
-    click(cx, "switch-routine");
-    let asked = HarnessSettings {
-        switches: TurnSwitches {
-            routine: true,
-            ..TurnSwitches::default()
-        },
-        ..HarnessSettings::default()
-    };
-    assert_eq!(
-        daemon.sent(),
-        [ClientMessage::SetHarnessSettings {
-            bot_id: BOT,
-            settings: asked,
-        }]
-    );
-    daemon.tell(
-        ServerMessage::InvalidField {
-            field: "daily_turn_limit".to_owned(),
-            message:
-                "Set how many turns Crow Bot may start on its own each day before you turn this on."
-                    .to_owned(),
-        },
-        cx,
-    );
-    assert!(shown(cx, "autonomy-limit-error"));
-    assert!(!shown(cx, "page-refusal"), "the field holds the refusal");
+    // The page tells the limit is optional, and no switch needs it.
+    assert!(LIMIT_HELP.contains("Empty means no limit"), "{LIMIT_HELP}");
+    for text in [LIMIT_HELP, SWITCHES_NOTE] {
+        assert!(!text.contains("needs a daily limit"), "{text}");
+        assert!(!text.contains("none but retries"), "{text}");
+    }
     let routine_on = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |this, _| {
             this.panel.data.harness.unwrap().switches.routine
         })
     };
+    assert!(routine_on(cx));
+
+    // With the limit empty, a switch turned off and on again is stored as
+    // asked, and no error shows under the field.
+    let off = HarnessSettings {
+        switches: TurnSwitches {
+            routine: false,
+            ..TurnSwitches::default()
+        },
+        ..HarnessSettings::default()
+    };
+    click(cx, "switch-routine");
+    assert_eq!(
+        daemon.sent(),
+        [ClientMessage::SetHarnessSettings {
+            bot_id: BOT,
+            settings: off,
+        }]
+    );
+    daemon.tell(
+        ServerMessage::HarnessSettings {
+            bot_id: BOT,
+            settings: off,
+        },
+        cx,
+    );
     assert!(!routine_on(cx));
+    click(cx, "switch-routine");
+    assert_eq!(
+        daemon.sent(),
+        [ClientMessage::SetHarnessSettings {
+            bot_id: BOT,
+            settings: HarnessSettings::default(),
+        }]
+    );
+    daemon.tell(
+        ServerMessage::HarnessSettings {
+            bot_id: BOT,
+            settings: HarnessSettings::default(),
+        },
+        cx,
+    );
+    assert!(routine_on(cx));
+    assert!(!shown(cx, "autonomy-limit-error"));
+    assert!(!shown(cx, "page-refusal"));
+
+    // A limit over the highest one is refused under the field, and the
+    // switches stay as they were.
+    click(cx, "autonomy-limit");
+    cx.simulate_input("10001");
+    press_enter(cx);
+    assert_eq!(
+        daemon.sent(),
+        [ClientMessage::SetHarnessSettings {
+            bot_id: BOT,
+            settings: HarnessSettings {
+                daily_turn_limit: Some(10_001),
+                ..HarnessSettings::default()
+            },
+        }]
+    );
+    daemon.tell(
+        ServerMessage::InvalidField {
+            field: "daily_turn_limit".to_owned(),
+            message: "A daily limit of turns is between 1 and 10000.".to_owned(),
+        },
+        cx,
+    );
+    assert!(shown(cx, "autonomy-limit-error"));
+    assert!(!shown(cx, "page-refusal"), "the field holds the refusal");
+    assert_eq!(
+        workspace.read_with(cx, |this, _| this.panel.data.harness),
+        Some(HarnessSettings::default())
+    );
 
     // A limit typed in the field is saved with Enter.
     click(cx, "autonomy-limit");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
     cx.simulate_input("20");
     press_enter(cx);
     let limited = HarnessSettings {
@@ -1234,7 +1292,7 @@ fn the_autonomy_page_has_a_switch_per_origin_and_a_daily_limit(cx: &mut TestAppC
             bot_id: BOT,
             settings: HarnessSettings {
                 switches: TurnSwitches {
-                    routine: true,
+                    routine: false,
                     ..TurnSwitches::default()
                 },
                 ..limited

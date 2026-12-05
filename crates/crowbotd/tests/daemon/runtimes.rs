@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crowbot_protocol::{
-    BotDraft, ClientMessage, Event, ProviderState, ProviderStatus, ServerMessage, TurnEnd,
+    BotDraft, ClientMessage, Event, PermissionLevel, ProviderState, ProviderStatus, ServerMessage,
+    TurnEnd,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -203,6 +204,7 @@ async fn claude_bot(client: &mut Client) -> i64 {
     let bot = client
         .create_bot(BotDraft {
             name: "Atlas".to_owned(),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -658,6 +660,7 @@ async fn a_codex_turn_on_a_computer_without_user_namespaces_names_the_cause() {
         .create_bot(BotDraft {
             name: "Atlas".to_owned(),
             provider: Some("codex".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -821,6 +824,7 @@ async fn the_codex_runtime_is_codex_alone_started_with_app_server_and_an_old_ada
         .create_bot(BotDraft {
             name: "Atlas".to_owned(),
             provider: Some("codex".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;

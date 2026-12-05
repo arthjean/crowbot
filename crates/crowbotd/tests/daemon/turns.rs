@@ -373,6 +373,8 @@ async fn a_turn_over_its_bot_s_tool_call_limit_is_stopped() {
     let (bot_id, id) = (bot.bot.id, bot.current_conversation_id);
     assert_eq!(bot.bot.tool_call_limit, None);
     client.open(id).await;
+    // No summary follows a stopped turn: this test reads the turn alone.
+    client.quiet(bot_id).await;
 
     // With no limit, a turn makes as many calls as it wants.
     assert_eq!(

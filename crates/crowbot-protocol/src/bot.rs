@@ -24,9 +24,10 @@ pub const AVATAR_COLORS: [&str; 17] = [
 #[serde(rename_all = "snake_case")]
 pub enum PermissionLevel {
     /// Every gated action waits for a person.
-    #[default]
     AskFirst,
-    /// The daemon allows each gated action once, on its own.
+    /// The daemon allows each gated action once, on its own. A new bot's
+    /// level.
+    #[default]
     FullAccess,
 }
 
@@ -321,11 +322,11 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_needs_only_a_name_and_a_new_bot_asks_first() {
+    fn a_draft_needs_only_a_name_and_a_new_bot_has_full_access() {
         let draft: BotDraft = serde_json::from_str(r#"{"name":"Atlas"}"#).unwrap();
         assert_eq!(draft.name, "Atlas");
         assert_eq!(draft.permission_level, None);
-        assert_eq!(PermissionLevel::default(), PermissionLevel::AskFirst);
+        assert_eq!(PermissionLevel::default(), PermissionLevel::FullAccess);
     }
 
     #[test]

@@ -225,6 +225,60 @@ async fn full_access_does_not_allow_a_cut_request_and_a_person_can_only_decline_
     assert_eq!(reply(&events), "outcome=allow");
 }
 
+// US-001 of the autonomy PRD: a new bot's level.
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bot_created_with_no_level_runs_on_full_access_and_the_floors_still_refuse() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let created = client
+        .create_bot(BotDraft {
+            name: "Atlas".to_owned(),
+            ..BotDraft::default()
+        })
+        .await;
+    assert_eq!(created.bot.permission_level, PermissionLevel::FullAccess);
+    let conversation = created.current_conversation_id;
+    client.open(conversation).await;
+    // A gated request no floor refuses is allowed by the level, and no
+    // client answers it.
+    let events = turn(&mut client, conversation, "ask rm -rf build").await;
+    assert!(!asked(&events), "{events:?}");
+    assert_eq!(
+        resolutions(&events),
+        [(
+            ApprovalDecision::Allowed,
+            Some(ApprovalReason::PermissionLevel)
+        )]
+    );
+    // One a floor refuses is declined with the floor's reason.
+    let events = turn(&mut client, conversation, "ask rm -rf /").await;
+    assert!(!asked(&events), "{events:?}");
+    assert_eq!(
+        resolutions(&events),
+        [(ApprovalDecision::Declined, Some(ApprovalReason::Floor))]
+    );
+
+    // Ask first named in the draft is kept, and a copy keeps it.
+    let careful = client
+        .create_bot(BotDraft {
+            name: "Careful".to_owned(),
+            permission_level: Some(PermissionLevel::AskFirst),
+            ..BotDraft::default()
+        })
+        .await;
+    assert_eq!(careful.bot.permission_level, PermissionLevel::AskFirst);
+    client
+        .send(ClientMessage::DuplicateBot {
+            bot_id: careful.bot.id,
+        })
+        .await;
+    let copy = client.until_created().await;
+    assert_ne!(copy.bot.id, careful.bot.id);
+    assert_eq!(copy.bot.permission_level, PermissionLevel::AskFirst);
+}
+
 // US-014: built-in refusals.
 
 #[cfg(unix)]

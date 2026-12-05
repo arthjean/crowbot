@@ -481,7 +481,7 @@ impl Workspace {
             provider: String::new(),
             model: None,
             effort: None,
-            permission_level: PermissionLevel::AskFirst,
+            permission_level: PermissionLevel::default(),
             tool_call_limit: None,
             workspace: String::new(),
             pinned: false,

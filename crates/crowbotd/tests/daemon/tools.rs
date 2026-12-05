@@ -937,6 +937,7 @@ async fn real_providers_call_a_daemon_tool_through_the_bridge() {
             .create_bot(BotDraft {
                 name: format!("Real {provider}"),
                 provider: Some(provider.to_owned()),
+                permission_level: Some(PermissionLevel::AskFirst),
                 ..BotDraft::default()
             })
             .await;

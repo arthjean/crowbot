@@ -335,21 +335,13 @@ impl Daemon {
     }
 
     /// Creates a routine as a person, in a conversation of its own, and turns
-    /// the bot's `routine` switch on. Refused while the bot has no daily
-    /// limit of turns: no default limit is invented.
+    /// the bot's `routine` switch on.
     pub fn create_routine(&self, bot_id: i64, draft: RoutineDraft) -> Result<i64, Refusal> {
         let now = clock::now_ms();
         let created = self.store.with(|store| {
             let Some(bot) = store.bot(bot_id)? else {
                 return Ok(Err(Refusal::Other(missing_bot(bot_id))));
             };
-            let settings = store.harness_settings(bot_id)?;
-            if settings.daily_turn_limit.is_none() {
-                return Ok(Err(invalid(
-                    "daily_turn_limit",
-                    "Set how many turns Crow Bot may start on its own each day before you create a routine.",
-                )));
-            }
             let planned = match routines::plan(
                 store,
                 bot_id,
@@ -377,7 +369,7 @@ impl Daemon {
 
     /// Pauses or resumes a routine, as a person. A routine resumed is next
     /// due at its first occurrence after now, and turns the bot's `routine`
-    /// switch on: it needs the daily limit of turns.
+    /// switch on.
     pub fn set_routine_state(
         &self,
         routine_id: i64,
@@ -402,13 +394,6 @@ impl Daemon {
                         return Ok(Err(Refusal::Other(
                             "This routine ran once, or missed its only occurrence: create another one."
                                 .to_owned(),
-                        )));
-                    }
-                    let settings = store.harness_settings(routine.bot_id)?;
-                    if settings.daily_turn_limit.is_none() {
-                        return Ok(Err(invalid(
-                            "daily_turn_limit",
-                            "Set how many turns Crow Bot may start on its own each day before you resume a routine.",
                         )));
                     }
                     if routine.state == RoutineState::Paused {

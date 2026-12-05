@@ -30,6 +30,11 @@ use crate::ui::{self, ButtonKind};
 const UNREACHABLE: &str = "The daemon cannot be reached.";
 /// The field of a refusal that belongs to the daily limit of turns.
 const LIMIT_FIELD: &str = "daily_turn_limit";
+/// What the field of the daily limit of turns is for: a cap, optional.
+pub(super) const LIMIT_HELP: &str =
+    "The most turns Crow Bot may start on its own for this bot each day. Empty means no limit.";
+/// What the switches start, read under them.
+pub(super) const SWITCHES_NOTE: &str = "A message you send always starts a turn. The daily limit is optional: it only caps the turns these switches start.";
 /// The origins whose switch a person sets, in the order the page lists them.
 const SWITCHED: [TurnOrigin; 6] = [
     TurnOrigin::Routine,
@@ -2132,23 +2137,18 @@ impl Workspace {
                                 .flex()
                                 .flex_col()
                                 .child(div().font_weight(FontWeight::MEDIUM).child("Turns a day"))
-                                .child(secondary(
-                                    "The most turns Crow Bot may start on its own for this bot each day. Empty means none but retries.",
-                                    theme,
-                                )),
+                                .child(secondary(LIMIT_HELP, theme)),
                         )
-                        .child(
-                            div().flex_none().w(layout::PANEL_NUMBER_FIELD).child(
-                                self.input_box(
-                                    "autonomy-limit",
-                                    &self.panel_limit,
-                                    limit_error.is_some(),
-                                    theme,
-                                    window,
-                                    cx,
-                                ),
+                        .child(div().flex_none().w(layout::PANEL_NUMBER_FIELD).child(
+                            self.input_box(
+                                "autonomy-limit",
+                                &self.panel_limit,
+                                limit_error.is_some(),
+                                theme,
+                                window,
+                                cx,
                             ),
-                        ),
+                        )),
                 ),
             )
             .children(limit_error.map(|message| {
@@ -2189,10 +2189,7 @@ impl Workspace {
         vec![
             group("Daily limit", limit, theme).into_any_element(),
             group("Crow Bot may start", rows_card(rows, theme), theme)
-                .child(secondary(
-                    "A message you send always starts a turn. Each switch but Retries needs a daily limit.",
-                    theme,
-                ))
+                .child(secondary(SWITCHES_NOTE, theme))
                 .into_any_element(),
             group("Goals", rows_card(vec![reminder], theme), theme).into_any_element(),
         ]

@@ -8,7 +8,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crowbot_protocol::{
-    BotDraft, BotPatch, ClientMessage, ConversationSummary, Event, ServerMessage, TurnEnd,
+    BotDraft, BotPatch, ClientMessage, ConversationSummary, Event, PermissionLevel, ServerMessage,
+    TurnEnd,
 };
 
 use crate::providers::{self, conversation_on, field, ready};
@@ -347,6 +348,7 @@ async fn an_agent_that_takes_session_options_gets_the_model_in_session_new() {
         .create_bot(BotDraft {
             name: "Ada".to_owned(),
             model: Some("smart".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -383,6 +385,7 @@ async fn an_agent_that_takes_session_options_gets_the_level_in_session_new() {
             provider: Some(GROK.to_owned()),
             model: Some("grok-smart".to_owned()),
             effort: Some("low".to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -446,6 +449,7 @@ async fn a_new_bot_folder_starts_a_new_grok_host_and_the_old_one_drains() {
         .create_bot(BotDraft {
             name: "Newcomer".to_owned(),
             provider: Some(GROK.to_owned()),
+            permission_level: Some(PermissionLevel::AskFirst),
             ..BotDraft::default()
         })
         .await;
@@ -723,6 +727,7 @@ async fn a_grok_host_starts_as_grok_did_and_names_every_bots_folder() {
                 .create_bot(BotDraft {
                     name: name.to_owned(),
                     provider: Some(GROK.to_owned()),
+                    permission_level: Some(PermissionLevel::AskFirst),
                     ..BotDraft::default()
                 })
                 .await,
