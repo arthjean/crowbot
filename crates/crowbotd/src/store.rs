@@ -23,7 +23,7 @@ pub use goals::{GoalRow, Verdict};
 pub use harness::TurnEndKind;
 pub use memory::{MemoryWriter, OperationResult};
 pub use reviews::{ReviewChanges, ReviewMark, ReviewRow, Work, WorkEvent};
-pub use routines::{Fire, NewRoutine, RoutineRow, RunEnd};
+pub use routines::{Fire, NewRoutine, RoutineRow, RunEnd, RunRow};
 pub use search::{HistoryConversation, HistorySearch, HistoryWindow};
 pub use sessions::{ProviderSession, ProviderSetting, session_fingerprint};
 pub use skills::{Expected, SkillPlan, SkillRow, SkillWriter, changed as skill_changed};
@@ -1389,6 +1389,7 @@ fn kind(event: &Event) -> &'static str {
         Event::RoutineChanged { .. } => "routine_changed",
         Event::RoutineMissed { .. } => "routine_missed",
         Event::RoutinePaused { .. } => "routine_paused",
+        Event::RoutineScriptRecorded { .. } => "routine_script_recorded",
         Event::CheckpointSkipped { .. } => "checkpoint_skipped",
         Event::CheckpointRestored { .. } => "checkpoint_restored",
         Event::DelegationStarted { .. } => "delegation_started",

@@ -184,26 +184,40 @@ pub struct Mutation {
     review: Option<Review>,
 }
 
-/// What a person reads before a change that only a person may allow is
-/// applied: no permission level and no rule answers it.
+/// The request a change raises before it is applied: what a person reads
+/// when one answers it, and whether only a person may.
 pub struct Review {
     pub title: String,
     pub target: String,
+    /// Only a person answers it, whatever the bot's level and rules.
+    pub person: bool,
 }
 
 impl Mutation {
     /// The change waits for a person, who reads `target` and allows it or
     /// not, whatever the bot's level and rules.
-    pub fn for_person(mut self, title: &str, target: String) -> Self {
+    pub fn for_person(self, title: &str, target: String) -> Self {
+        self.reviewed(title, target, true)
+    }
+
+    /// The change raises an ordinary request, answered by the floors, the
+    /// bot's rules, and its level: at once on Full access, by a person who
+    /// reads `target` on Ask first.
+    pub fn for_level(self, title: &str, target: String) -> Self {
+        self.reviewed(title, target, false)
+    }
+
+    fn reviewed(mut self, title: &str, target: String, person: bool) -> Self {
         self.review = Some(Review {
             title: title.to_owned(),
             target,
+            person,
         });
         self
     }
 
-    /// What a person reads before the change applies, when one must allow
-    /// it.
+    /// The request the change raises before it applies, when it raises
+    /// one.
     pub fn take_review(&mut self) -> Option<Review> {
         self.review.take()
     }

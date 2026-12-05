@@ -132,7 +132,7 @@ pub enum Event {
         skills: Vec<SkillChange>,
     },
     /// A routine of the bot was created or changed, through the `schedule`
-    /// tool and with a person's approval.
+    /// tool, as the bot's level or a person allowed it.
     RoutineChanged {
         routine_id: i64,
         name: String,
@@ -150,6 +150,14 @@ pub enum Event {
         routine_id: i64,
         cause: RoutinePause,
     },
+    /// The guard script of this conversation's routine changed, and the
+    /// daemon recorded its new content, on Full access, before running it.
+    /// Each hash is the lowercase hexadecimal SHA-256 of the file alone.
+    RoutineScriptRecorded {
+        routine_id: i64,
+        previous_hash: String,
+        hash: String,
+    },
     /// The daemon could not record the bot's folder at this moment: the
     /// turn runs on, and what it changes cannot be put back from here.
     CheckpointSkipped {
@@ -160,7 +168,7 @@ pub enum Event {
         path: Option<String>,
         message: String,
     },
-    /// A person allowed a delegation: the conversation
+    /// This conversation delegated, as its bot's level allowed: the conversation
     /// `child_conversation_id`, of the bot `bot_id`, works on the goal, and
     /// its result comes back to this conversation as a queued message.
     DelegationStarted {

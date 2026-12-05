@@ -9,9 +9,9 @@
 use std::time::{Duration, Instant};
 
 use crowbot_protocol::{
-    ApprovalClosure, ApprovalDecision, BotPatch, BotState, ClientMessage, ConversationSnapshot,
-    Event, HarnessSettings, Interruption, PermissionLevel, QueueState, ServerMessage, TurnEnd,
-    TurnOrigin, UserMessage,
+    ApprovalClosure, ApprovalDecision, ApprovalReason, BotPatch, BotState, ClientMessage,
+    ConversationSnapshot, Event, HarnessSettings, Interruption, PermissionLevel, QueueState,
+    ServerMessage, TurnEnd, TurnOrigin, UserMessage,
 };
 use serde_json::{Value, json};
 
@@ -156,8 +156,42 @@ async fn delegate(client: &mut Client, parent: i64, arguments: Value) -> (i64, S
             _ => {}
         }
     }
-    assert!(reply.contains("allowed the delegation"), "{reply}");
+    assert!(reply.contains("call=Done: the conversation"), "{reply}");
     (child.expect("the delegation started"), target)
+}
+
+/// The parent, on Full access, calls `delegate`, which the level allows
+/// with no client answering; the parent's turn ends: the child's id.
+async fn delegate_at_once(client: &mut Client, parent: i64, arguments: Value) -> i64 {
+    client.say(parent, &delegate_call(&arguments)).await;
+    let mut child = None;
+    let mut reply = String::new();
+    let mut resolved = None;
+    loop {
+        match event_of(client.next().await, parent) {
+            Some(Event::ApprovalRequested { .. }) => {}
+            Some(Event::ApprovalResolved {
+                decision, reason, ..
+            }) => resolved = Some((decision, reason)),
+            Some(Event::DelegationStarted {
+                child_conversation_id,
+                ..
+            }) => child = Some(child_conversation_id),
+            Some(Event::MessageText(text)) => reply.push_str(&text),
+            Some(event) if event.ends_turn() => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        resolved,
+        Some((
+            ApprovalDecision::Allowed,
+            Some(ApprovalReason::PermissionLevel)
+        ))
+    );
+    assert!(reply.contains("call=Done: the conversation"), "{reply}");
+    assert!(!reply.contains("The user allowed"), "{reply}");
+    child.expect("the delegation started")
 }
 
 /// Reads until the parent starts the turn a delegation's result is, and
@@ -248,9 +282,7 @@ async fn a_person_allows_a_delegation_whose_value_comes_back_to_the_parent() {
     let mut client = daemon.client().await;
     let (bot_id, parent) = bot(&mut client, "Ada").await;
     limit(&mut client, bot_id, Some(50)).await;
-    // Full access answers every other request: not this one.
-    level(&mut client, bot_id, PermissionLevel::FullAccess).await;
-    delegation_off(&mut client, bot_id).await;
+    let before = settings(&mut client, bot_id).await;
     let goal = r#"mcpcall delegation_result {"value":{"count":3}}"#;
     let arguments = json!({ "task": goal, "context": "The folder holds notes." });
     client.say(parent, &delegate_call(&arguments)).await;
@@ -259,11 +291,8 @@ async fn a_person_allows_a_delegation_whose_value_comes_back_to_the_parent() {
         target.starts_with("Delegate a task to a new conversation of this bot."),
         "{target}"
     );
-    assert!(target.contains("permission level: Full access"), "{target}");
-    assert!(
-        target.contains("start delegated turns on its own"),
-        "{target}"
-    );
+    assert!(target.contains("permission level: Ask first"), "{target}");
+    assert!(!target.contains("start delegated turns"), "{target}");
     assert!(
         target.contains("Context:\nThe folder holds notes."),
         "{target}"
@@ -282,7 +311,8 @@ async fn a_person_allows_a_delegation_whose_value_comes_back_to_the_parent() {
         })
         .await;
     let (reply, _) = until_turn(&mut client, parent).await;
-    assert!(reply.contains("allowed the delegation"), "{reply}");
+    assert!(reply.contains("call=Done: the conversation"), "{reply}");
+    assert!(!reply.contains("The user allowed"), "{reply}");
     // The value comes back as a message of origin `Delegation`.
     let result = until_result(&mut client, parent).await;
     assert!(result.starts_with(DELEGATION_RETURN), "{result}");
@@ -296,7 +326,8 @@ async fn a_person_allows_a_delegation_whose_value_comes_back_to_the_parent() {
     until_turn(&mut client, parent).await;
     let snapshot = client.open(parent).await;
     assert_eq!(delegated_texts(&snapshot).len(), 1);
-    assert!(settings(&mut client, bot_id).await.switches.delegation);
+    // Allowing it changed no switch.
+    assert_eq!(settings(&mut client, bot_id).await, before);
     let listed = client.conversations(bot_id).await;
     let summary = listed.iter().find(|summary| summary.id == child).unwrap();
     assert_eq!(summary.parent_conversation_id, Some(parent));
@@ -349,12 +380,17 @@ async fn two_bots_with_no_daily_limit_delegate() {
     for bot_id in [ada, bea] {
         assert_eq!(settings(&mut client, bot_id).await.daily_turn_limit, None);
     }
-    let (child, _) = delegate(
+    let (child, target) = delegate(
         &mut client,
         parent,
         json!({ "task": "say done", "bot": "bea" }),
     )
     .await;
+    assert!(
+        target.contains("new conversation of the bot \u{201c}Bea\u{201d}"),
+        "{target}"
+    );
+    assert!(target.contains("permission level: Ask first"), "{target}");
     assert!(
         client
             .conversations(bea)
@@ -373,19 +409,24 @@ async fn a_child_of_another_bot_runs_on_that_bot_s_level_and_asks_its_clients() 
     for bot_id in [ada, bea] {
         limit(&mut client, bot_id, Some(50)).await;
     }
-    // Bea asks first; Ada, the bot that delegates, has Full access.
+    // Bea asks first; Ada, the bot that delegates, has Full access, so
+    // her call needs no person.
     level(&mut client, ada, PermissionLevel::FullAccess).await;
-    let (child, target) = delegate(
+    let before = [
+        settings(&mut client, ada).await,
+        settings(&mut client, bea).await,
+    ];
+    let child = delegate_at_once(
         &mut client,
         parent,
         json!({ "task": "ask echo hi", "bot": "bea" }),
     )
     .await;
-    assert!(
-        target.contains("new conversation of the bot \u{201c}Bea\u{201d}"),
-        "{target}"
-    );
-    assert!(target.contains("permission level: Ask first"), "{target}");
+    let after = [
+        settings(&mut client, ada).await,
+        settings(&mut client, bea).await,
+    ];
+    assert_eq!(after, before);
     let summary = client
         .conversations(bea)
         .await
@@ -393,7 +434,6 @@ async fn a_child_of_another_bot_runs_on_that_bot_s_level_and_asks_its_clients() 
         .find(|summary| summary.id == child)
         .expect("the child is Bea's");
     assert_eq!(summary.parent_conversation_id, Some(parent));
-    assert!(settings(&mut client, bea).await.switches.delegation);
     // The child's request waits for a person, as a request of the child's
     // conversation, whatever the parent's level.
     let snapshot = client.open(child).await;
@@ -913,4 +953,77 @@ async fn opening_a_delegated_conversation_starts_no_session() {
     daemon.spawn();
     let mut client = daemon.client().await;
     crate::warm::opens_without_a_session(&daemon, &mut client, child).await;
+}
+
+/// US-007 of the autonomy PRD: a Delegation switch its owner turned off,
+/// the caller's or the target's, refuses `delegate` before any request,
+/// naming that bot; no tool turns it on.
+#[tokio::test]
+async fn a_delegation_switch_turned_off_refuses_the_call_before_any_request() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (ada, parent) = bot(&mut client, "Ada").await;
+    let bea = client.new_bot("Bea").await.bot.id;
+    level(&mut client, ada, PermissionLevel::FullAccess).await;
+    for (off, named) in [(bea, "Bea"), (ada, "Ada")] {
+        delegation_off(&mut client, off).await;
+        let before = settings(&mut client, off).await;
+        client
+            .say(
+                parent,
+                &delegate_call(&json!({ "task": "say done", "bot": "bea" })),
+            )
+            .await;
+        let mut asked = false;
+        let mut reply = String::new();
+        loop {
+            match event_of(client.next().await, parent) {
+                Some(Event::ApprovalRequested { .. }) => asked = true,
+                Some(Event::MessageText(text)) => reply.push_str(&text),
+                Some(event) if event.ends_turn() => break,
+                _ => {}
+            }
+        }
+        assert!(!asked, "{named}");
+        assert!(
+            reply.contains(&format!(
+                "Delegation is off for {named}: its owner turned the Delegation switch off. Tell the user, who can turn it on in that bot's Autonomy page."
+            )),
+            "{reply}"
+        );
+        assert!(reply.contains("failed=true"), "{reply}");
+        assert_eq!(settings(&mut client, off).await, before);
+    }
+    assert_eq!(client.conversations(bea).await.len(), 1);
+}
+
+/// US-006 and US-007 of the autonomy PRD: the descriptions of `schedule`
+/// and `delegate` say the level answers them, not that the user must allow
+/// the call.
+#[tokio::test]
+async fn schedule_and_delegate_say_the_level_answers_them() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (_, conversation) = bot(&mut client, "Ada").await;
+    let listing = client.ask(conversation, "mcp tools/list").await;
+    let start = listing.find('{').unwrap_or_default();
+    let tools: Value = serde_json::from_str(&listing[start..]).unwrap();
+    for name in ["schedule", "delegate"] {
+        let description = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .and_then(|tool| tool["description"].as_str())
+            .unwrap_or_else(|| panic!("no {name} in {listing}"));
+        assert!(
+            description.contains(
+                "On Full access it applies at once; on Ask first it waits until a person allows it."
+            ),
+            "{description}"
+        );
+        for gone in ["the user allows", "The user reads", "wait until the user"] {
+            assert!(!description.contains(gone), "{description}");
+        }
+    }
 }

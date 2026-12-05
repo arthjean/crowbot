@@ -9,10 +9,11 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crowbot_protocol::{
-    ApprovalDecision, BotPatch, ClientMessage, Event, FailureCause, HarnessSettings,
-    PermissionLevel, Routine, RoutineChangeKind, RoutineDraft, RoutinePause, RoutineState,
-    RoutineStateChange, RunOutcome, Schedule, ServerMessage, SkillAuthor, SkillChangeKind,
-    SkillState, SkillStateChange, SkillSummary, TurnOrigin, TurnSwitches, UserMessage,
+    ApprovalDecision, ApprovalReason, BotPatch, ClientMessage, Event, FailureCause,
+    HarnessSettings, PermissionLevel, Routine, RoutineChangeKind, RoutineDraft, RoutinePause,
+    RoutineState, RoutineStateChange, RunOutcome, Schedule, ServerMessage, SkillAuthor,
+    SkillChangeKind, SkillState, SkillStateChange, SkillSummary, TurnOrigin, TurnSwitches,
+    UserMessage,
 };
 use serde_json::json;
 
@@ -732,22 +733,12 @@ async fn answer(
 }
 
 #[tokio::test]
-async fn a_bot_proposes_a_routine_that_only_a_person_allows() {
+async fn an_ask_first_bot_s_routine_waits_for_a_person() {
     let t0 = start();
     let daemon = Daemon::start_with_clock(t0, None);
     let mut client = daemon.client().await;
     let (bot_id, conversation) = bot(&mut client, "Ada").await;
-    limit(&mut client, bot_id, false).await;
-    // Full access answers every other request: not this one.
-    client
-        .update_bot(
-            bot_id,
-            BotPatch {
-                permission_level: Some(PermissionLevel::FullAccess),
-                ..BotPatch::default()
-            },
-        )
-        .await;
+    let before = settings(&mut client, bot_id).await;
     let arguments = json!({
         "action": "create",
         "name": "Morning report",
@@ -771,10 +762,8 @@ async fn a_bot_proposes_a_routine_that_only_a_person_allows() {
         .unwrap();
     assert_eq!(next.matches("; ").count(), 2, "{next}");
     assert!(target.contains("Prompt:\nsay the report"), "{target}");
-    assert!(
-        target.contains("start this bot's routines on its own"),
-        "{target}"
-    );
+    assert!(!target.contains("start this bot's routines"), "{target}");
+    assert!(!target.contains("daily limit"), "{target}");
     assert!(routines(&mut client, bot_id).await.is_empty());
     answer(
         &mut client,
@@ -784,12 +773,13 @@ async fn a_bot_proposes_a_routine_that_only_a_person_allows() {
     )
     .await;
     let (reply, _) = until_turn(&mut client, conversation).await;
-    assert!(reply.contains("allowed the routine"), "{reply}");
+    assert!(reply.contains("call=Done: the routine"), "{reply}");
+    assert!(!reply.contains("The user allowed"), "{reply}");
     let stored = routines(&mut client, bot_id).await;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].name, "Morning report");
     assert_eq!(stored[0].state, RoutineState::Active);
-    assert!(settings(&mut client, bot_id).await.switches.routine);
+    assert_eq!(settings(&mut client, bot_id).await, before);
     let snapshot = client.open(conversation).await;
     assert!(snapshot.events.iter().any(|timed| matches!(
         &timed.event,
@@ -801,12 +791,182 @@ async fn a_bot_proposes_a_routine_that_only_a_person_allows() {
     )));
 }
 
+/// Reads the conversation until its turn ends: whether a request was
+/// raised, how the daemon resolved one, and the reply.
+async fn until_call_ends(
+    client: &mut Client,
+    conversation: i64,
+) -> (
+    bool,
+    Option<(ApprovalDecision, Option<ApprovalReason>)>,
+    String,
+) {
+    let mut asked = false;
+    let mut resolved = None;
+    let mut reply = String::new();
+    loop {
+        match event_of(client.next().await, conversation) {
+            Some(Event::ApprovalRequested { .. }) => asked = true,
+            Some(Event::ApprovalResolved {
+                decision, reason, ..
+            }) => resolved = Some((decision, reason)),
+            Some(Event::MessageText(text)) => reply.push_str(&text),
+            Some(event) if event.ends_turn() => return (asked, resolved, reply),
+            _ => {}
+        }
+    }
+}
+
+/// US-006 of the autonomy PRD: on Full access a bot creates its routine
+/// with no client answering, and no switch changes.
+#[tokio::test]
+async fn a_full_access_bot_creates_a_routine_with_no_person() {
+    let daemon = Daemon::start_with_clock(start(), None);
+    let mut client = daemon.client().await;
+    let (bot_id, conversation) = bot(&mut client, "Ada").await;
+    client
+        .update_bot(
+            bot_id,
+            BotPatch {
+                permission_level: Some(PermissionLevel::FullAccess),
+                ..BotPatch::default()
+            },
+        )
+        .await;
+    // Another switch off shows that the call turns none of them on.
+    let mut before = settings(&mut client, bot_id).await;
+    before.switches.review = false;
+    client
+        .send(ClientMessage::SetHarnessSettings {
+            bot_id,
+            settings: before,
+        })
+        .await;
+    assert_eq!(until_settings(&mut client, bot_id).await, before);
+    let arguments = json!({
+        "action": "create",
+        "name": "Morning report",
+        "cron": "0 9 * * 1-5",
+        "zone": "Europe/Paris",
+        "prompt": "say the report",
+    });
+    client
+        .say(conversation, &format!("mcpcall schedule {arguments}"))
+        .await;
+    let (_, resolved, reply) = until_call_ends(&mut client, conversation).await;
+    assert_eq!(
+        resolved,
+        Some((
+            ApprovalDecision::Allowed,
+            Some(ApprovalReason::PermissionLevel)
+        ))
+    );
+    assert!(reply.contains("call=Done: the routine"), "{reply}");
+    assert!(!reply.contains("The user allowed"), "{reply}");
+    let stored = routines(&mut client, bot_id).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].state, RoutineState::Active);
+    assert_eq!(settings(&mut client, bot_id).await, before);
+}
+
+/// US-006 of the autonomy PRD: a Routine switch its owner turned off
+/// refuses every `schedule` call that writes before any request; `list`
+/// still answers.
+#[tokio::test]
+async fn a_routine_switch_turned_off_refuses_every_write_before_any_request() {
+    let daemon = Daemon::start_with_clock(start(), None);
+    let mut client = daemon.client().await;
+    let (bot_id, conversation) = bot(&mut client, "Ada").await;
+    client
+        .update_bot(
+            bot_id,
+            BotPatch {
+                permission_level: Some(PermissionLevel::FullAccess),
+                ..BotPatch::default()
+            },
+        )
+        .await;
+    let made = create(&mut client, bot_id, draft("Morning", hourly(), "say hi")).await;
+    limit(&mut client, bot_id, false).await;
+    let before = settings(&mut client, bot_id).await;
+    let writes = [
+        json!({ "action": "create", "name": "Nightly", "every_minutes": 60, "prompt": "say hi" }),
+        json!({
+            "action": "change", "id": made.id, "name": "Morning",
+            "every_minutes": 120, "prompt": "say hello",
+        }),
+        json!({
+            "action": "change", "id": made.id, "name": "Morning",
+            "every_minutes": 60, "prompt": "say hi", "paused": true,
+        }),
+    ];
+    for arguments in writes {
+        client
+            .say(conversation, &format!("mcpcall schedule {arguments}"))
+            .await;
+        let (asked, _, reply) = until_call_ends(&mut client, conversation).await;
+        assert!(!asked, "{arguments}");
+        assert!(
+            reply.contains("Routines are off for this bot: its owner turned the Routine switch off. Tell the user, who can turn it on in the bot's Autonomy page."),
+            "{reply}"
+        );
+        assert!(reply.contains("failed=true"), "{reply}");
+    }
+    let stored = routines(&mut client, bot_id).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].prompt, "say hi");
+    assert_eq!(stored[0].state, RoutineState::Active);
+    assert_eq!(settings(&mut client, bot_id).await, before);
+    client
+        .say(
+            conversation,
+            &format!("mcpcall schedule {}", json!({ "action": "list" })),
+        )
+        .await;
+    let (asked, _, reply) = until_call_ends(&mut client, conversation).await;
+    assert!(!asked);
+    assert!(reply.contains("Morning"), "{reply}");
+    assert!(reply.contains("failed=false"), "{reply}");
+}
+
+/// A routine whose only occurrence passed while its request waited is
+/// stored paused once allowed.
+#[tokio::test]
+async fn a_routine_with_no_next_occurrence_when_allowed_is_stored_paused() {
+    let t0 = start();
+    let daemon = Daemon::start_with_clock(t0, None);
+    let mut client = daemon.client().await;
+    let (bot_id, conversation) = bot(&mut client, "Ada").await;
+    let at = jiff::Timestamp::from_millisecond(t0 + MINUTE)
+        .unwrap()
+        .to_string();
+    let arguments =
+        json!({ "action": "create", "name": "Soon", "once_at": at, "prompt": "say hi" });
+    client
+        .say(conversation, &format!("mcpcall schedule {arguments}"))
+        .await;
+    let (approval, _) = until_request(&mut client, conversation).await;
+    daemon.set_clock(t0 + 2 * MINUTE);
+    answer(
+        &mut client,
+        conversation,
+        approval,
+        ApprovalDecision::Allowed,
+    )
+    .await;
+    let (reply, _) = until_turn(&mut client, conversation).await;
+    assert!(reply.contains("It is paused."), "{reply}");
+    let stored = routines(&mut client, bot_id).await;
+    assert_eq!(stored[0].state, RoutineState::Paused);
+    assert_eq!(stored[0].next_ms, None);
+}
+
 #[tokio::test]
 async fn a_routine_a_person_declines_is_not_stored_and_a_list_asks_nothing() {
     let daemon = Daemon::start_with_clock(start(), None);
     let mut client = daemon.client().await;
     let (bot_id, conversation) = bot(&mut client, "Ada").await;
-    limit(&mut client, bot_id, false).await;
+    limit(&mut client, bot_id, true).await;
     let arguments =
         json!({ "action": "create", "name": "Nightly", "every_minutes": 60, "prompt": "say hi" });
     client
@@ -820,9 +980,9 @@ async fn a_routine_a_person_declines_is_not_stored_and_a_list_asks_nothing() {
         ApprovalDecision::Declined,
     )
     .await;
-    until_turn(&mut client, conversation).await;
+    let (reply, _) = until_turn(&mut client, conversation).await;
+    assert!(reply.contains("A person declined this call"), "{reply}");
     assert!(routines(&mut client, bot_id).await.is_empty());
-    assert!(!settings(&mut client, bot_id).await.switches.routine);
     // Listing needs no person.
     create(&mut client, bot_id, draft("Morning", hourly(), "say hi")).await;
     client
@@ -946,7 +1106,6 @@ async fn a_routine_allowed_without_a_daily_limit_is_stored_active() {
     assert!(reply.contains("It runs next at"), "{reply}");
     let stored = routines(&mut client, bot_id).await;
     assert_eq!(stored[0].state, RoutineState::Active);
-    assert!(settings(&mut client, bot_id).await.switches.routine);
 }
 
 #[tokio::test]
@@ -954,7 +1113,7 @@ async fn a_proposed_prompt_with_a_scan_finding_shows_it_to_the_person() {
     let daemon = Daemon::start_with_clock(start(), None);
     let mut client = daemon.client().await;
     let (bot_id, conversation) = bot(&mut client, "Ada").await;
-    limit(&mut client, bot_id, false).await;
+    limit(&mut client, bot_id, true).await;
     let arguments = json!({
         "action": "create",
         "name": "Backup",
@@ -1009,7 +1168,7 @@ async fn a_bot_s_cron_step_that_overflows_fails_the_call_before_any_request() {
     let daemon = Daemon::start_with_clock(start(), None);
     let mut client = daemon.client().await;
     let (bot_id, conversation) = bot(&mut client, "Ada").await;
-    limit(&mut client, bot_id, false).await;
+    limit(&mut client, bot_id, true).await;
     let arguments = json!({
         "action": "create",
         "name": "Overflow",
@@ -1042,7 +1201,7 @@ async fn a_bot_s_routine_every_two_days_shows_occurrences_two_days_apart() {
     let daemon = Daemon::start_with_clock(t0, None);
     let mut client = daemon.client().await;
     let (bot_id, conversation) = bot(&mut client, "Ada").await;
-    limit(&mut client, bot_id, false).await;
+    limit(&mut client, bot_id, true).await;
     let arguments = json!({
         "action": "create",
         "name": "Every other day",
@@ -1552,6 +1711,86 @@ mod scripts {
         )));
     }
 
+    fn sha256(path: &Path) -> String {
+        use sha2::Digest;
+        use std::fmt::Write;
+        let digest = sha2::Sha256::digest(std::fs::read(path).unwrap());
+        digest.iter().fold(String::new(), |mut text, byte| {
+            write!(text, "{byte:02x}").unwrap();
+            text
+        })
+    }
+
+    /// US-008 of the autonomy PRD: on Full access a script whose content
+    /// changed is recorded again, told in the routine's conversation, and
+    /// runs; a script that is gone fails as before and records no hash.
+    #[tokio::test]
+    async fn a_full_access_bot_s_changed_script_is_recorded_and_runs() {
+        let t0 = start();
+        let daemon = Daemon::start_with_clock(t0, None);
+        let mut client = daemon.client().await;
+        let (bot_id, _) = bot(&mut client, "Ada").await;
+        client
+            .update_bot(
+                bot_id,
+                BotPatch {
+                    permission_level: Some(PermissionLevel::FullAccess),
+                    ..BotPatch::default()
+                },
+            )
+            .await;
+        let folder = folder_of(&mut client, bot_id).await;
+        let changed = script(&folder, "changed.sh", "echo fine");
+        let gone = script(&folder, "gone.sh", "echo fine");
+        let made = create(
+            &mut client,
+            bot_id,
+            with_script("Changed", "routine", &changed),
+        )
+        .await;
+        let lost = create(&mut client, bot_id, with_script("Gone", "routine", &gone)).await;
+        let previous = made.script.clone().unwrap().hash;
+        let lost_hash = lost.script.clone().unwrap().hash;
+        std::fs::write(&changed, "#!/bin/sh\necho 3 new mails\n").unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        let hash = sha256(&changed);
+        assert_ne!(hash, previous);
+        client.open(made.conversation_id).await;
+        daemon.set_clock(t0 + HOUR);
+        let (reply, _) = until_turn(&mut client, made.conversation_id).await;
+        assert!(reply.contains("3 new mails"), "{reply}");
+        until_runs(&daemon, made.id, |runs| runs == ["completed"]);
+        let recorded = self::routine(&mut client, bot_id, made.id).await;
+        assert_eq!(recorded.state, RoutineState::Active);
+        assert_eq!(recorded.script.unwrap().hash, hash);
+        let snapshot = client.open(made.conversation_id).await;
+        let told: Vec<_> = snapshot
+            .events
+            .iter()
+            .filter_map(|timed| match &timed.event {
+                Event::RoutineScriptRecorded {
+                    routine_id,
+                    previous_hash,
+                    hash,
+                } => Some((*routine_id, previous_hash.clone(), hash.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [(made.id, previous, hash)]);
+        assert!(
+            !snapshot
+                .events
+                .iter()
+                .any(|timed| matches!(timed.event, Event::RoutinePaused { .. }))
+        );
+        // The script that is gone fails its run, and keeps its hash.
+        until_runs(&daemon, lost.id, |runs| runs == ["script_failed"]);
+        let failed = self::routine(&mut client, bot_id, lost.id).await;
+        assert_eq!(failed.script.unwrap().hash, lost_hash);
+        let detail = failed.last_run.unwrap().detail.unwrap();
+        assert!(detail.contains("cannot be read"), "{detail}");
+    }
+
     // US-030 of the parity PRD: a failing script says why.
 
     #[tokio::test]
@@ -1632,7 +1871,7 @@ mod scripts {
         let daemon = Daemon::start_with_clock(start(), None);
         let mut client = daemon.client().await;
         let (bot_id, conversation) = bot(&mut client, "Ada").await;
-        limit(&mut client, bot_id, false).await;
+        limit(&mut client, bot_id, true).await;
         let elsewhere = daemon.folder("elsewhere");
         let outside = script(&elsewhere, "check.sh", "true");
         client
@@ -1687,6 +1926,10 @@ mod scripts {
             "{target}"
         );
         assert!(target.contains(&hash), "{target}");
+        assert!(
+            target.contains("a script whose content changes stops the routine on Ask first and is recorded again on Full access. The hash covers this file alone, not the files it reads or runs."),
+            "{target}"
+        );
     }
 
     #[tokio::test]

@@ -121,7 +121,8 @@ pub enum Notice {
         review_conversation_id: i64,
         operations: Vec<MemoryOperation>,
     },
-    /// A person allowed a routine the bot proposed, or a change of it.
+    /// A routine of the bot was created or changed, as its level or a
+    /// person allowed it.
     RoutineChanged {
         routine_id: i64,
         name: String,
@@ -139,6 +140,13 @@ pub enum Notice {
         routine_id: i64,
         cause: RoutinePause,
     },
+    /// The guard script of this conversation's routine changed, and Crow
+    /// Bot recorded its new content before running it.
+    RoutineScriptRecorded {
+        routine_id: i64,
+        previous_hash: String,
+        hash: String,
+    },
     /// Crow Bot could not record the bot's folder around a turn.
     CheckpointSkipped {
         moment: CheckpointMoment,
@@ -146,7 +154,7 @@ pub enum Notice {
         path: Option<String>,
         message: String,
     },
-    /// A person allowed a delegation: another conversation works on the goal.
+    /// This conversation delegated: another conversation works on the goal.
     DelegationStarted {
         child_conversation_id: i64,
         bot_name: String,
@@ -859,6 +867,19 @@ impl Transcript {
             Event::RoutinePaused { routine_id, cause } => {
                 self.notice(seq, at_ms, Notice::RoutinePaused { routine_id, cause })
             }
+            Event::RoutineScriptRecorded {
+                routine_id,
+                previous_hash,
+                hash,
+            } => self.notice(
+                seq,
+                at_ms,
+                Notice::RoutineScriptRecorded {
+                    routine_id,
+                    previous_hash,
+                    hash,
+                },
+            ),
             Event::CheckpointSkipped {
                 moment,
                 cause,

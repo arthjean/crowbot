@@ -206,6 +206,11 @@ pub(super) fn notice_text(notice: &Notice) -> String {
             missed, caught_up, ..
         } => routine_missed_text(*missed, *caught_up),
         Notice::RoutinePaused { cause, .. } => routine_paused_text(*cause),
+        Notice::RoutineScriptRecorded {
+            previous_hash,
+            hash,
+            ..
+        } => routine_script_recorded_text(previous_hash, hash),
         Notice::CheckpointSkipped {
             moment, message, ..
         } => checkpoint_skipped_text(*moment, message),
@@ -314,8 +319,8 @@ fn goal_paused_text(cause: GoalPause, turns: u32, check: Option<&str>) -> String
     format!("Crow Bot paused the goal: {why}. Resume it to go on.")
 }
 
-/// What a person allowed: another conversation works on a goal, and its
-/// result comes back here.
+/// This conversation delegated: another conversation works on a goal, and
+/// its result comes back here.
 fn delegation_text(bot_name: &str, goal: &str) -> String {
     let line = goal
         .lines()
@@ -323,7 +328,7 @@ fn delegation_text(bot_name: &str, goal: &str) -> String {
         .unwrap_or_default()
         .trim();
     format!(
-        "You allowed a delegation to \u{201c}{bot_name}\u{201d}: \u{201c}{line}\u{201d}. Its result comes back here once it ends."
+        "This conversation delegated to \u{201c}{bot_name}\u{201d}: \u{201c}{line}\u{201d}. Its result comes back here once it ends."
     )
 }
 
@@ -389,14 +394,15 @@ fn checkpoint_restored_text(restored: &[String], removed: &[String], left: &[Lef
     text
 }
 
-/// What a person allowed of a routine the bot proposed.
+/// What became of a routine: created or changed by the bot, as its level
+/// or a person allowed, or paused, resumed, or deleted.
 fn routine_changed_text(name: &str, kind: RoutineChangeKind) -> String {
     let name = format!("\u{201c}{name}\u{201d}");
     match kind {
         RoutineChangeKind::Created => {
-            format!("You allowed the routine {name}. Each run is a conversation turn of its own.")
+            format!("The routine {name} was created. Each run is a conversation turn of its own.")
         }
-        RoutineChangeKind::Changed => format!("You allowed a change of the routine {name}."),
+        RoutineChangeKind::Changed => format!("The routine {name} was changed."),
         RoutineChangeKind::Paused => format!("The routine {name} is paused."),
         RoutineChangeKind::Resumed => format!("The routine {name} runs again."),
         RoutineChangeKind::Deleted => format!("The routine {name} was deleted."),
@@ -418,6 +424,17 @@ fn routine_missed_text(missed: u32, caught_up: bool) -> String {
     }
 }
 
+/// The guard script of a routine changed, and Crow Bot recorded it: each
+/// hash shown by its first 12 characters.
+fn routine_script_recorded_text(previous_hash: &str, hash: &str) -> String {
+    let short = |hash: &str| hash.chars().take(12).collect::<String>();
+    format!(
+        "The guard script of this routine changed, and Crow Bot recorded its new content (SHA-256 now {}, before {}) and runs it.",
+        short(hash),
+        short(previous_hash)
+    )
+}
+
 /// Why Crow Bot paused a routine on its own.
 fn routine_paused_text(cause: RoutinePause) -> String {
     match cause {
@@ -425,7 +442,7 @@ fn routine_paused_text(cause: RoutinePause) -> String {
             "Crow Bot paused this routine: its provider needs a sign-in. Sign in, then resume it."
         }
         RoutinePause::ScriptChanged => {
-            "Crow Bot paused this routine: its guard script changed since you approved it."
+            "Crow Bot paused this routine: its guard script changed since it was recorded."
         }
         RoutinePause::NoDailyLimit => {
             "Crow Bot paused this routine: the bot has no daily limit of turns."
@@ -1544,12 +1561,20 @@ mod tests {
             "Crow Bot paused this routine: its provider needs a sign-in. Sign in, then resume it."
         );
         assert_eq!(
+            notice_text(&Notice::RoutineScriptRecorded {
+                routine_id: 1,
+                previous_hash: "0123456789abcdef0123".to_owned(),
+                hash: "fedcba9876543210fedc".to_owned(),
+            }),
+            "The guard script of this routine changed, and Crow Bot recorded its new content (SHA-256 now fedcba987654, before 0123456789ab) and runs it."
+        );
+        assert_eq!(
             notice_text(&Notice::RoutineChanged {
                 routine_id: 1,
                 name: "Morning".to_owned(),
                 kind: RoutineChangeKind::Created,
             }),
-            "You allowed the routine \u{201c}Morning\u{201d}. Each run is a conversation turn of its own."
+            "The routine \u{201c}Morning\u{201d} was created. Each run is a conversation turn of its own."
         );
         assert_eq!(
             notice_text(&Notice::SkillChanged {
@@ -1633,7 +1658,7 @@ mod tests {
                 bot_name: "Ada".to_owned(),
                 goal: "Count the files\nthen stop".to_owned(),
             }),
-            "You allowed a delegation to \u{201c}Ada\u{201d}: \u{201c}Count the files\u{201d}. Its result comes back here once it ends."
+            "This conversation delegated to \u{201c}Ada\u{201d}: \u{201c}Count the files\u{201d}. Its result comes back here once it ends."
         );
         assert_eq!(
             notice_text(&Notice::ModelUnavailable {

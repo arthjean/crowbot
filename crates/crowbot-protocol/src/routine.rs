@@ -49,8 +49,9 @@ pub enum RoutineState {
 
 /// The guard script of a routine: a program of the bot's folder that runs
 /// before each run and decides whether the bot is needed. `hash` is the
-/// SHA-256 of its content when a person approved it; a script whose content
-/// changed since does not run.
+/// SHA-256 of its content when it was last recorded; a script whose
+/// content changed since is recorded again on Full access and pauses its
+/// routine on Ask first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineScript {
     pub path: String,
@@ -204,7 +205,7 @@ pub enum RoutineChangeKind {
 pub enum RoutinePause {
     /// A run failed because the provider needs a sign-in.
     SignInRequired,
-    /// The guard script changed since a person approved it.
+    /// The guard script changed since it was recorded, on Ask first.
     ScriptChanged,
     /// The bot has no daily limit of turns. No daemon pauses a routine for
     /// it any more, since the limit is optional: kept so stored events read.

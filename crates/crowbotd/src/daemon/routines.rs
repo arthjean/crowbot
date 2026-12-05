@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crowbot_protocol::{
-    Event, RoutineDraft, RoutinePause, RoutineState, RoutineStateChange, RunOutcome, ServerMessage,
-    SkillAuthor, TurnOrigin, TurnRefusal,
+    Event, PermissionLevel, Routine, RoutineDraft, RoutinePause, RoutineState, RoutineStateChange,
+    RunOutcome, ServerMessage, SkillAuthor, TurnOrigin, TurnRefusal,
 };
 use tokio::sync::Notify;
 
@@ -16,9 +16,9 @@ use super::{Daemon, Refusal, invalid, missing_bot};
 use crate::clock;
 use crate::conversation::Command;
 use crate::curator;
-use crate::routines::script::{self, ScriptEnd};
+use crate::routines::script::{self, Content, ScriptEnd};
 use crate::routines::{self, Draft};
-use crate::store::{RoutineRow, RunEnd, StoreError};
+use crate::store::{RoutineRow, RunEnd, RunRow, StoreError};
 
 impl Daemon {
     /// What wakes the scheduler before its next look at the clock.
@@ -186,8 +186,8 @@ impl Daemon {
         }
         let daemon = self.clone();
         let folder = bot.bot.workspace;
+        let level = bot.bot.permission_level;
         tokio::spawn(async move {
-            let ended = script::run(&script, Path::new(&folder)).await;
             let end = |outcome: RunOutcome, detail: String| {
                 daemon.end_run(
                     run_id,
@@ -199,11 +199,52 @@ impl Daemon {
                     },
                 );
             };
-            match ended {
-                ScriptEnd::Changed => {
+            let changed = match script::check(&script).await {
+                Ok(Content::Recorded) => None,
+                Ok(Content::Changed(hash)) => Some(hash),
+                Err(ended) => return daemon.script_ended(run_id, &routine, &run, ended),
+            };
+            // A script whose content changed is answered by the level: on
+            // Full access its new content is recorded and runs, as the bot
+            // could record it itself with `schedule`; on Ask first the
+            // routine pauses until a person looks.
+            if let Some(hash) = changed {
+                if level == PermissionLevel::FullAccess {
+                    let recorded = daemon
+                        .store
+                        .with(|store| store.record_script_hash(routine.id, &script.hash, &hash));
+                    match recorded {
+                        Ok(true) => {
+                            daemon.tell_routine(
+                                routine.conversation_id,
+                                Event::RoutineScriptRecorded {
+                                    routine_id: routine.id,
+                                    previous_hash: script.hash.clone(),
+                                    hash,
+                                },
+                            );
+                            daemon.publish_routine(routine.id);
+                        }
+                        Ok(false) => {
+                            return end(
+                                RunOutcome::NotStarted,
+                                "The routine changed while its guard script was read, so the script did not run."
+                                    .to_owned(),
+                            );
+                        }
+                        Err(error) => {
+                            return end(
+                                RunOutcome::NotStarted,
+                                format!(
+                                    "The guard script changed, and its new content could not be recorded: {error}."
+                                ),
+                            );
+                        }
+                    }
+                } else {
                     end(
                         RunOutcome::NotStarted,
-                        "The guard script changed since a person approved it, so it did not run."
+                        "The guard script changed since it was recorded, so it did not run."
                             .to_owned(),
                     );
                     let paused = daemon.store.with(|store| {
@@ -223,28 +264,55 @@ impl Daemon {
                         },
                     );
                     daemon.publish_routine(routine.id);
-                }
-                ScriptEnd::Silent => end(
-                    RunOutcome::Silent,
-                    "The guard script found nothing new.".to_owned(),
-                ),
-                ScriptEnd::Failed(message) => end(RunOutcome::ScriptFailed, message),
-                ScriptEnd::Wake(output) => {
-                    let findings = crate::scan::scan(&output);
-                    if findings.is_empty() {
-                        let text = routines::run_text(
-                            &routine.name,
-                            &run.prompt,
-                            &routine.skills,
-                            Some(&output),
-                        );
-                        daemon.send_run(run_id, routine.conversation_id, text);
-                    } else {
-                        end(RunOutcome::Blocked, crate::scan::describe(&findings));
-                    }
+                    return;
                 }
             }
+            let ended = script::run(&script, Path::new(&folder)).await;
+            daemon.script_ended(run_id, &routine, &run, ended);
         });
+    }
+
+    /// Ends a run as its guard script ended, or starts its turn with what
+    /// the script printed.
+    fn script_ended(
+        self: &Arc<Self>,
+        run_id: i64,
+        routine: &Routine,
+        run: &RunRow,
+        ended: ScriptEnd,
+    ) {
+        let end = |outcome: RunOutcome, detail: String| {
+            self.end_run(
+                run_id,
+                routine.id,
+                outcome,
+                &RunEnd {
+                    refusal: None,
+                    detail: Some(detail),
+                },
+            );
+        };
+        match ended {
+            ScriptEnd::Silent => end(
+                RunOutcome::Silent,
+                "The guard script found nothing new.".to_owned(),
+            ),
+            ScriptEnd::Failed(message) => end(RunOutcome::ScriptFailed, message),
+            ScriptEnd::Wake(output) => {
+                let findings = crate::scan::scan(&output);
+                if findings.is_empty() {
+                    let text = routines::run_text(
+                        &routine.name,
+                        &run.prompt,
+                        &routine.skills,
+                        Some(&output),
+                    );
+                    self.send_run(run_id, routine.conversation_id, text);
+                } else {
+                    end(RunOutcome::Blocked, crate::scan::describe(&findings));
+                }
+            }
+        }
     }
 
     fn send_run(self: &Arc<Self>, run_id: i64, conversation_id: i64, text: String) {

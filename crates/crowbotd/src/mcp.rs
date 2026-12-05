@@ -393,7 +393,7 @@ impl ToolSession {
                         title: review.title,
                         target: Some(review.target),
                         cut: false,
-                        person: true,
+                        person: review.person,
                         reply,
                     });
                     if let Some(refused) = self.refused_by(asked, answer).await {

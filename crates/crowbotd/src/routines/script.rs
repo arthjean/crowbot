@@ -1,7 +1,8 @@
 //! The guard script of a routine (US-035): a program of the bot's folder,
-//! approved with the hash of its content, that runs before each run and
+//! recorded with the hash of its content, that runs before each run and
 //! decides whether the bot is needed, so that a run with nothing new costs
-//! no turn.
+//! no turn. A script whose content changed is recorded again on Full
+//! access and pauses its routine on Ask first (`daemon/routines.rs`).
 //!
 //! The script runs in the bot's folder, under the guard that ends it with
 //! the daemon (`lifetime.rs`), in a process group of its own that the daemon
@@ -27,11 +28,18 @@ use crate::goals::{Kept, kept_text, read_tail, tail};
 /// standard error, so that what it wrote last is read.
 const STDERR_DRAIN: Duration = Duration::from_secs(1);
 
+/// How a guard script's content compares with the hash its routine stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    /// It is the content the routine recorded.
+    Recorded,
+    /// It changed: this is the SHA-256 of what the file holds now.
+    Changed(String),
+}
+
 /// How a guard script ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptEnd {
-    /// Its content is not the one a person approved: it did not run.
-    Changed,
     /// It found nothing new.
     Silent,
     /// It printed this, which comes before the routine's prompt.
@@ -40,15 +48,24 @@ pub enum ScriptEnd {
     Failed(String),
 }
 
+/// Reads the script and compares its content with the recorded hash. A
+/// script that cannot be read fails, as a run of it would.
+pub async fn check(script: &RoutineScript) -> Result<Content, ScriptEnd> {
+    let content = tokio::fs::read(&script.path)
+        .await
+        .map_err(|error| ScriptEnd::Failed(format!("The script cannot be read: {error}.")))?;
+    let hash = sha256_hex(&content);
+    Ok(if hash == script.hash {
+        Content::Recorded
+    } else {
+        Content::Changed(hash)
+    })
+}
+
+/// Runs the script, once `check` found its content recorded or the daemon
+/// recorded it.
 pub async fn run(script: &RoutineScript, folder: &Path) -> ScriptEnd {
     let path = Path::new(&script.path);
-    let content = match tokio::fs::read(path).await {
-        Ok(content) => content,
-        Err(error) => return ScriptEnd::Failed(format!("The script cannot be read: {error}.")),
-    };
-    if sha256_hex(&content) != script.hash {
-        return ScriptEnd::Changed;
-    }
     let (program, args) = crate::lifetime::guarded(path, &[]);
     let mut command = Command::new(program);
     command

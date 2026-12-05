@@ -10,9 +10,11 @@
 //! of its conversation, each in a new provider session, and each needs the
 //! bot's `routine` switch and room under its daily limit.
 //!
-//! A bot proposes a routine with the `schedule` tool; only a person allows
-//! it, whatever the bot's level and rules, since that approval also turns
-//! the bot's `routine` switch on (decision D4).
+//! A bot creates or changes a routine with the `schedule` tool, whose
+//! request the floors, the bot's rules, and its level answer: at once on
+//! Full access, by a person on Ask first. A call that writes fails before
+//! any request when the bot's `routine` switch is off, and no call turns a
+//! switch on.
 
 mod limits;
 pub mod script;
@@ -440,9 +442,13 @@ pub fn script_path(folder: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-/// The state a routine the `schedule` tool stores is in, before the daily
-/// limit is checked: what `paused` says, or else the state the routine had,
-/// so that a change a person allows never resumes a paused routine unsaid.
+/// What a `schedule` call that writes gets when its owner turned the
+/// `routine` switch off: no daemon tool turns a switch on.
+pub const ROUTINE_SWITCH_OFF: &str = "Routines are off for this bot: its owner turned the Routine switch off. Tell the user, who can turn it on in the bot's Autonomy page.";
+
+/// The state a routine the `schedule` tool stores is in: what `paused`
+/// says, or else the state the routine had, so that a change never resumes
+/// a paused routine unsaid.
 /// A routine that ran once, or missed its only occurrence, is due again.
 fn resulting_state(old: Option<RoutineState>, paused: Option<bool>) -> RoutineState {
     match (paused, old) {
@@ -451,15 +457,14 @@ fn resulting_state(old: Option<RoutineState>, paused: Option<bool>) -> RoutineSt
     }
 }
 
-/// What a person reads before a routine a bot proposes is stored.
-/// `changing` is the name and state of the routine a change replaces;
-/// `state` is the one it is stored in.
+/// What a person reads before a routine a bot proposes is stored, when
+/// its request waits (Ask first). `changing` is the name and state of the
+/// routine a change replaces; `state` is the one it is stored in.
 pub fn approval_text(
     planned: &Planned,
     changing: Option<(&str, RoutineState)>,
     now: i64,
     state: RoutineState,
-    switch_on: bool,
 ) -> String {
     let new = &planned.new;
     let checked = &planned.checked;
@@ -504,7 +509,7 @@ pub fn approval_text(
     });
     if let Some(script) = &new.script {
         lines.push(format!(
-            "Guard script: {} (SHA-256 {}). It runs before each run, in the bot's folder; a script whose content changes stops the routine. The hash covers this file alone, not the files it reads or runs.",
+            "Guard script: {} (SHA-256 {}). It runs before each run, in the bot's folder; a script whose content changes stops the routine on Ask first and is recorded again on Full access. The hash covers this file alone, not the files it reads or runs.",
             script.path, script.hash
         ));
     }
@@ -533,9 +538,6 @@ pub fn approval_text(
             lines.push("Allowing it pauses the routine.".to_owned());
         }
         _ => {}
-    }
-    if switch_on {
-        lines.push("Allowing it lets Crow Bot start this bot's routines on its own.".to_owned());
     }
     lines.push(format!("Prompt:\n{}", new.prompt));
     lines.join("\n")
@@ -693,7 +695,7 @@ impl Tool for ScheduleTool {
     type Input = ScheduleInput;
     type Effect = effect::BotState;
     const NAME: &'static str = "schedule";
-    const DESCRIPTION: &'static str = "Lists your routines, or proposes one: a task you do on a schedule, in a conversation of its own, whether or not the user is there. `list` runs at once. `create` and `change` show the user the schedule, its next occurrences, and the prompt, and wait until the user allows them. Each run starts with no memory of the conversation you are in: write the prompt so that it stands alone.";
+    const DESCRIPTION: &'static str = "Lists your routines, or creates or changes one: a task you do on a schedule, in a conversation of its own, whether or not the user is there. `list` runs at once. `create` and `change` store the routine. On Full access it applies at once; on Ask first it waits until a person allows it. Each run starts with no memory of the conversation you are in: write the prompt so that it stands alone.";
     const KINDS: &'static [SessionKind] = &[SessionKind::Conversation];
 
     fn run(
@@ -744,6 +746,9 @@ impl Tool for ScheduleTool {
                 Ok::<_, StoreError>((planned, changing, settings))
             });
             let (planned, changing, settings) = read.map_err(|error| error.to_string())?;
+            if !settings.switches.routine {
+                return Err(ROUTINE_SWITCH_OFF.to_owned());
+            }
             let planned = planned
                 .ok_or_else(|| format!("Bot {bot_id} does not exist."))?
                 .map_err(|(field, message)| format!("`{field}`: {message}"))?;
@@ -755,7 +760,6 @@ impl Tool for ScheduleTool {
             }
             let was = changing.as_ref().map(|row| row.routine.state);
             let state = resulting_state(was, input.paused);
-            let switch_on = state == RoutineState::Active && !settings.switches.routine;
             let target = approval_text(
                 &planned,
                 changing
@@ -763,18 +767,17 @@ impl Tool for ScheduleTool {
                     .map(|row| (row.routine.name.as_str(), row.routine.state)),
                 now,
                 state,
-                switch_on,
             );
             let routine_id = changing.as_ref().map(|row| row.routine.id);
             let paused = input.paused;
             let mutation = permit.mutation(move |store| apply(store, routine_id, planned, paused));
-            Ok(mutation.for_person("Crow Bot tool schedule", target))
+            Ok(mutation.for_level("Crow Bot tool schedule", target))
         })
     }
 }
 
-/// Stores the routine a person allowed. A routine stored active turns the
-/// bot's `routine` switch on.
+/// Stores the routine the level or a person allowed. It leaves the bot's
+/// switches as they are: no daemon tool turns a switch on.
 fn apply(
     store: &Store,
     routine_id: Option<i64>,
@@ -792,10 +795,9 @@ fn apply(
     if new.next_ms.is_none() {
         new.state = RoutineState::Paused;
     }
-    let switch_on = new.state == RoutineState::Active;
     let (id, kind) = match routine_id {
         Some(id) => {
-            if !store.change_routine(id, &new, switch_on)? {
+            if !store.change_routine(id, &new)? {
                 return Err(StoreError::Refused(
                     "The routine was deleted meanwhile, so nothing was changed.".to_owned(),
                 ));
@@ -804,17 +806,17 @@ fn apply(
         }
         None => {
             let id = store
-                .create_routine(&new, switch_on)?
+                .create_routine(&new, false)?
                 .ok_or_else(|| StoreError::Refused("The bot no longer exists.".to_owned()))?;
             (id, RoutineChangeKind::Created)
         }
     };
     let mut output = match kind {
         RoutineChangeKind::Created => format!(
-            "The user allowed the routine \u{201c}{}\u{201d}; its id is {id}.",
+            "Done: the routine \u{201c}{}\u{201d} is stored; its id is {id}.",
             new.name
         ),
-        _ => format!("The user allowed the change of the routine {id}."),
+        _ => format!("Done: the routine {id} is changed."),
     };
     if new.state == RoutineState::Paused {
         output.push_str(" It is paused.");

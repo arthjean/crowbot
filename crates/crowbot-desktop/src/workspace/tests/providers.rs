@@ -628,7 +628,7 @@ fn a_conversation_with_skill_events_opens_and_shows_them(cx: &mut TestAppContext
 }
 
 /// A conversation of a routine opens with its records, each shown as a
-/// notice: a routine a person allowed, occurrences it missed, a pause the
+/// notice: a routine created, occurrences it missed, a pause the
 /// daemon made, and the curator's change of skills (EP-007 of the harness
 /// PRD). A run shows as a turn of origin `Routine`.
 #[gpui::test]
@@ -662,6 +662,11 @@ fn a_routine_s_records_open_as_notices(cx: &mut TestAppContext) {
                     routine_id: 4,
                     cause: RoutinePause::ScriptChanged,
                 },
+                Event::RoutineScriptRecorded {
+                    routine_id: 4,
+                    previous_hash: "0123456789abcdef".repeat(4),
+                    hash: "fedcba9876543210".repeat(4),
+                },
                 Event::SkillChanged {
                     author: SkillAuthor::Curator,
                     changes: vec![SkillChange {
@@ -676,13 +681,27 @@ fn a_routine_s_records_open_as_notices(cx: &mut TestAppContext) {
         cx,
     );
     let notices = notice_keys(&workspace, cx);
-    assert_eq!(notices.len(), 4);
+    assert_eq!(notices.len(), 5);
     for notice in notices {
         assert!(shown(cx, notice), "{notice}");
     }
     let rows = workspace.read_with(cx, |this, _| {
         this.open.as_ref().unwrap().transcript.rows().to_vec()
     });
+    // A script recorded again on Full access (US-008 of the autonomy PRD).
+    let recorded = rows
+        .iter()
+        .find_map(|row| match &row.kind {
+            RowKind::Notice(notice @ crate::transcript::Notice::RoutineScriptRecorded { .. }) => {
+                Some(crate::workspace::rows::notice_text(notice))
+            }
+            _ => None,
+        })
+        .expect("the recorded script has its row");
+    assert_eq!(
+        recorded,
+        "The guard script of this routine changed, and Crow Bot recorded its new content (SHA-256 now fedcba987654, before 0123456789ab) and runs it."
+    );
     assert!(rows.iter().any(|row| matches!(
         &row.kind,
         RowKind::Notice(crate::transcript::Notice::RoutineMissed {
@@ -711,8 +730,7 @@ fn a_routine_s_records_open_as_notices(cx: &mut TestAppContext) {
     )));
 }
 
-/// A conversation that delegated opens with the delegation a person allowed
-/// as a notice, and the result that came back as a turn of origin
+/// A conversation that delegated opens with its delegation as a notice, and the result that came back as a turn of origin
 /// `Delegation` (EP-009 of the harness PRD).
 #[gpui::test]
 fn a_delegation_opens_as_a_notice_and_its_result_as_a_delegated_turn(cx: &mut TestAppContext) {

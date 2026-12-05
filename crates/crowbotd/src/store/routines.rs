@@ -214,8 +214,9 @@ impl Store {
 
     /// Stores a routine with a conversation of its own, which is not the
     /// bot's current one, titled with the routine's name. With
-    /// `switch_on`, the bot's `routine` switch is turned on in the same
-    /// transaction. `None` means the bot does not exist.
+    /// `switch_on` (a person's own act, never a tool's), the bot's
+    /// `routine` switch is turned on in the same transaction. `None` means
+    /// the bot does not exist.
     pub fn create_routine(
         &self,
         new: &NewRoutine,
@@ -284,7 +285,7 @@ impl Store {
     }
 
     /// Turns the bot's `routine` switch on, as the act of a person who
-    /// created or approved a routine (decision D4).
+    /// created or resumed a routine.
     pub fn turn_routine_switch_on(&self, bot_id: i64) -> Result<(), StoreError> {
         let mut settings: HarnessSettings = self.harness_settings(bot_id)?;
         if !settings.switches.routine {
@@ -294,23 +295,14 @@ impl Store {
         Ok(())
     }
 
-    /// Replaces what a routine does and when, as approved by a person. The
-    /// switch is turned on as `create_routine` does.
-    pub fn change_routine(
-        &self,
-        routine_id: i64,
-        new: &NewRoutine,
-        switch_on: bool,
-    ) -> Result<bool, StoreError> {
-        self.atomically(|| self.replace_routine(routine_id, new, switch_on))
+    /// Replaces what a routine does and when. It leaves the bot's switches
+    /// as they are: the `schedule` tool is its only caller, and no daemon
+    /// tool turns a switch on.
+    pub fn change_routine(&self, routine_id: i64, new: &NewRoutine) -> Result<bool, StoreError> {
+        self.atomically(|| self.replace_routine(routine_id, new))
     }
 
-    fn replace_routine(
-        &self,
-        routine_id: i64,
-        new: &NewRoutine,
-        switch_on: bool,
-    ) -> Result<bool, StoreError> {
+    fn replace_routine(&self, routine_id: i64, new: &NewRoutine) -> Result<bool, StoreError> {
         let transaction = &self.connection;
         let changed = transaction.execute(
             "UPDATE routines SET name = ?2, schedule = ?3, prompt = ?4, skills = ?5,
@@ -338,10 +330,24 @@ impl Store {
                  WHERE id = (SELECT conversation_id FROM routines WHERE id = ?1)",
                 params![routine_id, new.name],
             )?;
-            if switch_on {
-                self.turn_routine_switch_on(new.bot_id)?;
-            }
         }
+        Ok(changed > 0)
+    }
+
+    /// Records the new hash of a routine's guard script, when the stored
+    /// one is still `previous`. `false` means the routine or its script
+    /// changed meanwhile, and nothing was written.
+    pub fn record_script_hash(
+        &self,
+        routine_id: i64,
+        previous: &str,
+        hash: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE routines SET script_hash = ?3, updated_at_ms = ?4
+             WHERE id = ?1 AND script_hash = ?2",
+            params![routine_id, previous, hash, now_ms()],
+        )?;
         Ok(changed > 0)
     }
 

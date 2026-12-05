@@ -8,9 +8,10 @@
 //! `Delegated`, which lists neither `delegate`, `schedule`, nor `memory`:
 //! a child does not delegate (the depth limit is 1) and writes no memory.
 //!
-//! A bot proposes a delegation with `delegate`, which only a person allows,
-//! whatever the bot's level and rules, since that approval also turns the
-//! `delegation` switch of both bots on (decision D4). The child gives its
+//! A bot delegates with `delegate`, whose request the floors, the bot's
+//! rules, and its level answer: at once on Full access, by a person on Ask
+//! first. The call fails before any request when the `delegation` switch of
+//! either bot is off, and no call turns a switch on. The child gives its
 //! result with `delegation_result`; once its turn ends, the value is checked
 //! against the schema of the call, and a value that does not fit gets one
 //! message that lists the errors before it goes back marked invalid.
@@ -247,7 +248,7 @@ pub fn closed_to(kind: SessionKind, tool: &str) -> Option<String> {
     })
 }
 
-/// Hands a goal to a new conversation, which a person allows.
+/// Hands a goal to a new conversation, as the bot's level allows.
 pub struct DelegateTool(pub SharedStore);
 
 #[derive(Deserialize, JsonSchema)]
@@ -330,7 +331,7 @@ fn depth(store: &Store, conversation_id: i64) -> Result<usize, StoreError> {
 
 /// Refuses a delegation that cannot be stored now: a conversation at the
 /// depth limit, or one with `RUNNING_CHILDREN` delegations running. Read
-/// again when a person allowed it. A session of kind `Delegated` does not
+/// again when the request was allowed. A session of kind `Delegated` does not
 /// list `delegate` either: the depth limit is 1 by the kinds too.
 fn refusal(store: &Store, conversation_id: i64) -> Result<Option<String>, StoreError> {
     if depth(store, conversation_id)? >= DELEGATION_DEPTH {
@@ -345,6 +346,15 @@ fn refusal(store: &Store, conversation_id: i64) -> Result<Option<String>, StoreE
     Ok(None)
 }
 
+/// What `delegate` gets when the owner of `bot`, the caller or the bot it
+/// names, turned the `delegation` switch off: no daemon tool turns a switch
+/// on.
+fn delegation_switch_off(bot: &str) -> String {
+    format!(
+        "Delegation is off for {bot}: its owner turned the Delegation switch off. Tell the user, who can turn it on in that bot's Autonomy page."
+    )
+}
+
 fn check_bytes(field: &str, text: &str, limit: usize) -> Result<(), String> {
     if text.len() > limit {
         return Err(format!(
@@ -355,8 +365,9 @@ fn check_bytes(field: &str, text: &str, limit: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// What a person reads before the delegation is stored.
-fn approval_text(planned: &Planned, own: bool, level: PermissionLevel, switch_on: bool) -> String {
+/// What a person reads before the delegation is stored, when its request
+/// waits (Ask first).
+fn approval_text(planned: &Planned, own: bool, level: PermissionLevel) -> String {
     let new = &planned.new;
     let mut lines = vec![if own {
         "Delegate a task to a new conversation of this bot.".to_owned()
@@ -370,9 +381,6 @@ fn approval_text(planned: &Planned, own: bool, level: PermissionLevel, switch_on
         "It works in its bot's folder, on its permission level: {}. Its result comes back to this conversation as a message once it ends.",
         level_words(level)
     ));
-    if switch_on {
-        lines.push("Allowing it lets Crow Bot start delegated turns on its own.".to_owned());
-    }
     if let Some(schema) = &new.schema {
         lines.push(format!("The value it gives back must fit: {schema}"));
     }
@@ -394,7 +402,7 @@ impl Tool for DelegateTool {
     type Input = DelegateInput;
     type Effect = effect::BotState;
     const NAME: &'static str = "delegate";
-    const DESCRIPTION: &'static str = "Hands a task to a new conversation, of this bot or of another bot named `bot`, so that it does not fill this one. The user reads the goal and allows it or not. The conversation starts with no memory of this one: give it the context it needs. Its result comes back to this conversation as a message once it ends, after your turn ends: end your turn, or go on with other work. Give a JSON `schema` to get a value of that shape back.";
+    const DESCRIPTION: &'static str = "Hands a task to a new conversation, of this bot or of another bot named `bot`, so that it does not fill this one. On Full access it applies at once; on Ask first it waits until a person allows it. The conversation starts with no memory of this one: give it the context it needs. Its result comes back to this conversation as a message once it ends, after your turn ends: end your turn, or go on with other work. Give a JSON `schema` to get a value of that shape back.";
     const KINDS: &'static [SessionKind] = &[SessionKind::Conversation];
 
     fn run(
@@ -437,15 +445,19 @@ impl Tool for DelegateTool {
                 if let Some(refused) = refusal(store, conversation_id)? {
                     return Ok(Err(refused));
                 }
-                let switch_on = bots
-                    .iter()
-                    .map(|bot_id| store.harness_settings(*bot_id))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .iter()
-                    .any(|settings| !settings.switches.delegation);
-                Ok::<_, StoreError>(Ok((caller_name, target, switch_on)))
+                for bot_id in bots {
+                    if !store.harness_settings(bot_id)?.switches.delegation {
+                        let name = if bot_id == context.bot_id {
+                            &caller_name
+                        } else {
+                            &target.bot.name
+                        };
+                        return Ok(Err(delegation_switch_off(name)));
+                    }
+                }
+                Ok::<_, StoreError>(Ok((caller_name, target)))
             });
-            let (caller_name, target, switch_on) = read.map_err(|error| error.to_string())??;
+            let (caller_name, target) = read.map_err(|error| error.to_string())??;
             let own = target.bot.id == context.bot_id;
             let text = task_text(
                 &goal,
@@ -465,15 +477,15 @@ impl Tool for DelegateTool {
                 context: context_text.map(str::to_owned),
                 bot_name: target.bot.name.clone(),
             };
-            let shown = approval_text(&planned, own, target.bot.permission_level, switch_on);
+            let shown = approval_text(&planned, own, target.bot.permission_level);
             let mutation = permit.mutation(move |store| apply(store, planned));
-            Ok(mutation.for_person("Crow Bot tool delegate", shown))
+            Ok(mutation.for_level("Crow Bot tool delegate", shown))
         })
     }
 }
 
-/// Stores the delegation a person allowed, once the reasons to refuse it
-/// are read again.
+/// Stores the delegation the level or a person allowed, once the reasons
+/// to refuse it are read again.
 fn apply(store: &Store, planned: Planned) -> Result<Applied, StoreError> {
     let new = planned.new;
     if store.bot(new.parent_bot_id)?.is_none() || store.bot(new.bot_id)?.is_none() {
@@ -491,7 +503,7 @@ fn apply(store: &Store, planned: Planned) -> Result<Applied, StoreError> {
     })?;
     Ok(Applied {
         output: format!(
-            "The user allowed the delegation: the conversation {child}, of the bot \u{201c}{}\u{201d}, works on it. Its result comes to this conversation as a message once it ends, after your turn ends.",
+            "Done: the conversation {child}, of the bot \u{201c}{}\u{201d}, works on it. Its result comes to this conversation as a message once it ends, after your turn ends.",
             planned.bot_name
         ),
         event: Some(Event::DelegationStarted {
@@ -695,7 +707,7 @@ mod tests {
             context: Some(context.clone()),
             bot_name: "x".repeat(80),
         };
-        let shown = approval_text(&planned, false, PermissionLevel::AskFirst, true);
+        let shown = approval_text(&planned, false, PermissionLevel::AskFirst);
         assert!(shown.len() <= APPROVAL_TARGET_BYTES, "{}", shown.len());
     }
 

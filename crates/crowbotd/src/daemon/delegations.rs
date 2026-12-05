@@ -1,11 +1,9 @@
-//! Delegations as the daemon runs them: the start of a child that a person
-//! allowed, the return of its result to the parent's queue, and the stop of
+//! Delegations as the daemon runs them: the start of a child that the level
+//! or a person allowed, the return of its result to the parent's queue, and the stop of
 //! a conversation with every conversation it delegated to.
 
 use std::collections::HashSet;
 use std::sync::Arc;
-
-use crowbot_protocol::ServerMessage;
 
 use super::Daemon;
 use crate::conversation::Command;
@@ -13,20 +11,14 @@ use crate::delegation::Outcome;
 use crate::store::StoreError;
 
 impl Daemon {
-    /// A person allowed a delegation: every attached client learns of the
-    /// child and of the switches it turned on, and the child starts its goal.
-    pub fn delegation_started(self: &Arc<Self>, parent_bot_id: i64, child: i64) {
-        let read = self.store.with(|store| {
-            let Some(row) = store.delegation(child)? else {
-                return Ok(None);
-            };
-            let mut settings = Vec::new();
-            for bot_id in [parent_bot_id, row.bot_id] {
-                settings.push((bot_id, store.harness_settings(bot_id)?));
-            }
-            Ok::<_, StoreError>(Some((row.bot_id, settings)))
-        });
-        let (bot_id, settings) = match read {
+    /// The level or a person allowed a delegation: every attached client
+    /// learns of the child, and the child starts its goal. No switch
+    /// changed, so no settings are sent.
+    pub fn delegation_started(self: &Arc<Self>, child: i64) {
+        let read = self
+            .store
+            .with(|store| Ok::<_, StoreError>(store.delegation(child)?.map(|row| row.bot_id)));
+        let bot_id = match read {
             Ok(Some(read)) => read,
             Ok(None) => return,
             Err(error) => {
@@ -35,12 +27,6 @@ impl Daemon {
             }
         };
         self.publish_conversation(child);
-        {
-            let mut state = self.state();
-            for (bot_id, settings) in settings {
-                state.broadcast(&ServerMessage::HarnessSettings { bot_id, settings });
-            }
-        }
         self.publish_bot(bot_id);
         match self.conversation(child) {
             Ok(handle) => handle.send(Command::QueueArrived),

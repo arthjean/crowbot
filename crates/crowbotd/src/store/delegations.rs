@@ -5,7 +5,7 @@
 //! queue as one too, in the transaction that marks the delegation returned,
 //! so that a result is given once.
 
-use crowbot_protocol::{Event, HarnessSettings, Interruption, TurnOrigin};
+use crowbot_protocol::{Event, Interruption, TurnOrigin};
 use rusqlite::{OptionalExtension, Row, params};
 
 use super::{Store, StoreError, now_ms, title_of};
@@ -29,7 +29,7 @@ pub struct DelegationRow {
     pub corrections: u32,
 }
 
-/// A delegation to store, which a person allowed.
+/// A delegation to store, which the level or a person allowed.
 #[derive(Debug, Clone)]
 pub struct NewDelegation {
     pub parent_conversation_id: i64,
@@ -112,10 +112,10 @@ impl Store {
         Ok(children)
     }
 
-    /// Stores a delegation a person allowed: the child conversation, which
-    /// is not its bot's current one, with the goal in its queue, and the
-    /// `delegation` switch of both bots turned on, as the person's own act
-    /// (decision D4). `None` means the child's bot does not exist.
+    /// Stores a delegation the level or a person allowed: the child
+    /// conversation, which is not its bot's current one, with the goal in
+    /// its queue. The bots' switches stay as they are: no daemon tool turns
+    /// a switch on. `None` means the child's bot does not exist.
     pub fn create_delegation(&self, new: &NewDelegation) -> Result<Option<i64>, StoreError> {
         let now = now_ms();
         let inserted = self.connection.execute(
@@ -141,19 +141,7 @@ impl Store {
             ],
         )?;
         self.enqueue_from(child, &new.text, TurnOrigin::Delegation, None)?;
-        for bot_id in [new.parent_bot_id, new.bot_id] {
-            self.turn_delegation_switch_on(bot_id)?;
-        }
         Ok(Some(child))
-    }
-
-    fn turn_delegation_switch_on(&self, bot_id: i64) -> Result<(), StoreError> {
-        let mut settings: HarnessSettings = self.harness_settings(bot_id)?;
-        if !settings.switches.delegation {
-            settings.switches.delegation = true;
-            self.set_harness_settings(bot_id, &settings)?;
-        }
-        Ok(())
     }
 
     /// Keeps the value a running delegation's child gave. `false` when the
@@ -313,6 +301,11 @@ mod tests {
     fn a_delegation_returns_once_to_its_parent_s_queue() {
         let (store, ada, bea) = store_with_bots();
         let parent = store.bot(ada).unwrap().unwrap().current_conversation_id;
+        // A switch its owner turned off stays off: storing a delegation
+        // turns none on.
+        let mut off = store.harness_settings(bea).unwrap();
+        off.switches.delegation = false;
+        store.set_harness_settings(bea, &off).unwrap();
         let child = delegate(&store, parent, ada, bea);
         let queued = store.queue(child).unwrap().messages;
         assert_eq!(queued.len(), 1);
@@ -325,9 +318,8 @@ mod tests {
             store.bot(bea).unwrap().unwrap().current_conversation_id,
             child
         );
-        for bot_id in [ada, bea] {
-            assert!(store.harness_settings(bot_id).unwrap().switches.delegation);
-        }
+        assert!(store.harness_settings(ada).unwrap().switches.delegation);
+        assert_eq!(store.harness_settings(bea).unwrap(), off);
         let outcome = Outcome::Value("3".to_owned());
         assert_eq!(
             store.return_delegation(child, &outcome).unwrap(),

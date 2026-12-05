@@ -2324,7 +2324,7 @@ impl Actor {
                                 self.daemon.routines_changed(self.bot_id);
                             }
                             if let Some(child) = delegated {
-                                self.daemon.delegation_started(self.bot_id, child);
+                                self.daemon.delegation_started(child);
                             }
                         }
                         reply.send(Ok(applied.output)).ok();
