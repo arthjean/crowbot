@@ -22,8 +22,8 @@ use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Client, Error, ErrorCode, UntypedMessage,
 };
 use crowbot_protocol::{
-    APPROVAL_TARGET_BYTES, Cost, Event, FailureCause, ModelChoice, ProviderState, TOOL_INPUT_BYTES,
-    TOOL_OUTPUT_BYTES, ToolKind, ToolStatus, TurnEnd, cut_text,
+    APPROVAL_TARGET_BYTES, Cost, Event, FailureCause, ModelChoice, PermissionLevel, ProviderState,
+    TOOL_INPUT_BYTES, TOOL_OUTPUT_BYTES, ToolKind, ToolStatus, TurnEnd, cut_text,
 };
 
 use crate::approval::Request;
@@ -597,6 +597,10 @@ pub struct SessionConfig {
     pub model: Option<String>,
     /// The reasoning level. `None` keeps the agent's default.
     pub effort: Option<String>,
+    /// The bot's permission level when the session opens: the values a
+    /// Codex thread starts or resumes with (each prompt carries the level
+    /// of its turn). An ACP agent's mode does not depend on it.
+    pub level: PermissionLevel,
     /// Times the phases of the start (`start_clock.rs`).
     pub clock: StartClock,
 }
@@ -655,6 +659,9 @@ pub enum SessionCommand {
         /// What changed in the sections of the system prompt since the
         /// session last saw them (`prompt.rs`), read before the text.
         note: Option<String>,
+        /// The bot's permission level, read from its record when the
+        /// prompt leaves: a Codex turn starts with that level's values.
+        level: PermissionLevel,
     },
     /// Asks the agent to end the running turn, then answers the approvals that
     /// waited as cancelled, in that order: an agent that reads its cancelled
@@ -1103,6 +1110,7 @@ pub async fn run_session(
         effort,
         clock,
         dynamic: _,
+        level: _,
     } = config;
     let instructions = system_prompt.whole();
     let host::HostAgent::Acp(live) = lease.agent.clone() else {
@@ -1287,6 +1295,7 @@ pub async fn run_session(
             text,
             handoff,
             note,
+            ..
         } = command
         else {
             continue;

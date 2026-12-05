@@ -15,7 +15,10 @@
 //! it. When `FAKE_AGENT_RESUME` names a file, its text decides each
 //! `thread/resume`: `refuse` answers "no rollout found", `crash` exits. When
 //! the home holds the file `echo-policy`, `thread/start` and `thread/resume`
-//! answer with the approval policy it holds instead of the one asked for.
+//! answer with the approval policy it holds instead of the one asked for. A
+//! `turn/start` whose approval policy or sandbox differs from the thread's
+//! applies them and sends `thread/settings/updated` with the new values
+//! after its answer, as Codex 0.166.0 does.
 //! `FAKE_AGENT_NO_MODELS` makes `model/list` list nothing. When the home
 //! holds the file `unknown-features`, a `--disable` of a name it lists ends
 //! the server at once with status 1 and `Error: Unknown feature flag:
@@ -40,8 +43,11 @@
 //! - `stream <count> <interval ms>`: `count` words, one per interval, until
 //!   an interrupt.
 //! - `run <command>`: a command execution item that asks first, then runs
-//!   the command with `sh -c` in the thread's folder when accepted.
+//!   the command with `sh -c` in the thread's folder when accepted. Under
+//!   the approval policy `untrusted` the request lists the decisions Codex
+//!   0.166.0 lists there: `accept`, an amendment, and `cancel`.
 //! - `ask <command>`: the same, without running it: says the decision.
+//! - `later <ms> <command>`: waits that many milliseconds, then as `ask`.
 //! - `edit <path> <content>`: a file change of the path under the thread's
 //!   folder that asks first, then writes the content when accepted.
 //! - `askfile <path>...`: a file change of those paths that asks first, and
@@ -347,6 +353,24 @@ impl Server {
         thread.config = params["config"].clone();
     }
 
+    /// Applies the approval policy and the sandbox a `turn/start` carries,
+    /// and says whether they changed the thread's.
+    fn turn_values(thread: &mut Thread, params: &Value) -> bool {
+        let mut changed = false;
+        if let Some(policy) = params["approvalPolicy"].as_str()
+            && policy != thread.policy
+        {
+            policy.clone_into(&mut thread.policy);
+            changed = true;
+        }
+        let sandbox = &params["sandboxPolicy"];
+        if !sandbox.is_null() && *sandbox != thread.sandbox {
+            thread.sandbox = sandbox.clone();
+            changed = true;
+        }
+        changed
+    }
+
     fn request(self: &Arc<Self>, id: &Value, method: &str, params: &Value) {
         match method {
             "initialize" => self.respond(
@@ -471,9 +495,15 @@ impl Server {
             }
             "turn/start" => {
                 let thread_id = params["threadId"].as_str().unwrap_or_default();
-                let Some(thread) = lock(&self.threads).get(thread_id).cloned() else {
+                let Some(mut thread) = lock(&self.threads).get(thread_id).cloned() else {
                     return self.error(id, -32600, &format!("thread not found: {thread_id}"));
                 };
+                // Values that differ from the thread's are applied and
+                // reported, as Codex 0.166.0 does.
+                let changed = Self::turn_values(&mut thread, params);
+                if changed {
+                    lock(&self.threads).insert(thread.id.clone(), thread.clone());
+                }
                 let number = self.next.fetch_add(1, Ordering::SeqCst);
                 let turn = format!("turn-{number}");
                 let interrupted = Arc::new(AtomicBool::new(false));
@@ -488,6 +518,16 @@ impl Server {
                     id,
                     json!({ "turn": { "id": turn, "status": "inProgress", "items": [] } }),
                 );
+                if changed {
+                    self.notify(
+                        "thread/settings/updated",
+                        json!({ "threadId": thread.id, "threadSettings": {
+                            "approvalPolicy": thread.policy,
+                            "approvalsReviewer": "user",
+                            "sandboxPolicy": thread.sandbox,
+                        } }),
+                    );
+                }
                 let running = Turn {
                     server: self.clone(),
                     effort: params["effort"].as_str().map(str::to_owned),
@@ -642,10 +682,16 @@ impl Turn {
         let id = self.item_id("cmd");
         let cwd = self.thread.cwd.clone();
         self.started(&Self::command_item(&id, command, &cwd, "inProgress", None));
-        let answer = self.ask(
-            "item/commandExecution/requestApproval",
-            json!({ "itemId": id, "command": command, "cwd": cwd, "reason": null }),
-        );
+        let mut asked = json!({ "itemId": id, "command": command, "cwd": cwd, "reason": null });
+        if self.thread.policy == "untrusted" {
+            // Under `untrusted` Codex 0.166.0 lists no `decline`.
+            asked["availableDecisions"] = json!([
+                "accept",
+                { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": [command] } },
+                "cancel",
+            ]);
+        }
+        let answer = self.ask("item/commandExecution/requestApproval", asked);
         let decision = Self::decision(&answer);
         if decision == "cancel" {
             self.completed(&Self::command_item(&id, command, &cwd, "declined", None));
@@ -830,6 +876,15 @@ impl Turn {
                     std::thread::sleep(interval);
                 }
                 None
+            }
+            "later" => {
+                // Waits, then asks as `ask` does: a level can change meanwhile.
+                let (millis, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+                std::thread::sleep(Duration::from_millis(millis.parse().unwrap_or(0)));
+                match self.command(rest, false) {
+                    Some(said) => Some(said),
+                    None => return self.end("interrupted", Value::Null),
+                }
             }
             "run" | "ask" => match self.command(rest, command == "run") {
                 Some(said) => Some(said),

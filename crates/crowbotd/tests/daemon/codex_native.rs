@@ -296,8 +296,196 @@ async fn a_thread_that_echoes_another_policy_fails_its_turn_by_name_and_values()
     };
     assert!(message.contains("ChatGPT"), "{message}");
     assert!(message.contains(r#"approval policy "never""#), "{message}");
+    // The bot asks first: the message names the values of that level.
+    assert!(
+        message.ends_with("instead of the approval policy `on-request`, the reviewer `user`, and the read-only sandbox, so Crow Bot would not receive its approval requests. No tool was run."),
+        "{message}"
+    );
     assert_eq!(provider.as_deref(), Some(CODEX));
     assert!(logged(&daemon, "turn/start").is_empty());
+}
+
+// US-011 of `tasks/prd-crow-bot-autonomy-by-default.md`: a Codex thread
+// runs with the values of its bot's level (TD7).
+
+/// A ChatGPT bot on Full access, its conversation open.
+async fn full_access_conversation(client: &mut Client) -> (i64, i64) {
+    let bot = client
+        .create_bot(BotDraft {
+            name: "Full".to_owned(),
+            provider: Some(CODEX.to_owned()),
+            permission_level: Some(PermissionLevel::FullAccess),
+            ..BotDraft::default()
+        })
+        .await;
+    let conversation = bot.current_conversation_id;
+    client.open(conversation).await;
+    (bot.bot.id, conversation)
+}
+
+fn full_access_pair(values: &Value, sandbox_key: &str) {
+    assert_eq!(values["approvalPolicy"], "untrusted", "{values}");
+    assert_eq!(values["approvalsReviewer"], "user", "{values}");
+    let sandbox = &values[sandbox_key];
+    assert!(
+        *sandbox == json!("danger-full-access")
+            || *sandbox == json!({ "type": "dangerFullAccess" }),
+        "{values}"
+    );
+}
+
+#[tokio::test]
+async fn a_full_access_thread_starts_resumes_and_turns_with_the_full_access_pair() {
+    let (mut daemon, mut client) = signed_in().await;
+    let (_, conversation) = full_access_conversation(&mut client).await;
+    assert_eq!(client.ask(conversation, "say caw").await, "caw");
+    let (start, _) = logged(&daemon, "thread/start").pop().unwrap();
+    assert_eq!(start["sandbox"], "danger-full-access");
+    full_access_pair(&start, "sandbox");
+    let (turn, _) = logged(&daemon, "turn/start").pop().unwrap();
+    assert_eq!(turn["sandboxPolicy"], json!({ "type": "dangerFullAccess" }));
+    full_access_pair(&turn, "sandboxPolicy");
+    assert_eq!(
+        client.ask(conversation, "settings").await,
+        "model=gpt-fast effort=medium policy=untrusted sandbox=dangerFullAccess"
+    );
+
+    // A new daemon resumes the thread with the same pair.
+    drop(client);
+    daemon.kill();
+    daemon.spawn();
+    let mut client = daemon.client().await;
+    client.open(conversation).await;
+    assert!(
+        client
+            .ask(conversation, "session")
+            .await
+            .ends_with("resumed=true")
+    );
+    let (resumed, _) = logged(&daemon, "thread/resume").pop().unwrap();
+    assert_eq!(resumed["sandbox"], "danger-full-access");
+    full_access_pair(&resumed, "sandbox");
+}
+
+#[tokio::test]
+async fn a_bot_moved_to_full_access_between_two_turns_runs_its_next_turn_with_the_pair() {
+    let (daemon, mut client) = signed_in().await;
+    let (bot, conversation) = conversation_on(&mut client, CODEX).await;
+    assert_eq!(client.ask(conversation, "say caw").await, "caw");
+    let (first, _) = logged(&daemon, "turn/start").pop().unwrap();
+    assert_eq!(first["approvalPolicy"], "on-request");
+
+    // The session stays open: the level is not one of its settings.
+    full_access(&mut client, bot.bot.id).await;
+    let target = daemon.folder("moved").join("written.txt");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let events = turn(
+        &mut client,
+        conversation,
+        &format!("run touch {}", target.display()),
+    )
+    .await;
+    // Codex reports the Full access values after the turn's start, and the
+    // turn goes on: the request is allowed by the level, with no client.
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded(TurnEnd::Completed))),
+        "{events:?}"
+    );
+    assert_eq!(reply(&events), "ran");
+    assert!(target.exists());
+    assert_eq!(
+        resolved(&events),
+        [(
+            ApprovalDecision::Allowed,
+            Some(ApprovalReason::PermissionLevel)
+        )]
+    );
+    assert_eq!(logged(&daemon, "thread/start").len(), 1);
+    let (next, _) = logged(&daemon, "turn/start").pop().unwrap();
+    full_access_pair(&next, "sandboxPolicy");
+    assert!(
+        daemon
+            .journal()
+            .iter()
+            .any(|line| line.starts_with("answer item/commandExecution/requestApproval ")),
+    );
+}
+
+#[tokio::test]
+async fn on_full_access_codex_asks_before_a_command_and_the_level_allows_it() {
+    let (daemon, mut client) = signed_in().await;
+    let (_, conversation) = full_access_conversation(&mut client).await;
+    let target = daemon.folder("full").join("written.txt");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let events = turn(
+        &mut client,
+        conversation,
+        &format!("run touch {}", target.display()),
+    )
+    .await;
+    assert_eq!(reply(&events), "ran");
+    assert!(target.exists());
+    // The fake server under `untrusted` sends the request before it runs
+    // the command, listing what Codex 0.166.0 lists there; no client
+    // answered it.
+    let journal = daemon.journal();
+    let asked = journal
+        .iter()
+        .position(|line| line.starts_with("answer item/commandExecution/requestApproval "))
+        .unwrap();
+    assert!(
+        journal[asked].contains(r#""decision":"accept""#),
+        "{journal:?}"
+    );
+    assert_eq!(
+        resolved(&events),
+        [(
+            ApprovalDecision::Allowed,
+            Some(ApprovalReason::PermissionLevel)
+        )]
+    );
+
+    // A floor refuses a recursive delete of the home folder: Codex gets
+    // `decline`, which the request did not list, and the turn goes on.
+    let events = turn(&mut client, conversation, "ask rm -rf ~").await;
+    assert_eq!(
+        resolved(&events),
+        [(ApprovalDecision::Declined, Some(ApprovalReason::Floor))]
+    );
+    assert_eq!(reply(&events), "outcome=decline");
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded(TurnEnd::Completed))),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_bot_moved_to_ask_first_during_a_turn_waits_for_a_person() {
+    let (daemon, mut client) = signed_in().await;
+    let (bot_id, conversation) = full_access_conversation(&mut client).await;
+    client.say(conversation, "later 1500 touch here").await;
+    daemon.until_journal(0, |line| line.starts_with("turn/start "));
+    client
+        .update_bot(
+            bot_id,
+            BotPatch {
+                permission_level: Some(PermissionLevel::AskFirst),
+                ..BotPatch::default()
+            },
+        )
+        .await;
+    client
+        .until_bot(|summary| {
+            summary.bot.id == bot_id && summary.bot.permission_level == PermissionLevel::AskFirst
+        })
+        .await;
+    // The turn started on Full access; its request waits for a person.
+    let (started, _) = logged(&daemon, "turn/start").pop().unwrap();
+    full_access_pair(&started, "sandboxPolicy");
+    answer(&mut client, conversation, false).await;
+    let events = events_until_end(&mut client, conversation).await;
+    assert_eq!(reply(&events), "outcome=decline");
+    assert_eq!(resolved(&events), [(ApprovalDecision::Declined, None)]);
 }
 
 #[tokio::test]

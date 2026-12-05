@@ -6,9 +6,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crowbot_protocol::{
     ApprovalClosure, ApprovalDecision, ApprovalReason, Bot, CheckpointMoment, ConversationSnapshot,
     Event, FailureCause, GoalCheckOutcome, GoalEnd, GoalPause, GoalState, Interruption,
-    MESSAGE_LENGTH, MemoryAuthor, MemoryChange, MemoryOperation, QueueState, RestoreRefusal,
-    RoutineIncident, RoutinePause, RoutineState, RunOutcome, ServerMessage, SkillAuthor,
-    SkillChange, TurnEnd, TurnOrigin, TurnRefusal, UserMessage,
+    MESSAGE_LENGTH, MemoryAuthor, MemoryChange, MemoryOperation, PermissionLevel, QueueState,
+    RestoreRefusal, RoutineIncident, RoutinePause, RoutineState, RunOutcome, ServerMessage,
+    SkillAuthor, SkillChange, TurnEnd, TurnOrigin, TurnRefusal, UserMessage,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -1012,6 +1012,13 @@ impl Actor {
             .flatten()
     }
 
+    /// The bot's level as its record holds it now, for the values a turn
+    /// starts with; Ask first when the record cannot be read.
+    fn current_level(&self) -> PermissionLevel {
+        self.standing()
+            .map_or(PermissionLevel::AskFirst, |standing| standing.level)
+    }
+
     /// Answers again each approval that waits, from the sources as they
     /// stand now: a request that was cut, or that a source could not read,
     /// keeps waiting for a person.
@@ -1843,6 +1850,7 @@ impl Actor {
         if opened_ahead {
             self.store_session();
         }
+        let level = self.current_level();
         let Some(session) = &mut self.session else {
             return Err(TurnFailure::before_session(
                 "the agent stopped before it received the message",
@@ -1852,6 +1860,7 @@ impl Actor {
             text,
             handoff: None,
             note: note.clone(),
+            level,
         };
         match session.commands.send(prompt) {
             Ok(()) => {
@@ -2022,11 +2031,13 @@ impl Actor {
             }
             None => None,
         };
+        let level = bot.permission_level;
         let mut first: Vec<SessionCommand> = text
             .map(|text| SessionCommand::Prompt {
                 text,
                 handoff,
                 note,
+                level,
             })
             .into_iter()
             .collect();
@@ -2092,6 +2103,7 @@ impl Actor {
                     dynamic,
                     model: settings.model,
                     effort: settings.effort,
+                    level,
                     clock: clock.clone(),
                 };
                 first.append(&mut sent);

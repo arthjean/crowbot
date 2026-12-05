@@ -696,11 +696,17 @@ and `codex-acp` no longer runs. What the daemon does with the findings
 above:
 
 - **Approvals.** Each thread starts and resumes, and each turn starts, with
-  `approvalPolicy` `on-request`, `approvalsReviewer` `user`, the sandbox
-  `read-only` (`sandboxPolicy` `readOnly` with no network on `turn/start`). A
-  thread whose answer, or a `thread/settings/updated`, names other values
+  the values of the bot's level at that moment (US-011 of the autonomy PRD):
+  on Full access `approvalPolicy` `untrusted`, `approvalsReviewer` `user`,
+  the sandbox `danger-full-access` (`sandboxPolicy` `dangerFullAccess` on
+  `turn/start`); on Ask first `on-request`, `user`, the sandbox `read-only`
+  (`readOnly` with no network on `turn/start`). A thread whose answer, or a
+  `thread/settings/updated`, names other values than the thread last sent
   fails its turn by the values it reports and is unsubscribed; no tool runs.
-  The daemon answers `accept`, `decline`, or `cancel`, and a permission
+  A level changed between two turns reaches the next `turn/start`, and the
+  `thread/settings/updated` Codex then sends is expected. The daemon answers
+  `accept`, `decline` (even where the request lists only `cancel`, see
+  "Codex under the Full access pair"), or `cancel`, and a permission
   request with what was asked (allowed) or nothing (declined), always with
   scope `turn`; never `acceptForSession`, scope `session`, or an amendment
   of Codex's policy. A stop sends `turn/interrupt` before it answers the
@@ -962,4 +968,51 @@ reruns at each bump of the Codex pin:
 ```sh
 CROWBOT_REAL_PROVIDERS=~/.local/share/crowbot \
   cargo test -p crowbotd --test daemon codex_inject_ahead_of_the_first_turn -- --ignored --nocapture
+```
+
+## Codex under the Full access pair (US-010 of the autonomy PRD)
+
+Measured on 2026-12-05 with the pinned Codex 0.166.0
+(`codex_contract::codex_full_access_pair`, ignored by default). The probe
+starts `codex app-server` with `--disable` as a host is started, a scratch
+`CODEX_HOME` (no sign-in, no config, no exec-policy rule), and the mock
+model provider of `codex_contract.rs`, scripted to call `exec_command` (the
+shell tool the pinned Codex lists; it lists no `apply_patch` tool for a
+model of a custom provider, so a patch goes as `apply_patch <<'EOF'` through
+`exec_command`, which Codex intercepts as a patch) or a dynamic tool. No
+prompt reaches a provider. The Full access pair is TD7 of
+`tasks/prd-crow-bot-autonomy-by-default.md`: `sandbox`
+`danger-full-access` and `approvalPolicy` `untrusted` in `thread/start` and
+`thread/resume`, `sandboxPolicy` `{"type":"dangerFullAccess"}` in
+`turn/start`, reviewer `user` everywhere.
+
+| Step | Result |
+|------|--------|
+| `thread/start` with the pair | echoes `approvalPolicy` `untrusted`, `approvalsReviewer` `user`, `sandbox` `{"type":"dangerFullAccess"}` (an object, not the string sent) |
+| `ls` | `item/commandExecution/requestApproval` comes after `item/started` and before the command completes (A1) |
+| a patch | `item/fileChange/requestApproval` before the file is written; accepted, the file exists (A1) |
+| a dynamic tool | `item/tool/call` with no approval request before it (A2) |
+| an accepted write outside the thread's folder | the file exists (A3) |
+| an accepted `bash -c 'echo probe > /dev/tcp/127.0.0.1/<port>'` | the probe's listener got the connection (A3) |
+| a command answered `decline` | not run; the item ends `declined` and the turn completes |
+| a command answered `cancel` | not run; the turn ends `interrupted` |
+| `ls` under today's pair (`read-only`, `on-request`), the baseline | runs in the sandbox with no request |
+| a thread started on Ask first, a `turn/start` with the Full access values, then `ls` and an outside write | `thread/settings/updated` with `untrusted`, `user`, `{"type":"dangerFullAccess"}` comes first; both commands ask; the accepted write exists (A4) |
+| a thread started on Full access, a `turn/start` with the Ask first values, then an outside write | `thread/settings/updated` with `on-request`, `user`, `readOnly` with no network; no request; the command runs in the sandbox and fails with `read-only file system` (A4) |
+| a thread started on Ask first, unsubscribed, resumed in another process with the Full access values | echoes `untrusted`, `user`, `{"type":"dangerFullAccess"}`; its next turn's outside write asks and, accepted, exists (A4) |
+
+A1 to A4 of the autonomy PRD hold. One more fact shapes US-011: under
+`untrusted`, a command request lists `availableDecisions` `accept`,
+`acceptWithExecpolicyAmendment`, and `cancel`, never `decline` (Codex's
+`default_available_decisions`, in `protocol/src/approvals.rs`, lists no
+`decline` in any case). `cancel` ends the whole turn,
+so answering a refusal with the listed value would stop a Full access bot at
+each floor or refuse rule. The pinned Codex applies an unlisted `decline`,
+so the daemon answers a refused command request with `decline` whatever the
+list holds, and the probe asserts that the turn goes on. The test reruns at
+each bump of the Codex pin:
+
+```sh
+CROWBOT_REAL_PROVIDERS=~/.local/share/crowbot \
+  cargo test -p crowbotd --test daemon codex_full_access_pair -- --ignored --nocapture
 ```

@@ -425,6 +425,9 @@ async fn listed_skills(codex: &mut AppServer, folder: &Path) -> String {
 struct MockModel {
     base_url: String,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The output items the next Responses requests get, one per request,
+    /// before the plain "ok" message: a tool call, for instance.
+    script: Arc<Mutex<VecDeque<Value>>>,
 }
 
 /// The id the probe gives the mock provider in Codex's config.
@@ -435,16 +438,29 @@ impl MockModel {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let script = Arc::new(Mutex::new(VecDeque::new()));
         let kept = Arc::clone(&requests);
+        let scripted = Arc::clone(&script);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let kept = Arc::clone(&kept);
+                let scripted = Arc::clone(&scripted);
                 tokio::spawn(async move {
-                    let _ = serve(stream, kept).await;
+                    let _ = serve(stream, kept, scripted).await;
                 });
             }
         });
-        Self { base_url, requests }
+        Self {
+            base_url,
+            requests,
+            script,
+        }
+    }
+
+    /// Queues `items`: each of the next Responses requests gets one of
+    /// them, in order, as its only output item.
+    fn queue(&self, items: impl IntoIterator<Item = Value>) {
+        self.script.lock().unwrap().extend(items);
     }
 
     /// The `-c` value that declares the provider to Codex.
@@ -472,6 +488,7 @@ impl MockModel {
 async fn serve(
     stream: tokio::net::TcpStream,
     kept: Arc<Mutex<Vec<(String, Value)>>>,
+    script: Arc<Mutex<VecDeque<Value>>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
@@ -528,18 +545,18 @@ async fn serve(
             .await?;
         return stream.shutdown().await;
     }
+    let item = script.lock().unwrap().pop_front().unwrap_or_else(|| {
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "id": "msg-mock",
+            "content": [{ "type": "output_text", "text": "ok" }],
+        })
+    });
     let mut events = String::new();
     for event in [
         json!({ "type": "response.created", "response": { "id": "resp-mock" } }),
-        json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "message",
-                "role": "assistant",
-                "id": "msg-mock",
-                "content": [{ "type": "output_text", "text": "ok" }],
-            },
-        }),
+        json!({ "type": "response.output_item.done", "item": item }),
         json!({
             "type": "response.completed",
             "response": {
@@ -1658,5 +1675,504 @@ async fn codex_inject_ahead_of_the_first_turn() {
         injected_turns.len(),
         "the injected item reached the model in {seen_by_model} of {} turns",
         injected_turns.len()
+    );
+}
+
+/// The model the Full access probe names: the mock answers any model.
+const PROBE_MODEL: &str = "gpt-5.4";
+
+/// The values of a level (TD7 of `tasks/prd-crow-bot-autonomy-by-default.md`),
+/// as `thread/start` and `thread/resume` take them (`turn: false`) or as
+/// `turn/start` takes them (`turn: true`).
+fn level_values(full: bool, turn: bool) -> Map<String, Value> {
+    let mut values = Map::new();
+    let policy = if full { "untrusted" } else { "on-request" };
+    values.insert("approvalPolicy".to_owned(), json!(policy));
+    values.insert("approvalsReviewer".to_owned(), json!("user"));
+    if turn {
+        let sandbox = if full {
+            json!({ "type": "dangerFullAccess" })
+        } else {
+            json!({ "type": "readOnly", "networkAccess": false })
+        };
+        values.insert("sandboxPolicy".to_owned(), sandbox);
+    } else {
+        let sandbox = if full {
+            "danger-full-access"
+        } else {
+            "read-only"
+        };
+        values.insert("sandbox".to_owned(), json!(sandbox));
+    }
+    values
+}
+
+/// `extra` with the values of a level added.
+fn with_level(full: bool, turn: bool, extra: Value) -> Value {
+    let mut params = level_values(full, turn);
+    if let Value::Object(extra) = extra {
+        params.extend(extra);
+    }
+    Value::Object(params)
+}
+
+/// The values Codex echoed or reported, on one line.
+fn echoed(answer: &Value, sandbox_key: &str) -> String {
+    format!(
+        "approvalPolicy {}, approvalsReviewer {}, {sandbox_key} {}",
+        answer["approvalPolicy"], answer["approvalsReviewer"], answer[sandbox_key]
+    )
+}
+
+/// A Responses output item that calls the shell tool the request lists
+/// (`exec_command` on the pinned Codex) with `command`.
+fn shell_call(call: &str, command: &str) -> Value {
+    json!({
+        "type": "function_call",
+        "id": format!("fc-{call}"),
+        "call_id": call,
+        "name": "exec_command",
+        "arguments": json!({ "cmd": command, "login": false, "tty": false }).to_string(),
+    })
+}
+
+/// A Responses output item that calls the dynamic tool `name`.
+fn dynamic_call(call: &str, name: &str) -> Value {
+    json!({
+        "type": "function_call",
+        "id": format!("fc-{call}"),
+        "call_id": call,
+        "name": name,
+        "arguments": "{}",
+    })
+}
+
+/// What one scripted turn showed, in the order Codex sent it.
+#[derive(Debug, Default)]
+struct Scripted {
+    status: String,
+    error: Option<String>,
+    /// Every message of the thread: a server request by its method, an item
+    /// by `item/started` or `item/completed` with its type and status, and
+    /// `thread/settings/updated` with the values it reports.
+    log: Vec<String>,
+}
+
+impl Scripted {
+    /// The index of the first entry that starts with `prefix`.
+    fn at(&self, prefix: &str) -> Option<usize> {
+        self.log.iter().position(|entry| entry.starts_with(prefix))
+    }
+
+    /// Whether a server request of `method` came before the first command
+    /// that completed.
+    fn asked_before_running(&self, method: &str) -> bool {
+        match (
+            self.at(method),
+            self.at("item/completed commandExecution completed"),
+        ) {
+            (Some(asked), Some(ran)) => asked < ran,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+
+    fn settings(&self) -> Vec<&String> {
+        self.log
+            .iter()
+            .filter(|entry| entry.starts_with("thread/settings/updated"))
+            .collect()
+    }
+}
+
+/// Starts a turn with the values of a level, answers each approval request
+/// with `decision`, each dynamic tool call with "done", and reads the
+/// thread's messages until `turn/completed`.
+async fn scripted_turn(
+    codex: &mut AppServer,
+    thread: &str,
+    full: bool,
+    decision: &str,
+) -> Scripted {
+    let mut seen = Scripted::default();
+    let started = codex
+        .request(
+            "turn/start",
+            with_level(
+                full,
+                true,
+                json!({
+                    "threadId": thread,
+                    "input": [{ "type": "text", "text": "Run the probe's tool calls." }],
+                }),
+            ),
+        )
+        .await;
+    if let Err(error) = started {
+        seen.status = "refused".to_owned();
+        seen.error = Some(error.to_string());
+        return seen;
+    }
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some(message) = codex.next(left).await else {
+            seen.status = "no end within three minutes".to_owned();
+            return seen;
+        };
+        let method = message["method"].as_str().unwrap_or_default().to_owned();
+        let params = &message["params"];
+        if params["threadId"].as_str().is_some_and(|id| id != thread) {
+            continue;
+        }
+        if let Some(id) = message.get("id") {
+            let id = id.clone();
+            seen.log.push(method.clone());
+            match method.as_str() {
+                "item/tool/call" => {
+                    codex
+                        .respond(
+                            &id,
+                            json!({
+                                "contentItems": [{ "type": "inputText", "text": "done" }],
+                                "success": true,
+                            }),
+                        )
+                        .await;
+                }
+                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                    println!("    {method}: {params}");
+                    codex.respond(&id, json!({ "decision": decision })).await;
+                }
+                _ => {
+                    println!("    {method} refused: {params}");
+                    codex.respond_error(&id, "not offered by the probe").await;
+                }
+            }
+            continue;
+        }
+        match method.as_str() {
+            "item/started" | "item/completed" => {
+                let item = &params["item"];
+                let kind = item["type"].as_str().unwrap_or_default();
+                if matches!(kind, "commandExecution" | "fileChange" | "dynamicToolCall") {
+                    seen.log.push(format!(
+                        "{method} {kind} {}",
+                        item["status"].as_str().unwrap_or_default()
+                    ));
+                }
+            }
+            "thread/settings/updated" => {
+                seen.log.push(format!(
+                    "thread/settings/updated {}",
+                    echoed(&params["threadSettings"], "sandboxPolicy")
+                ));
+            }
+            "turn/completed" => {
+                let ended = &params["turn"];
+                seen.status = ended["status"].as_str().unwrap_or_default().to_owned();
+                if !ended["error"].is_null() {
+                    seen.error = Some(ended["error"].to_string());
+                }
+                return seen;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A TCP listener of the probe on 127.0.0.1 that counts the connections
+/// it accepted.
+async fn counting_listener() -> (u16, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            *counted.lock().unwrap() += 1;
+        }
+    });
+    (port, count)
+}
+
+/// US-010 of `tasks/prd-crow-bot-autonomy-by-default.md`: what the pinned
+/// Codex does under the Full access pair of TD7 (`danger-full-access`,
+/// `untrusted`, reviewer `user`) and when a thread moves between that pair
+/// and the Ask first one. Its turns go to `MockModel`, scripted to call the
+/// shell tool, to send a patch, and to call a dynamic tool, so no prompt
+/// reaches a provider; its Codex home is a scratch folder with no
+/// exec-policy rule, no sign-in, and no config. It prints what it saw for
+/// `docs/harness-providers.md`, "Codex under the Full access pair", and
+/// asserts A1 to A4.
+#[tokio::test]
+#[ignore = "starts the pinned Codex with a scratch home; its turns go to a local mock, no prompt reaches the provider"]
+async fn codex_full_access_pair() {
+    let Some(data) = data_folder() else {
+        return;
+    };
+    let program = codex_program(&data);
+    let scratch = Scratch::new("codex-full");
+    let home = scratch.join("home");
+    let outside = scratch.join("outside");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside = std::fs::canonicalize(&outside).unwrap();
+    let mock = MockModel::start().await;
+    let provider = mock.provider_config();
+    let current = format!("model_provider=\"{MOCK_PROVIDER}\"");
+    let mut args: Vec<&str> = host_disable_args();
+    args.extend(["-c", provider.as_str(), "-c", current.as_str()]);
+    let mut host = AppServer::start("full", &program, &home, &args, &scratch);
+    let version = host.initialize().await;
+    println!("initialize: {}", version["userAgent"]);
+    let (folder, _) = bot_folder(&scratch);
+    let thread_params = |full: bool| {
+        with_level(
+            full,
+            false,
+            json!({
+                "cwd": folder,
+                "model": PROBE_MODEL,
+                "modelProvider": MOCK_PROVIDER,
+                "dynamicTools": [{
+                    "name": "crowbot_probe",
+                    "description": "A probe tool of Crow Bot's contract test.",
+                    "inputSchema": { "type": "object", "properties": {} },
+                }],
+            }),
+        )
+    };
+    let open = |answer: Result<Value, Value>| {
+        answer.unwrap_or_else(|error| panic!("thread/start refused: {error}"))
+    };
+
+    // The echo of the Full access pair.
+    let started = open(host.request("thread/start", thread_params(true)).await);
+    let full_thread = thread_id(&started);
+    println!("full thread/start echoes: {}", echoed(&started, "sandbox"));
+    let echo_full = started["approvalPolicy"] == "untrusted"
+        && started["approvalsReviewer"] == "user"
+        && (started["sandbox"] == "danger-full-access"
+            || started["sandbox"]["type"] == "dangerFullAccess");
+
+    // A1: `ls` asks first.
+    mock.queue([shell_call("ls", "ls")]);
+    let ls = scripted_turn(&mut host, &full_thread, true, "accept").await;
+    println!("full, ls: {} {:?}", ls.status, ls.log);
+    let ls_asked = ls.asked_before_running("item/commandExecution/requestApproval");
+
+    // A1: a patch asks first, through `item/fileChange/requestApproval`.
+    let patched = folder.join("patched.txt");
+    mock.queue([shell_call(
+        "patch",
+        "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: patched.txt\n+written by a patch\n*** End Patch\nEOF\n",
+    )]);
+    let patch = scripted_turn(&mut host, &full_thread, true, "accept").await;
+    println!(
+        "full, patch: {} {:?}; the file exists: {}",
+        patch.status,
+        patch.log,
+        patched.exists()
+    );
+    let patch_asked = patch.at("item/fileChange/requestApproval").is_some();
+
+    // A2: a dynamic tool call reaches the client with no request first.
+    mock.queue([dynamic_call("dynamic", "crowbot_probe")]);
+    let dynamic = scripted_turn(&mut host, &full_thread, true, "accept").await;
+    println!("full, dynamic tool: {} {:?}", dynamic.status, dynamic.log);
+    let dynamic_direct = dynamic.at("item/tool/call").is_some()
+        && dynamic
+            .log
+            .iter()
+            .take_while(|entry| *entry != "item/tool/call")
+            .all(|entry| !entry.contains("requestApproval"));
+
+    // A3: an accepted write outside the thread's folder, and a connection.
+    let written = outside.join("full.txt");
+    let (port, connections) = counting_listener().await;
+    mock.queue([
+        shell_call("write", &format!("echo full > '{}'", written.display())),
+        shell_call(
+            "network",
+            &format!("bash -c 'echo probe > /dev/tcp/127.0.0.1/{port}'"),
+        ),
+    ]);
+    let reach = scripted_turn(&mut host, &full_thread, true, "accept").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let connected = *connections.lock().unwrap();
+    println!(
+        "full, outside write and connection: {} {:?}; the file exists: {}; connections: {connected}",
+        reach.status,
+        reach.log,
+        written.exists()
+    );
+
+    // A declined command does not run.
+    let declined = outside.join("declined.txt");
+    mock.queue([shell_call(
+        "declined",
+        &format!("touch '{}'", declined.display()),
+    )]);
+    let decline = scripted_turn(&mut host, &full_thread, true, "decline").await;
+    println!(
+        "full, declined touch: {} {:?}; the file exists: {}",
+        decline.status,
+        decline.log,
+        declined.exists()
+    );
+
+    // `cancel`, the only refusal the request lists, ends the turn.
+    let cancelled = outside.join("cancelled.txt");
+    mock.queue([shell_call(
+        "cancelled",
+        &format!("touch '{}'", cancelled.display()),
+    )]);
+    let cancel = scripted_turn(&mut host, &full_thread, true, "cancel").await;
+    println!(
+        "full, cancelled touch: {} {:?}; the file exists: {}",
+        cancel.status,
+        cancel.log,
+        cancelled.exists()
+    );
+    // The mock's "ok" a cancelled turn did not read stays queued otherwise.
+    mock.script.lock().unwrap().clear();
+
+    // The baseline: `ls` under today's pair.
+    let ask = open(host.request("thread/start", thread_params(false)).await);
+    let ask_thread = thread_id(&ask);
+    println!("ask first thread/start echoes: {}", echoed(&ask, "sandbox"));
+    mock.queue([shell_call("ls-ask", "ls")]);
+    let baseline = scripted_turn(&mut host, &ask_thread, false, "accept").await;
+    println!("ask first, ls: {} {:?}", baseline.status, baseline.log);
+
+    // A4: a thread started on Ask first gets the Full access values in a
+    // `turn/start`.
+    let moved = outside.join("moved.txt");
+    mock.queue([
+        shell_call("ls-moved", "ls"),
+        shell_call(
+            "write-moved",
+            &format!("echo moved > '{}'", moved.display()),
+        ),
+    ]);
+    let widened = scripted_turn(&mut host, &ask_thread, true, "accept").await;
+    let widened_asks = widened
+        .log
+        .iter()
+        .filter(|entry| *entry == "item/commandExecution/requestApproval")
+        .count();
+    println!(
+        "ask first thread, full access turn: {} {:?}; commands that asked: {widened_asks}; the outside file exists: {}; settings updates: {:?}",
+        widened.status,
+        widened.log,
+        moved.exists(),
+        widened.settings()
+    );
+
+    // A4: a thread started on Full access gets the Ask first values in a
+    // `turn/start`, and an accepted outside write.
+    let narrowed_file = outside.join("narrowed.txt");
+    mock.queue([shell_call(
+        "write-narrowed",
+        &format!("echo narrowed > '{}'", narrowed_file.display()),
+    )]);
+    let narrowed = scripted_turn(&mut host, &full_thread, false, "accept").await;
+    let narrowed_output = mock
+        .responses()
+        .last()
+        .and_then(|request| {
+            request["input"].as_array().and_then(|items| {
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| item["call_id"] == "write-narrowed")
+                    .map(|item| item["output"].to_string())
+            })
+        })
+        .unwrap_or_default();
+    println!("full thread, ask first turn: the model read {narrowed_output}");
+    println!(
+        "full thread, ask first turn, outside write: {} {:?}; asked: {}; the file exists: {}; settings updates: {:?}",
+        narrowed.status,
+        narrowed.log,
+        narrowed
+            .at("item/commandExecution/requestApproval")
+            .is_some(),
+        narrowed_file.exists(),
+        narrowed.settings()
+    );
+
+    // A4: a thread started on Ask first, unsubscribed, resumed with the
+    // Full access values in another process.
+    let resumable = open(host.request("thread/start", thread_params(false)).await);
+    let resumable_thread = thread_id(&resumable);
+    let primed = scripted_turn(&mut host, &resumable_thread, false, "decline").await;
+    println!("ask first thread to resume: first turn {}", primed.status);
+    host.request(
+        "thread/unsubscribe",
+        json!({ "threadId": resumable_thread }),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("thread/unsubscribe refused: {error}"));
+    host.stop().await;
+    let mut other = AppServer::start("full-resume", &program, &home, &args, &scratch);
+    other.initialize().await;
+    let resumed = other
+        .request(
+            "thread/resume",
+            with_level(
+                true,
+                false,
+                json!({ "threadId": resumable_thread, "modelProvider": MOCK_PROVIDER, "excludeTurns": true }),
+            ),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("thread/resume refused: {error}"));
+    println!(
+        "ask first thread resumed on full access echoes: {}",
+        echoed(&resumed, "sandbox")
+    );
+    let resume_full = resumed["approvalPolicy"] == "untrusted"
+        && (resumed["sandbox"] == "danger-full-access"
+            || resumed["sandbox"]["type"] == "dangerFullAccess");
+    let resumed_file = outside.join("resumed.txt");
+    mock.queue([shell_call(
+        "write-resumed",
+        &format!("echo resumed > '{}'", resumed_file.display()),
+    )]);
+    let after_resume = scripted_turn(&mut other, &resumable_thread, true, "accept").await;
+    println!(
+        "resumed thread, full access turn, outside write: {} {:?}; the file exists: {}",
+        after_resume.status,
+        after_resume.log,
+        resumed_file.exists()
+    );
+    other.stop().await;
+
+    println!(
+        "A1 ls asked first {ls_asked}, patch asked {patch_asked}; A2 dynamic tool with no request {dynamic_direct}; A3 outside write {}, connection {}; declined file absent {}; echo {echo_full}; A4 widened asks {widened_asks} and writes {}, narrowed writes {}, resumed echo {resume_full} and writes {}",
+        written.exists(),
+        connected > 0,
+        !declined.exists(),
+        moved.exists(),
+        narrowed_file.exists(),
+        resumed_file.exists()
+    );
+    assert!(echo_full, "the Full access pair was not echoed");
+    assert!(ls_asked && patch_asked, "A1 does not hold");
+    assert!(dynamic_direct, "A2 does not hold");
+    assert!(written.exists() && connected > 0, "A3 does not hold");
+    // The daemon answers a refusal `decline`, which the request does not
+    // list under `untrusted`: Codex applies it and the turn goes on, where
+    // `cancel` would end the turn.
+    assert!(
+        !declined.exists() && decline.status == "completed",
+        "a declined command ran or ended its turn: {decline:?}"
+    );
+    assert!(!cancelled.exists(), "a cancelled command ran");
+    assert!(
+        widened_asks == 2 && moved.exists() && resume_full && resumed_file.exists(),
+        "A4 does not hold"
     );
 }

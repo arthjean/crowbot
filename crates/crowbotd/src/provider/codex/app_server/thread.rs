@@ -1,6 +1,6 @@
 //! One conversation's session as a thread of the Codex host: `thread/start`
-//! or `thread/resume` with the bot's settings and the values that ask first
-//! (TD5), a `turn/start` per message, Codex's items as the daemon's events,
+//! or `thread/resume` with the bot's settings and the values of its level
+//! (TD7 of the autonomy PRD), a `turn/start` per message, Codex's items as the daemon's events,
 //! and Codex's requests to act as the daemon's approval requests (TD6, TD7)
 //! or as calls of its dynamic tools (TD4).
 
@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crowbot_protocol::{
-    APPROVAL_TARGET_BYTES, Event, TOOL_INPUT_BYTES, TOOL_OUTPUT_BYTES, ToolKind, ToolStatus,
-    TurnEnd, cut_text,
+    APPROVAL_TARGET_BYTES, Event, PermissionLevel, TOOL_INPUT_BYTES, TOOL_OUTPUT_BYTES, ToolKind,
+    ToolStatus, TurnEnd, cut_text,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -26,47 +26,98 @@ use crate::provider::skill_roots;
 use crate::provider::start_clock::{Phase, StartClock};
 use crate::tools::Registry;
 
-/// The approval policy, the reviewer, and the sandbox in which Codex asks
-/// before each change: codex-acp's `read-only` mode (TD5). The sandbox lets
-/// a command read and write nothing, with no network.
-const APPROVAL_POLICY: &str = "on-request";
+/// The reviewer of every level: the requests come to the daemon, never to
+/// Codex's own reviewer.
 const APPROVALS_REVIEWER: &str = "user";
-const SANDBOX: &str = "read-only";
 
-fn sandbox_policy() -> Value {
-    json!({ "type": "readOnly", "networkAccess": false })
+/// The approval policy of a level (TD7 of
+/// `tasks/prd-crow-bot-autonomy-by-default.md`). On Full access `untrusted`
+/// sends every command and every patch to the daemon, which allows each
+/// one at once after the floors; on Ask first `on-request` lets a command
+/// run in the read-only sandbox with no request, so only what leaves it
+/// waits for a person (`docs/harness-providers.md`, "Codex under the Full
+/// access pair").
+fn approval_policy(level: PermissionLevel) -> &'static str {
+    match level {
+        PermissionLevel::FullAccess => "untrusted",
+        PermissionLevel::AskFirst => "on-request",
+    }
 }
 
-/// The values that ask first, as `thread/start` and `thread/resume` take them.
-fn asks_first(params: &mut Map<String, Value>) {
-    params.insert("sandbox".to_owned(), json!(SANDBOX));
-    params.insert("approvalPolicy".to_owned(), json!(APPROVAL_POLICY));
+/// The sandbox of a level, as `thread/start` and `thread/resume` take it:
+/// none on Full access, where the daemon's floors read every command; on
+/// Ask first a command reads and writes nothing, with no network.
+fn sandbox_mode(level: PermissionLevel) -> &'static str {
+    match level {
+        PermissionLevel::FullAccess => "danger-full-access",
+        PermissionLevel::AskFirst => "read-only",
+    }
+}
+
+/// The sandbox of a level, as `turn/start` takes it.
+fn sandbox_policy(level: PermissionLevel) -> Value {
+    match level {
+        PermissionLevel::FullAccess => json!({ "type": "dangerFullAccess" }),
+        PermissionLevel::AskFirst => json!({ "type": "readOnly", "networkAccess": false }),
+    }
+}
+
+/// The sandbox of a level in a person's words, for a mismatch's message.
+fn sandbox_words(level: PermissionLevel) -> &'static str {
+    match level {
+        PermissionLevel::FullAccess => "full-access",
+        PermissionLevel::AskFirst => "read-only",
+    }
+}
+
+/// The values of a level, as `thread/start` and `thread/resume` take them.
+fn level_values(params: &mut Map<String, Value>, level: PermissionLevel) {
+    params.insert("sandbox".to_owned(), json!(sandbox_mode(level)));
+    params.insert("approvalPolicy".to_owned(), json!(approval_policy(level)));
     params.insert("approvalsReviewer".to_owned(), json!(APPROVALS_REVIEWER));
 }
 
-/// Whether a sandbox Codex reports is the read-only one with no network.
-fn read_only(sandbox: Option<&Value>) -> bool {
+/// The values of a level, as `turn/start` takes them.
+fn turn_values(params: &mut Map<String, Value>, level: PermissionLevel) {
+    params.insert("approvalPolicy".to_owned(), json!(approval_policy(level)));
+    params.insert("approvalsReviewer".to_owned(), json!(APPROVALS_REVIEWER));
+    params.insert("sandboxPolicy".to_owned(), sandbox_policy(level));
+}
+
+/// Whether a sandbox Codex reports is the one of `level`: a string as
+/// `thread/start` takes it, or an object as `turn/start` takes it (the
+/// pinned Codex echoes the object for both).
+fn kept_sandbox(sandbox: Option<&Value>, level: PermissionLevel) -> bool {
     let Some(sandbox) = sandbox else {
         return false;
     };
-    sandbox.as_str() == Some(SANDBOX)
-        || (sandbox.get("type").and_then(Value::as_str) == Some("readOnly")
-            && !sandbox
-                .get("networkAccess")
-                .and_then(Value::as_bool)
-                .unwrap_or(false))
+    let kind = sandbox.get("type").and_then(Value::as_str);
+    match level {
+        PermissionLevel::FullAccess => {
+            sandbox.as_str() == Some("danger-full-access") || kind == Some("dangerFullAccess")
+        }
+        PermissionLevel::AskFirst => {
+            sandbox.as_str() == Some("read-only")
+                || (kind == Some("readOnly")
+                    && !sandbox
+                        .get("networkAccess")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false))
+        }
+    }
 }
 
-/// The values that ask first Codex reports for a thread, and whether they
-/// are the daemon's: the answer to `thread/start` or `thread/resume`
-/// (`sandbox`), or a `thread/settings/updated` (`sandboxPolicy`).
-fn left_values(reported: &Value, sandbox_key: &str) -> Option<String> {
+/// The values Codex reports for a thread when they are not those of
+/// `level`, the level of the values the thread last sent: the answer to
+/// `thread/start` or `thread/resume` (`sandbox`), or a
+/// `thread/settings/updated` (`sandboxPolicy`).
+fn left_values(reported: &Value, sandbox_key: &str, level: PermissionLevel) -> Option<String> {
     let policy = reported.get("approvalPolicy");
     let reviewer = reported.get("approvalsReviewer");
     let sandbox = reported.get(sandbox_key);
-    let kept = policy.and_then(Value::as_str) == Some(APPROVAL_POLICY)
+    let kept = policy.and_then(Value::as_str) == Some(approval_policy(level))
         && reviewer.and_then(Value::as_str) == Some(APPROVALS_REVIEWER)
-        && read_only(sandbox);
+        && kept_sandbox(sandbox, level);
     (!kept).then(|| {
         let shown =
             |value: Option<&Value>| value.map_or_else(|| "none".to_owned(), Value::to_string);
@@ -79,16 +130,18 @@ fn left_values(reported: &Value, sandbox_key: &str) -> Option<String> {
     })
 }
 
-/// The failure of a thread that left the values that ask first: before
-/// any turn (`opened`), or during one, which is stopped.
-fn left_error(name: &str, values: &str, opened: bool) -> SessionFailure {
+/// The failure of a thread that left the values of `level`: before any
+/// turn (`opened`), or during one, which is stopped.
+fn left_error(name: &str, values: &str, level: PermissionLevel, opened: bool) -> SessionFailure {
     let end = if opened {
         "No tool was run."
     } else {
         "The turn was stopped."
     };
     SessionFailure::plain(format!(
-        "{name} runs with {values} instead of the approval policy `{APPROVAL_POLICY}`, the reviewer `{APPROVALS_REVIEWER}`, and the read-only sandbox, so Crow Bot would not receive its approval requests. {end}"
+        "{name} runs with {values} instead of the approval policy `{}`, the reviewer `{APPROVALS_REVIEWER}`, and the {} sandbox, so Crow Bot would not receive its approval requests. {end}",
+        approval_policy(level),
+        sandbox_words(level)
     ))
 }
 
@@ -607,13 +660,17 @@ pub(super) fn request(live: &Arc<Live>, id: Value, method: &str, params: Value) 
                     request_of(paths.first().cloned(), false, Some(paths)),
                 )
             };
-            let decline = offered_or_cancel(&params, "decline");
             let answer = route.ask(item, cut(title, TOOL_INPUT_BYTES), request);
             tokio::spawn(async move {
                 let decision = match answer.await {
                     Ok(ApprovalAnswer::Allow) => "accept",
                     Ok(ApprovalAnswer::Cancel) => "cancel",
-                    Ok(ApprovalAnswer::Decline) | Err(_) => decline,
+                    // `decline`, which a command request never lists, is
+                    // applied and lets the turn go on; `cancel`, the only
+                    // refusal it lists, would end the turn
+                    // (`docs/harness-providers.md`, "Codex under the Full
+                    // access pair").
+                    Ok(ApprovalAnswer::Decline) | Err(_) => "decline",
                 };
                 rpc.respond(&id, json!({ "decision": decision }));
             });
@@ -843,11 +900,13 @@ struct Opener<'a> {
     instructions: String,
     config: Value,
     dynamic: Option<Arc<ToolSession>>,
+    /// The bot's level when the session opens.
+    level: PermissionLevel,
 }
 
 impl Opener<'_> {
     /// Starts a thread: the bot's model, folder, and instructions, the
-    /// values that ask first, and the daemon's tools.
+    /// values of its level, and the daemon's tools.
     async fn start(&self, model: Option<&str>) -> Result<(OpenThread, Value), RpcError> {
         let mut params = Map::new();
         if let Some(model) = model {
@@ -859,7 +918,7 @@ impl Opener<'_> {
             params.insert("developerInstructions".to_owned(), json!(self.instructions));
         }
         params.insert("config".to_owned(), self.config.clone());
-        asks_first(&mut params);
+        level_values(&mut params, self.level);
         if let Some(tools) = &self.dynamic {
             params.insert(
                 "dynamicTools".to_owned(),
@@ -932,6 +991,7 @@ pub async fn run_thread(
         model,
         effort,
         clock,
+        level,
         ..
     } = config;
     let name = live.name;
@@ -985,6 +1045,7 @@ pub async fn run_thread(
         instructions: system_prompt.instructions,
         config: thread_config.clone(),
         dynamic: dynamic.clone(),
+        level,
     };
 
     // The handoff a thread that replaces a refused one reads with its first
@@ -1003,7 +1064,7 @@ pub async fn run_thread(
             params.insert("cwd".to_owned(), json!(cwd_text));
             params.insert("config".to_owned(), thread_config.clone());
             params.insert("excludeTurns".to_owned(), json!(true));
-            asks_first(&mut params);
+            level_values(&mut params, level);
             match live
                 .rpc
                 .request("thread/resume", Value::Object(params))
@@ -1034,10 +1095,15 @@ pub async fn run_thread(
             }
         }
     };
-    if let Some(values) = left_values(&answer, "sandbox") {
-        // A thread that would run without asking is closed before any turn.
-        return Err(left_error(name, &values, true));
+    if let Some(values) = left_values(&answer, "sandbox", level) {
+        // A thread that runs with other values than the daemon sent is
+        // closed before any turn.
+        return Err(left_error(name, &values, level, true));
     }
+    // The level of the values the thread last sent, against which every
+    // value Codex reports is read: a level that changes between two turns
+    // reaches the next `turn/start`, and Codex's report of it is expected.
+    let mut sent = level;
     let thread_id = open.id.clone();
     if opened_new && !system_prompt.sections.trim().is_empty() {
         // The sections frozen for the session reach a new thread before its
@@ -1077,8 +1143,8 @@ pub async fn run_thread(
     }
 
     let mut tokens = Tokens::default();
-    // Values that ask first that Codex reported leaving between two turns:
-    // the next prompt fails on them.
+    // Values other than those the thread last sent that Codex reported
+    // between two turns: the next prompt fails on them.
     let mut left: Option<String> = None;
     loop {
         let command = match first.next() {
@@ -1092,7 +1158,7 @@ pub async fn run_thread(
                     match notice {
                         Notice::Settings(params) => {
                             let settings = params.get("threadSettings").cloned().unwrap_or(Value::Null);
-                            if let Some(values) = left_values(&settings, "sandboxPolicy") {
+                            if let Some(values) = left_values(&settings, "sandboxPolicy", sent) {
                                 left = Some(values);
                             }
                         }
@@ -1110,12 +1176,13 @@ pub async fn run_thread(
             text: message,
             handoff,
             note,
+            level,
         } = command
         else {
             continue;
         };
         if let Some(values) = left.take() {
-            return Err(left_error(name, &values, true));
+            return Err(left_error(name, &values, sent, true));
         }
         let handoff = lost_handoff.take().or(handoff);
         let input: Vec<Value> = handoff
@@ -1130,9 +1197,8 @@ pub async fn run_thread(
         if let Some(effort) = &effort {
             params.insert("effort".to_owned(), json!(effort));
         }
-        params.insert("approvalPolicy".to_owned(), json!(APPROVAL_POLICY));
-        params.insert("approvalsReviewer".to_owned(), json!(APPROVALS_REVIEWER));
-        params.insert("sandboxPolicy".to_owned(), sandbox_policy());
+        sent = level;
+        turn_values(&mut params, sent);
         clock.prompt_sent();
         let mut starting = std::pin::pin!(live.rpc.request("turn/start", Value::Object(params)));
         // A stop asked before Codex named the turn waits for its id.
@@ -1187,11 +1253,12 @@ pub async fn run_thread(
                     Notice::Tokens(usage) => tokens.observe(&usage),
                     Notice::Settings(params) => {
                         let settings = params.get("threadSettings").cloned().unwrap_or(Value::Null);
-                        if let Some(values) = left_values(&settings, "sandboxPolicy") {
-                            // Codex would now act without asking: the turn
-                            // stops, and the thread closes with the session.
+                        if let Some(values) = left_values(&settings, "sandboxPolicy", sent) {
+                            // Codex would now act on other values than the
+                            // turn's: the turn stops, and the thread closes
+                            // with the session.
                             interrupt(Vec::new());
-                            return Err(left_error(name, &values, false));
+                            return Err(left_error(name, &values, sent, false));
                         }
                     }
                 },
@@ -1226,33 +1293,111 @@ pub async fn run_thread(
 mod tests {
     use super::*;
 
+    const ASK: PermissionLevel = PermissionLevel::AskFirst;
+    const FULL: PermissionLevel = PermissionLevel::FullAccess;
+
     #[test]
-    fn only_the_values_that_ask_first_are_kept() {
+    fn only_the_values_of_the_level_sent_are_kept() {
         let kept = json!({
             "approvalPolicy": "on-request",
             "approvalsReviewer": "user",
             "sandbox": { "type": "readOnly", "networkAccess": false },
         });
-        assert_eq!(left_values(&kept, "sandbox"), None);
+        assert_eq!(left_values(&kept, "sandbox", ASK), None);
+        assert!(left_values(&kept, "sandbox", FULL).is_some());
         let never = json!({
             "approvalPolicy": "never",
             "approvalsReviewer": "user",
             "sandbox": { "type": "readOnly" },
         });
-        let left = left_values(&never, "sandbox").unwrap();
+        let left = left_values(&never, "sandbox", ASK).unwrap();
         assert!(left.contains("\"never\""), "{left}");
         let network = json!({
             "approvalPolicy": "on-request",
             "approvalsReviewer": "user",
             "sandboxPolicy": { "type": "readOnly", "networkAccess": true },
         });
-        assert!(left_values(&network, "sandboxPolicy").is_some());
+        assert!(left_values(&network, "sandboxPolicy", ASK).is_some());
         let writes = json!({
             "approvalPolicy": "on-request",
             "approvalsReviewer": "auto_review",
             "sandboxPolicy": { "type": "readOnly" },
         });
-        assert!(left_values(&writes, "sandboxPolicy").is_some());
+        assert!(left_values(&writes, "sandboxPolicy", ASK).is_some());
+    }
+
+    #[test]
+    fn the_full_access_pair_is_kept_in_either_spelling_of_its_sandbox() {
+        // The pinned Codex echoes the object for `thread/start` too.
+        for sandbox in [
+            json!("danger-full-access"),
+            json!({ "type": "dangerFullAccess" }),
+        ] {
+            let reported = json!({
+                "approvalPolicy": "untrusted",
+                "approvalsReviewer": "user",
+                "sandbox": sandbox,
+            });
+            assert_eq!(left_values(&reported, "sandbox", FULL), None);
+            assert!(left_values(&reported, "sandbox", ASK).is_some());
+        }
+        let on_request = json!({
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "sandboxPolicy": { "type": "dangerFullAccess" },
+        });
+        assert!(left_values(&on_request, "sandboxPolicy", FULL).is_some());
+        let workspace = json!({
+            "approvalPolicy": "untrusted",
+            "approvalsReviewer": "user",
+            "sandboxPolicy": { "type": "workspaceWrite", "networkAccess": true },
+        });
+        assert!(left_values(&workspace, "sandboxPolicy", FULL).is_some());
+    }
+
+    #[test]
+    fn each_level_sends_its_pair() {
+        let mut thread = Map::new();
+        level_values(&mut thread, FULL);
+        assert_eq!(
+            Value::Object(thread),
+            json!({
+                "sandbox": "danger-full-access",
+                "approvalPolicy": "untrusted",
+                "approvalsReviewer": "user",
+            })
+        );
+        let mut turn = Map::new();
+        turn_values(&mut turn, FULL);
+        assert_eq!(
+            Value::Object(turn),
+            json!({
+                "approvalPolicy": "untrusted",
+                "approvalsReviewer": "user",
+                "sandboxPolicy": { "type": "dangerFullAccess" },
+            })
+        );
+        let mut turn = Map::new();
+        turn_values(&mut turn, ASK);
+        assert_eq!(
+            Value::Object(turn),
+            json!({
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+                "sandboxPolicy": { "type": "readOnly", "networkAccess": false },
+            })
+        );
+    }
+
+    #[test]
+    fn a_mismatch_names_the_values_of_the_level() {
+        let failure = left_error("ChatGPT", "approval policy \"never\"", FULL, true);
+        assert_eq!(
+            failure.message,
+            "ChatGPT runs with approval policy \"never\" instead of the approval policy `untrusted`, the reviewer `user`, and the full-access sandbox, so Crow Bot would not receive its approval requests. No tool was run."
+        );
+        let failure = left_error("ChatGPT", "x", ASK, false);
+        assert!(failure.message.ends_with("the reviewer `user`, and the read-only sandbox, so Crow Bot would not receive its approval requests. The turn was stopped."));
     }
 
     #[test]
