@@ -279,6 +279,34 @@ impl Store {
         }
     }
 
+    /// Applies a review's batch as `change_memory` does, but refuses it
+    /// whole when it corrects or retires an entry a person wrote: a review
+    /// runs with no person present, so it never rewrites a person's words
+    /// (TD6 of the autonomy PRD). An id that names no active entry is left to
+    /// `change_memory`, which refuses it as for any writer.
+    pub fn change_memory_as_review(
+        &self,
+        writer: &MemoryWriter,
+        operations: &[MemoryOperation],
+    ) -> Result<Vec<OperationResult>, StoreError> {
+        for (index, operation) in operations.iter().enumerate() {
+            let (MemoryOperation::Correct { id, .. } | MemoryOperation::Retire { id }) = operation
+            else {
+                continue;
+            };
+            match self.visible_entry(writer.bot_id, *id, index) {
+                Ok(entry) if entry.author == MemoryAuthor::User => {
+                    return Err(StoreError::Refused(format!(
+                        "Entry {id} was written by a person, so a review cannot correct or retire it. Nothing changed; send the batch again without it, or add an entry that notes the disagreement."
+                    )));
+                }
+                Ok(_) | Err(StoreError::Refused(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.change_memory(writer, operations)
+    }
+
     fn apply_operations(
         &self,
         writer: &MemoryWriter,
@@ -763,6 +791,95 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retired, None);
+    }
+
+    #[test]
+    fn a_review_changes_a_bot_s_or_a_review_s_entry_and_never_a_person_s() {
+        let store = store();
+        let (ada, event) = bot(&store, "Ada");
+        let as_author = |author| MemoryWriter {
+            author,
+            ..writer(ada, event)
+        };
+        let review = as_author(MemoryAuthor::Review);
+        let ids: Vec<i64> = [
+            (MemoryAuthor::Bot, "Lives in Lyon."),
+            (MemoryAuthor::Review, "Drinks tea."),
+            (MemoryAuthor::User, "Prefers short answers."),
+        ]
+        .into_iter()
+        .map(|(author, text)| {
+            store
+                .change_memory(&as_author(author), &[add(MemoryScope::Bot, text, false)])
+                .unwrap()[0]
+                .entry_id
+        })
+        .collect();
+        let (bots, reviews, persons) = (ids[0], ids[1], ids[2]);
+
+        // A batch that touches a person's entry is refused whole.
+        let message = refusal(store.change_memory_as_review(
+            &review,
+            &[
+                add(MemoryScope::Bot, "Moved to Nantes.", false),
+                MemoryOperation::Retire { id: persons },
+            ],
+        ));
+        assert_eq!(
+            message,
+            format!(
+                "Entry {persons} was written by a person, so a review cannot correct or retire it. Nothing changed; send the batch again without it, or add an entry that notes the disagreement."
+            )
+        );
+        let correct = MemoryOperation::Correct {
+            id: persons,
+            text: Some("Prefers long answers.".to_owned()),
+            core: None,
+        };
+        refusal(store.change_memory_as_review(&review, &[correct]));
+        assert_eq!(store.memory(ada).unwrap().len(), 3);
+
+        // A bot's entry and a review's entry change, as the review's.
+        let applied = store
+            .change_memory_as_review(
+                &review,
+                &[
+                    MemoryOperation::Retire { id: bots },
+                    MemoryOperation::Correct {
+                        id: reviews,
+                        text: Some("Drinks coffee.".to_owned()),
+                        core: None,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            applied[0].change.as_ref().unwrap().kind,
+            MemoryChangeKind::Retired
+        );
+        let corrected = applied[1].change.as_ref().unwrap();
+        assert_eq!(corrected.kind, MemoryChangeKind::Corrected);
+        let entries = store.memory(ada).unwrap();
+        let texts: Vec<_> = entries.iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(texts, ["Prefers short answers.", "Drinks coffee."]);
+        assert_eq!(entries[1].author, MemoryAuthor::Review);
+
+        // An entry already retired is refused as for any writer.
+        let message = refusal(
+            store.change_memory_as_review(&review, &[MemoryOperation::Retire { id: bots }]),
+        );
+        assert!(
+            message.contains(&format!("no active memory entry has the id {bots}")),
+            "{message}"
+        );
+        // A bot outside a review still changes a person's entry.
+        store
+            .change_memory(
+                &writer(ada, event),
+                &[MemoryOperation::Retire { id: persons }],
+            )
+            .unwrap();
+        assert_eq!(store.memory(ada).unwrap().len(), 1);
     }
 
     #[test]

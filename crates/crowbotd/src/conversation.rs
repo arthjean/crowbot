@@ -2296,8 +2296,6 @@ impl Actor {
                         if let Some(event) = applied.event {
                             let memory = match &event {
                                 Event::MemoryChanged { changes, .. } => Some(changes.clone()),
-                                // A proposal waits on the memory page.
-                                Event::MemoryChangeProposed { .. } => Some(Vec::new()),
                                 _ => None,
                             };
                             let skills = matches!(event, Event::SkillChanged { .. });

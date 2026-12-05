@@ -64,7 +64,7 @@ A skill holds the steps in the order they run, each command with its exact optio
 
 const MEMORY_OR_SKILL: &str = "## Memory or skill
 
-Memory holds facts: who the person is, what they prefer, how their work is set up, and a correction that should hold in every conversation. A skill holds how to do a kind of task. Keep a fact with the memory tool and a procedure with skill_manage, never the same thing in both. Keep facts that last, not the state of one task. A review adds memory entries on its own; a correction or a retirement of an entry waits for the person, so propose one only when an entry is wrong.";
+Memory holds facts: who the person is, what they prefer, how their work is set up, and a correction that should hold in every conversation. A skill holds how to do a kind of task. Keep a fact with the memory tool and a procedure with skill_manage, never the same thing in both. Keep facts that last, not the state of one task. Correct or retire an entry only when it is wrong or no longer true; an entry a person wrote is theirs, so never correct or retire it: add an entry that notes the disagreement instead.";
 
 const CHANGE_NOTHING: &str = "## When to change nothing
 

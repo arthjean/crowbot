@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use crowbot_protocol::{
     ApprovalReason, BotPatch, BotSkillFigures, ClientMessage, Consumption, DAILY_TURN_LIMIT_MAX,
-    Event, Figure, HarnessSettings, Interruption, MemoryAuthor, MemoryEntry, MemoryOperation,
-    MemoryProposal, MemoryScope, OriginConsumption, ProposalDecision, ServerMessage, SkillAuthor,
-    SkillChangeKind, SkillFigures, TurnEnd, TurnOrigin, TurnRefusal, TurnSwitches, UserMessage,
+    Event, Figure, HarnessSettings, Interruption, MemoryAuthor, MemoryChangeKind, MemoryEntry,
+    MemoryOperation, MemoryProposal, MemoryScope, OriginConsumption, ProposalDecision,
+    ServerMessage, SkillAuthor, SkillChangeKind, SkillFigures, TurnEnd, TurnOrigin, TurnRefusal,
+    TurnSwitches, UserMessage,
 };
 use serde_json::json;
 
@@ -1090,8 +1091,8 @@ async fn the_turns_that_load_a_skill_are_counted_per_version() {
     assert!(missing.contains("no skill named nothing"), "{missing}");
 }
 
-// US-018 and US-019 of the parity PRD: a review proposes what it corrects
-// or retires, and a person decides.
+// US-018 and US-019 of the parity PRD: a review proposed what it corrected
+// or retired, and a person decided; the proposals stored then stay.
 
 /// The memory of a bot once `count` proposals wait.
 async fn until_proposals(
@@ -1200,12 +1201,187 @@ async fn review_calling_memory(
     (review, reply_of(&events))
 }
 
+/// The events of a conversation once one matches, read again from the
+/// store until it does.
+async fn until_recorded(
+    client: &mut Client,
+    conversation: i64,
+    matches: impl Fn(&Event) -> bool,
+) -> Vec<Event> {
+    for _ in 0..600 {
+        let events = support::events(&client.open(conversation).await);
+        if events.iter().any(&matches) {
+            return events;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("conversation {conversation} never recorded the event");
+}
+
+// US-009 of the autonomy PRD: a review applies its corrections and
+// retirements, and never changes an entry a person wrote.
 #[tokio::test]
-async fn a_review_proposes_a_retirement_and_a_person_accepts_or_declines_it() {
+async fn a_review_corrects_and_retires_on_its_own_but_never_a_person_s_entry() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
     let (bot_id, work) = bot(&mut client, "Careful").await;
-    allow(&mut client, bot_id, with(&[TurnOrigin::Review], 5)).await;
+    allow(&mut client, bot_id, with(&[TurnOrigin::Review], 10)).await;
+    let written = json!({ "operations": [
+        { "op": "add", "scope": "bot", "text": "Lives in Lyon.", "core": false }
+    ] });
+    let answer = client.ask(work, &format!("mcpcall memory {written}")).await;
+    assert!(answer.contains("failed=false"), "{answer}");
+    client
+        .send(ClientMessage::ChangeMemory {
+            bot_id,
+            operations: vec![kept("Prefers short answers.")],
+        })
+        .await;
+    let (entries, _) = until_memory(&mut client, bot_id).await;
+    let lyon = entries
+        .iter()
+        .find(|entry| entry.author == MemoryAuthor::Bot)
+        .unwrap()
+        .id;
+    let persons = entries
+        .iter()
+        .find(|entry| entry.author == MemoryAuthor::User)
+        .unwrap()
+        .id;
+
+    // A batch that retires a bot's entry applies, as the review's change.
+    let operations = json!({ "operations": [
+        { "op": "add", "scope": "bot", "text": "Moved to Nantes.", "core": false },
+        { "op": "retire", "id": lyon }
+    ] });
+    let (first, answer) =
+        review_calling_memory(&daemon, &mut client, bot_id, work, &[work], operations).await;
+    assert!(!answer.contains("waits for the person"), "{answer}");
+    assert!(answer.contains(&format!("Retired #{lyon}")), "{answer}");
+    let reviewed = support::events(&client.open(first).await);
+    assert!(reviewed.iter().any(|event| matches!(
+        event,
+        Event::MemoryChanged { author: MemoryAuthor::Review, changes } if changes.len() == 2
+    )));
+    let recorded = until_recorded(&mut client, work, |event| {
+        matches!(event, Event::ReviewApplied { .. })
+    })
+    .await;
+    assert!(recorded.iter().any(|event| matches!(
+        event,
+        Event::ReviewApplied { review_conversation_id, memory, .. }
+            if *review_conversation_id == first
+                && memory.iter().any(|change| change.kind == MemoryChangeKind::Retired
+                    && change.entry_id == lyon)
+    )));
+    assert!(
+        !recorded
+            .iter()
+            .any(|event| matches!(event, Event::MemoryChangeProposed { .. }))
+    );
+    let (entries, proposals) = until_proposals(&mut client, bot_id, 0).await;
+    assert!(proposals.is_empty());
+    let texts: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
+    assert_eq!(texts, ["Prefers short answers.", "Moved to Nantes."]);
+    let nantes = entries[1].id;
+    assert_eq!(entries[1].author, MemoryAuthor::Review);
+
+    // A review corrects an entry a review wrote.
+    let operations = json!({ "operations": [
+        { "op": "correct", "id": nantes, "text": "Moved to Paris." }
+    ] });
+    let (second, answer) = review_calling_memory(
+        &daemon,
+        &mut client,
+        bot_id,
+        work,
+        &[work, first],
+        operations,
+    )
+    .await;
+    assert!(answer.contains(&format!("Corrected #{nantes}")), "{answer}");
+    let (entries, _) = until_proposals(&mut client, bot_id, 0).await;
+    let paris = entries.last().unwrap();
+    assert_eq!(
+        (paris.text.as_str(), paris.author, paris.replaces),
+        ("Moved to Paris.", MemoryAuthor::Review, Some(nantes))
+    );
+
+    // A batch that touches a person's entry is refused whole, with its id.
+    let operations = json!({ "operations": [
+        { "op": "add", "scope": "bot", "text": "Prefers long answers.", "core": false },
+        { "op": "retire", "id": persons }
+    ] });
+    let known = [work, first, second];
+    let (third, answer) =
+        review_calling_memory(&daemon, &mut client, bot_id, work, &known, operations).await;
+    assert!(
+        answer.contains(&format!(
+            "Entry {persons} was written by a person, so a review cannot correct or retire it. Nothing changed; send the batch again without it, or add an entry that notes the disagreement."
+        )),
+        "{answer}"
+    );
+    let (unchanged, _) = until_proposals(&mut client, bot_id, 0).await;
+    assert_eq!(unchanged, entries);
+
+    // A batch that retires an entry already retired is refused, as before.
+    let operations = json!({ "operations": [{ "op": "retire", "id": lyon }] });
+    let known = [work, first, second, third];
+    let (_, answer) =
+        review_calling_memory(&daemon, &mut client, bot_id, work, &known, operations).await;
+    assert!(
+        answer.contains(&format!("no active memory entry has the id {lyon}")),
+        "{answer}"
+    );
+    let (unchanged, proposals) = until_proposals(&mut client, bot_id, 0).await;
+    assert_eq!(unchanged, entries);
+    assert!(proposals.is_empty());
+
+    // Outside a review, the bot still retires a person's entry.
+    let operations = json!({ "operations": [{ "op": "retire", "id": persons }] });
+    let answer = client
+        .ask(work, &format!("mcpcall memory {operations}"))
+        .await;
+    assert!(answer.contains(&format!("Retired #{persons}")), "{answer}");
+    let (entries, _) = until_proposals(&mut client, bot_id, 0).await;
+    assert!(entries.iter().all(|entry| entry.id != persons));
+}
+
+/// Stores a pending proposal of a review the way an earlier daemon did,
+/// with the event that told it in the conversation.
+fn stored_proposal(daemon: &Daemon, bot_id: i64, work: i64, operations: &[MemoryOperation]) -> i64 {
+    let database = rusqlite::Connection::open(daemon.database()).unwrap();
+    database
+        .execute(
+            "INSERT INTO memory_proposals
+                (bot_id, review_id, conversation_id, operations, state, created_at_ms)
+             VALUES (?1, ?2, ?2, ?3, 'pending', 1)",
+            rusqlite::params![bot_id, work, serde_json::to_string(operations).unwrap()],
+        )
+        .unwrap();
+    let proposal_id = database.last_insert_rowid();
+    let event = Event::MemoryChangeProposed {
+        proposal_id,
+        review_conversation_id: work,
+        operations: operations.to_vec(),
+    };
+    database
+        .execute(
+            "INSERT INTO events (conversation_id, kind, payload, created_at_ms)
+             VALUES (?1, 'memory_change_proposed', ?2, 1)",
+            rusqlite::params![work, serde_json::to_string(&event).unwrap()],
+        )
+        .unwrap();
+    proposal_id
+}
+
+// TD9 of the autonomy PRD: a proposal stored before stays listed, and a
+// person accepts or declines it as before.
+#[tokio::test]
+async fn a_proposal_stored_before_stays_listed_and_resolvable() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, work) = bot(&mut client, "Careful").await;
     client
         .send(ClientMessage::ChangeMemory {
             bot_id,
@@ -1214,76 +1390,59 @@ async fn a_review_proposes_a_retirement_and_a_person_accepts_or_declines_it() {
         .await;
     let (entries, _) = until_memory(&mut client, bot_id).await;
     let (lyon, tea) = (entries[0].id, entries[1].id);
+    let accepted = stored_proposal(
+        &daemon,
+        bot_id,
+        work,
+        &[
+            kept("Moved to Nantes."),
+            MemoryOperation::Retire { id: lyon },
+        ],
+    );
+    let declined = stored_proposal(
+        &daemon,
+        bot_id,
+        work,
+        &[MemoryOperation::Retire { id: tea }],
+    );
+    let stale = stored_proposal(
+        &daemon,
+        bot_id,
+        work,
+        &[MemoryOperation::Retire { id: tea }],
+    );
 
-    // A batch that retires an entry changes nothing and waits, whole.
-    let operations = json!({ "operations": [
-        { "op": "add", "scope": "bot", "text": "Moved to Nantes.", "core": false },
-        { "op": "retire", "id": lyon }
-    ] });
-    let (review, answer) =
-        review_calling_memory(&daemon, &mut client, bot_id, work, &[work], operations).await;
-    assert!(answer.contains("waits for the person"), "{answer}");
-    let (entries, proposals) = until_proposals(&mut client, bot_id, 1).await;
+    let (entries, proposals) = until_proposals(&mut client, bot_id, 3).await;
     assert_eq!(entries.len(), 2);
-    let proposal = &proposals[0];
-    assert_eq!(proposal.review_conversation_id, review);
-    assert_eq!(proposal.conversation_id, work);
-    assert_eq!(proposal.operations.len(), 2);
-    assert!(matches!(
-        proposal.operations[1],
-        MemoryOperation::Retire { id } if id == lyon
-    ));
+    let ids: Vec<i64> = proposals.iter().map(|proposal| proposal.id).collect();
+    assert_eq!(ids, [accepted, declined, stale]);
     let recorded = support::events(&client.open(work).await);
     assert!(recorded.iter().any(|event| matches!(
         event,
-        Event::MemoryChangeProposed { proposal_id, review_conversation_id, .. }
-            if *proposal_id == proposal.id && *review_conversation_id == review
+        Event::MemoryChangeProposed { proposal_id, .. } if *proposal_id == accepted
     )));
-    assert!(
-        !recorded
-            .iter()
-            .any(|event| matches!(event, Event::ReviewApplied { .. }))
-    );
 
     // Accepted, it applies whole, as the review's change.
     let (entries, proposals) =
-        resolve(&mut client, bot_id, proposal.id, ProposalDecision::Accept).await;
+        resolve(&mut client, bot_id, accepted, ProposalDecision::Accept).await;
     let texts: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
     assert_eq!(texts, ["Drinks tea.", "Moved to Nantes."]);
-    assert!(proposals.is_empty());
+    assert_eq!(proposals.len(), 2);
     let current = support::events(&client.open(work).await);
     assert!(current.iter().any(|event| matches!(
         event,
         Event::MemoryChanged { author: MemoryAuthor::Review, changes } if changes.len() == 2
     )));
-    let again = refused(&mut client, bot_id, proposal.id, ProposalDecision::Accept).await;
+    let again = refused(&mut client, bot_id, accepted, ProposalDecision::Accept).await;
     assert!(again.contains("already resolved"), "{again}");
-    let missing = refused(&mut client, bot_id, 9_999, ProposalDecision::Decline).await;
-    assert!(missing.contains("9999"), "{missing}");
 
-    // A proposal on an entry a person retired since is stale; a declined
-    // one changes nothing.
-    let known = [work, review];
-    let operations =
-        json!({ "operations": [{ "op": "correct", "id": tea, "text": "Drinks coffee." }] });
-    let (second, _) =
-        review_calling_memory(&daemon, &mut client, bot_id, work, &known, operations).await;
-    let operations = json!({ "operations": [{ "op": "retire", "id": tea }] });
-    let (_, _) = review_calling_memory(
-        &daemon,
-        &mut client,
-        bot_id,
-        work,
-        &[work, review, second],
-        operations,
-    )
-    .await;
-    let (_, proposals) = until_proposals(&mut client, bot_id, 2).await;
-    let (stale, declined) = (proposals[0].id, proposals[1].id);
+    // Declined, it changes nothing.
     let (entries, proposals) =
         resolve(&mut client, bot_id, declined, ProposalDecision::Decline).await;
     assert_eq!(entries.len(), 2);
     assert_eq!(proposals.len(), 1);
+
+    // On an entry a person retired since, it is stale.
     client
         .send(ClientMessage::ChangeMemory {
             bot_id,
@@ -1296,7 +1455,6 @@ async fn a_review_proposes_a_retirement_and_a_person_accepts_or_declines_it() {
         refusal.contains(&format!("Entry #{tea}")) && refusal.contains("stale"),
         "{refusal}"
     );
-    // The stale proposal leaves the list; the entries stay as they were.
     let (entries, _) = until_proposals(&mut client, bot_id, 0).await;
     assert_eq!(entries.len(), 1);
 }

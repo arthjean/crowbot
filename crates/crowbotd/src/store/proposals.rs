@@ -1,8 +1,10 @@
 //! The changes of memory a review proposed (EP-006 of the parity PRD): a
-//! batch of the `memory` tool that corrects or retires an entry, which a
-//! review may not apply on its own, is checked as if it applied, then kept
-//! whole as a row of `memory_proposals` until a person accepts or declines
-//! it. A proposal that names an entry retired or corrected since is stale.
+//! batch of the `memory` tool that corrected or retired an entry was checked
+//! as if it applied, then kept whole as a row of `memory_proposals` until a
+//! person accepted or declined it. A review now applies such a batch itself
+//! (EP-003 of the autonomy PRD), so no proposal is made any more; the ones
+//! stored before stay listed and resolvable (TD9). A proposal that names an
+//! entry retired or corrected since is stale.
 
 use crowbot_protocol::{Event, MemoryOperation, MemoryProposal};
 use rusqlite::{OptionalExtension, params};
@@ -18,6 +20,8 @@ impl Store {
     /// Keeps a batch of a review as a proposal, once it would apply as it
     /// stands: a batch that would be refused is refused now, and nothing is
     /// kept. An added entry with no source is grounded by the writer's.
+    /// Only the tests make one now, standing for a proposal stored before.
+    #[cfg(test)]
     pub fn propose_memory(
         &self,
         writer: &MemoryWriter,
