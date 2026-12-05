@@ -115,6 +115,20 @@ async fn answer(client: &mut Client, conversation_id: i64, approval: &str, allow
         .await;
 }
 
+/// Stores an allow rule in the database, as a daemon from before allow
+/// rules were retired did: no client message makes one any more.
+fn store_allow_rule(daemon: &Daemon, bot_id: i64, program: &str, args: &[&str]) -> i64 {
+    let connection = rusqlite::Connection::open(daemon.database()).unwrap();
+    connection
+        .query_row(
+            "INSERT INTO approval_rules (bot_id, kind, program, args, created_at_ms)
+                VALUES (?1, 'allow', ?2, ?3, 0) RETURNING id",
+            rusqlite::params![bot_id, program, serde_json::to_string(args).unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 async fn rules_of(client: &mut Client, bot_id: i64) -> Vec<ApprovalRule> {
     client
         .until(|message| match message {
@@ -289,8 +303,8 @@ async fn full_access_declines_what_a_floor_refuses_without_asking() {
     let (bot_id, conversation, workspace) = bot(&mut client, PermissionLevel::FullAccess).await;
     let data = daemon.data_dir().display().to_string();
     let program = std::fs::canonicalize(env!("CARGO_BIN_EXE_crowbotd")).unwrap();
-    // A floor wins over an allow rule that matches the same command.
-    add_rule(&mut client, bot_id, RuleKind::Allow, "rm", &["-rf"]).await;
+    // A stored allow rule that matches the same command changes nothing.
+    store_allow_rule(&daemon, bot_id, "rm", &["-rf"]);
     for command in [
         "ask rm -rf /".to_owned(),
         "ask rm -rf /etc".to_owned(),
@@ -372,7 +386,7 @@ async fn a_rule_is_stored_from_a_client_message_with_its_bot_kind_program_and_ar
     let id = add_rule(
         &mut client,
         bot_id,
-        RuleKind::Allow,
+        RuleKind::Refuse,
         "cargo",
         &["test", "--locked"],
     )
@@ -384,7 +398,8 @@ async fn a_rule_is_stored_from_a_client_message_with_its_bot_kind_program_and_ar
     };
     assert_eq!(rule.id, id);
     assert_eq!(rule.bot_id, bot_id);
-    assert_eq!(rule.kind, RuleKind::Allow);
+    assert_eq!(rule.kind, RuleKind::Refuse);
+    assert!(!rule.retired);
     assert_eq!(rule.program, "cargo");
     assert_eq!(rule.args, ["test", "--locked"]);
 
@@ -402,7 +417,7 @@ async fn a_rule_is_stored_from_a_client_message_with_its_bot_kind_program_and_ar
         .send(ClientMessage::AddApprovalRule {
             bot_id,
             rule: RuleDraft {
-                kind: RuleKind::Allow,
+                kind: RuleKind::Refuse,
                 program: "git status".to_owned(),
                 args: Vec::new(),
             },
@@ -421,13 +436,13 @@ async fn a_refuse_rule_declines_on_full_access_even_with_no_folder() {
     let mut client = daemon.client().await;
     let (bot_id, conversation, workspace) = bot(&mut client, PermissionLevel::FullAccess).await;
     let refuse = add_rule(&mut client, bot_id, RuleKind::Refuse, "git", &["push"]).await;
-    add_rule(&mut client, bot_id, RuleKind::Allow, "git", &["push"]).await;
+    store_allow_rule(&daemon, bot_id, "git", &["push"]);
 
     for command in [
         "ask git push".to_owned(),
         "ask git push origin main".to_owned(),
         "ask /usr/bin/git -C elsewhere push".to_owned(),
-        // Both rules match: the refusal wins.
+        // A stored allow rule matches too, and is not read.
         in_folder(&workspace, "git push"),
     ] {
         let events = turn(&mut client, conversation, &command).await;
@@ -452,49 +467,58 @@ async fn a_refuse_rule_declines_on_full_access_even_with_no_folder() {
     );
 }
 
+// US-012 of `tasks/prd-crow-bot-autonomy-by-default.md`: allow rules are
+// retired, refuse rules kept.
+
 #[tokio::test]
-async fn an_allow_rule_answers_a_simple_command_in_the_bots_folder_on_ask_first() {
+async fn a_new_allow_rule_is_refused_and_nothing_is_stored() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client().await;
+    let (bot_id, _, _) = bot(&mut client, PermissionLevel::AskFirst).await;
+    // A well-formed draft, and one whose program the other checks would
+    // refuse: both get the text of the retirement.
+    for program in ["cargo", "git status"] {
+        client
+            .send(ClientMessage::AddApprovalRule {
+                bot_id,
+                rule: RuleDraft {
+                    kind: RuleKind::Allow,
+                    program: program.to_owned(),
+                    args: vec!["test".to_owned()],
+                },
+            })
+            .await;
+        assert_eq!(
+            client.until_error().await,
+            "Allow rules no longer exist: put the bot on Full access and add a refuse rule for \
+             what it must never run.",
+            "{program}"
+        );
+    }
+    assert!(listed_rules(&mut client, bot_id).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_stored_allow_rule_answers_nothing_and_is_listed_as_retired() {
     let daemon = Daemon::start();
     let mut client = daemon.client().await;
     let (bot_id, conversation, workspace) = bot(&mut client, PermissionLevel::AskFirst).await;
-    let cargo = add_rule(&mut client, bot_id, RuleKind::Allow, "cargo", &["test"]).await;
-    add_rule(&mut client, bot_id, RuleKind::Allow, "git", &["status"]).await;
+    let allow = store_allow_rule(&daemon, bot_id, "cargo", &["test"]);
+    let refuse = add_rule(&mut client, bot_id, RuleKind::Refuse, "git", &["push"]).await;
+
+    // The listing says which rule no longer applies.
+    let rules = listed_rules(&mut client, bot_id).await;
+    let retired: Vec<(i64, bool)> = rules.iter().map(|rule| (rule.id, rule.retired)).collect();
+    assert_eq!(retired, [(allow, true), (refuse, false)]);
+
+    // A request it matches, by an agent that names the bot's folder, waits
+    // for a person on Ask first, and offers a refuse rule only.
     let sub = Path::new(&workspace).join("crate");
     std::fs::create_dir_all(&sub).unwrap();
-
     for command in [
         in_folder(&workspace, "cargo test"),
-        in_folder(&workspace, "cargo test --locked -p crowbotd"),
-        in_folder(&sub.display().to_string(), "cargo test"),
-    ] {
-        let events = turn(&mut client, conversation, &command).await;
-        assert!(!asked(&events), "{command}");
-        assert_eq!(
-            resolutions(&events),
-            [(
-                ApprovalDecision::Allowed,
-                Some(ApprovalReason::Rule { id: cargo })
-            )],
-            "{command}"
-        );
-        assert_eq!(reply(&events), "outcome=allow");
-    }
-
-    let outside = daemon.folder("elsewhere");
-    std::fs::create_dir_all(&outside).unwrap();
-    let escape = Path::new(&workspace).join("crate/../..");
-    for command in [
-        // A pipe, a list, an expansion: opaque.
-        in_folder(&workspace, "cargo test | tee log"),
-        in_folder(&workspace, "cargo test && git push"),
-        in_folder(&workspace, "cargo test $FILTER"),
-        // Another subcommand, another program.
-        in_folder(&workspace, "git push"),
-        in_folder(&workspace, "./cargo test"),
-        // No folder, or a folder outside the bot's.
-        "ask cargo test".to_owned(),
-        in_folder(&outside.display().to_string(), "cargo test"),
-        in_folder(&escape.display().to_string(), "cargo test"),
+        in_folder(&sub.display().to_string(), "cargo test --locked"),
+        in_folder(&workspace, "cargo test && rm -rf target"),
     ] {
         client.say(conversation, &command).await;
         let (approval, _) = waiting(&mut client).await;
@@ -506,15 +530,15 @@ async fn an_allow_rule_answers_a_simple_command_in_the_bots_folder_on_ask_first(
         );
     }
 
-    // A cut command never matches.
-    let long = format!("cargo test {}", "x".repeat(APPROVAL_TARGET_BYTES));
+    // It can be deleted.
     client
-        .say(conversation, &in_folder(&workspace, &long))
+        .send(ClientMessage::DeleteApprovalRule { rule_id: allow })
         .await;
-    let (approval, _) = waiting(&mut client).await;
-    assert_eq!(client.next_within(QUIET).await, None);
-    answer(&mut client, conversation, &approval, false).await;
-    client.until_turn_ends().await;
+    let rules = rules_of(&mut client, bot_id).await;
+    assert_eq!(
+        rules.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+        [refuse]
+    );
 }
 
 #[tokio::test]
@@ -749,60 +773,44 @@ async fn a_rule_made_from_a_waiting_request_is_stored_and_answers_it() {
     let mut client = daemon.client().await;
     let (bot_id, conversation, workspace) = bot(&mut client, PermissionLevel::AskFirst).await;
 
-    // A simple command run in the bot's folder: an allow rule of it answers it.
-    client
-        .say(conversation, &in_folder(&workspace, "cargo test --locked"))
-        .await;
-    let (_, command) = offered(&mut client).await;
-    let command = command.expect("a simple command is offered");
-    assert_eq!(
-        command,
-        RuleCommand {
-            program: "cargo".to_owned(),
-            args: vec!["test".to_owned(), "--locked".to_owned()],
-            allowable: true,
-        }
-    );
-    let (allow, given) = rule_from(&mut client, bot_id, RuleKind::Allow, &command).await;
-    assert_eq!(
-        given,
+    // A simple command, even one run in the bot's folder, is offered as a
+    // refuse rule only (allow rules are retired), and the rule made of it
+    // declines the request.
+    for (text, program, args) in [
         (
-            ApprovalDecision::Allowed,
-            Some(ApprovalReason::Rule { id: allow })
-        )
-    );
-    client.until_reply("outcome=allow").await;
-    client.until_turn_ends().await;
-    let rules = listed_rules(&mut client, bot_id).await;
-    assert!(rules.iter().any(|rule| rule.id == allow
-        && rule.kind == RuleKind::Allow
-        && rule.program == "cargo"
-        && rule.args == ["test", "--locked"]));
-    // The same command later runs with no request.
-    let events = turn(
-        &mut client,
-        conversation,
-        &in_folder(&workspace, "cargo test --locked"),
-    )
-    .await;
-    assert!(!asked(&events));
-
-    // With no folder an allow rule would not answer it: only a refuse rule
-    // is offered, and it declines the request.
-    client.say(conversation, "ask git push").await;
-    let (_, command) = offered(&mut client).await;
-    let command = command.expect("a simple command is offered");
-    assert!(!command.allowable);
-    let (refuse, given) = rule_from(&mut client, bot_id, RuleKind::Refuse, &command).await;
-    assert_eq!(
-        given,
-        (
-            ApprovalDecision::Declined,
-            Some(ApprovalReason::Rule { id: refuse })
-        )
-    );
-    client.until_reply("outcome=reject").await;
-    client.until_turn_ends().await;
+            in_folder(&workspace, "cargo test --locked"),
+            "cargo",
+            vec!["test", "--locked"],
+        ),
+        ("ask git push".to_owned(), "git", vec!["push"]),
+    ] {
+        client.say(conversation, &text).await;
+        let (_, command) = offered(&mut client).await;
+        let command = command.expect("a simple command is offered");
+        assert_eq!(
+            command,
+            RuleCommand {
+                program: program.to_owned(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                allowable: false,
+            }
+        );
+        let (refuse, given) = rule_from(&mut client, bot_id, RuleKind::Refuse, &command).await;
+        assert_eq!(
+            given,
+            (
+                ApprovalDecision::Declined,
+                Some(ApprovalReason::Rule { id: refuse })
+            )
+        );
+        client.until_reply("outcome=reject").await;
+        client.until_turn_ends().await;
+        let rules = listed_rules(&mut client, bot_id).await;
+        assert!(rules.iter().any(|rule| rule.id == refuse
+            && rule.kind == RuleKind::Refuse
+            && rule.program == program
+            && rule.args == args));
+    }
 
     // An opaque or a cut request offers no rule at all.
     let long = format!("cargo test {}", "x".repeat(APPROVAL_TARGET_BYTES));
@@ -956,29 +964,6 @@ async fn full_access_reads_each_command_of_a_list_and_follows_a_literal_cd() {
             // A shell that reads a script from its input runs words no
             // floor read as a command.
             waits("ask echo 'rm -rf /' | sh"),
-        ],
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn an_allow_rule_never_answers_a_list() {
-    let daemon = Daemon::start();
-    let mut client = daemon.client().await;
-    let (bot_id, conversation, workspace) = bot(&mut client, PermissionLevel::AskFirst).await;
-    add_rule(&mut client, bot_id, RuleKind::Allow, "cargo", &["test"]).await;
-    expect_all(
-        &mut client,
-        conversation,
-        &[
-            (
-                in_folder(&workspace, "cargo test"),
-                Outcome::Answered(vec![(
-                    ApprovalDecision::Allowed,
-                    Some(ApprovalReason::Rule { id: 1 }),
-                )]),
-            ),
-            waits(in_folder(&workspace, "cargo test && rm -rf target")),
         ],
     )
     .await;

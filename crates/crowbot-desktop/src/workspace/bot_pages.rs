@@ -958,7 +958,9 @@ impl Workspace {
         cx.notify();
     }
 
-    fn add_typed_rule(&mut self, kind: RuleKind, cx: &mut Context<Self>) {
+    /// Gives the bot a refuse rule of the typed command: the only kind a
+    /// person adds, since allow rules are retired.
+    fn add_typed_rule(&mut self, cx: &mut Context<Self>) {
         let Some(bot_id) = self.panel.bot_id else {
             return;
         };
@@ -974,7 +976,7 @@ impl Workspace {
             vec![ClientMessage::AddApprovalRule {
                 bot_id,
                 rule: RuleDraft {
-                    kind,
+                    kind: RuleKind::Refuse,
                     program,
                     args,
                 },
@@ -986,14 +988,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Makes a rule of the command a waiting request names: the daemon then
-    /// answers the request with it.
-    pub(super) fn rule_from_request(
-        &mut self,
-        approval_id: String,
-        kind: RuleKind,
-        command: RuleCommand,
-    ) {
+    /// Makes a refuse rule of the command a waiting request names: the
+    /// daemon then declines the request with it. Allow rules are retired.
+    pub(super) fn refuse_rule_from_request(&mut self, approval_id: String, command: RuleCommand) {
         let (Some(bot_id), true) = (self.selected_bot, self.live()) else {
             return;
         };
@@ -1005,7 +1002,7 @@ impl Workspace {
             self.connection.send(ClientMessage::AddApprovalRule {
                 bot_id,
                 rule: RuleDraft {
-                    kind,
+                    kind: RuleKind::Refuse,
                     program: command.program,
                     args: command.args,
                 },
@@ -1968,57 +1965,75 @@ impl Workspace {
                     .into_any_element()
             })
             .collect();
-        let own = if rules.is_empty() {
+        let row = |rule: &ApprovalRule, cx: &mut Context<Self>| {
+            let id = rule.id;
+            // A retired rule is an allow rule kept as its owner's data: the
+            // daemon reads it no more (TD8).
+            let (kind, color, fill) = match (rule.retired, rule.kind) {
+                (true, _) | (false, RuleKind::Allow) => {
+                    ("Allow", theme.text_secondary, theme.badge)
+                }
+                (false, RuleKind::Refuse) => ("Refuse", theme.danger_text, theme.danger_soft),
+            };
+            div()
+                .debug_selector(move || format!("rule-{id}"))
+                .min_h(layout::PANEL_ROW)
+                .px(space::S3)
+                .py(space::S2)
+                .flex()
+                .items_center()
+                .gap(space::S2)
+                .child(pill(kind, color, fill))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font(font::mono())
+                        .text_size(text::SM.size)
+                        .line_height(text::SM.leading)
+                        .when(rule.retired, |text| text.text_color(theme.text_muted))
+                        .child(SharedString::from(command_text(&rule.program, &rule.args))),
+                )
+                .children(live.then(|| {
+                    ui::small_icon_button(
+                        ("rule-delete", usize::try_from(id).unwrap_or_default()),
+                        Icon::Trash,
+                        "Delete the rule",
+                        theme,
+                    )
+                    .debug_selector(move || format!("rule-delete-{id}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.delete_rule(id, cx)))
+                }))
+                .into_any_element()
+        };
+        let (retired, active): (Vec<&ApprovalRule>, Vec<&ApprovalRule>) =
+            rules.iter().partition(|rule| rule.retired);
+        let own = if active.is_empty() {
             empty_state(
                 "rules-empty",
                 Icon::ShieldCheck,
                 "No rule of its own",
-                "Choose to always allow or always refuse a command when the bot asks, or add one below.",
+                "Choose to always refuse a command when the bot asks, or add one below.",
                 theme,
             )
             .into_any_element()
         } else {
-            let rows = rules
-                .iter()
-                .map(|rule| {
-                    let id = rule.id;
-                    let (kind, color, fill) = match rule.kind {
-                        RuleKind::Allow => ("Allow", theme.success_text, theme.success_soft),
-                        RuleKind::Refuse => ("Refuse", theme.danger_text, theme.danger_soft),
-                    };
-                    div()
-                        .debug_selector(move || format!("rule-{id}"))
-                        .min_h(layout::PANEL_ROW)
-                        .px(space::S3)
-                        .py(space::S2)
-                        .flex()
-                        .items_center()
-                        .gap(space::S2)
-                        .child(pill(kind, color, fill))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font(font::mono())
-                                .text_size(text::SM.size)
-                                .line_height(text::SM.leading)
-                                .child(SharedString::from(command_text(&rule.program, &rule.args))),
-                        )
-                        .children(live.then(|| {
-                            ui::small_icon_button(
-                                ("rule-delete", usize::try_from(id).unwrap_or_default()),
-                                Icon::Trash,
-                                "Delete the rule",
-                                theme,
-                            )
-                            .debug_selector(move || format!("rule-delete-{id}"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.delete_rule(id, cx)))
-                        }))
-                        .into_any_element()
-                })
-                .collect();
+            let rows = active.into_iter().map(|rule| row(rule, cx)).collect();
             rows_card(rows, theme).into_any_element()
         };
+        let retired = (!retired.is_empty()).then(|| {
+            let rows = retired.into_iter().map(|rule| row(rule, cx)).collect();
+            group(
+                "Allow rules, no longer applied",
+                rows_card(rows, theme).debug_selector(|| "rules-retired".into()),
+                theme,
+            )
+            .child(secondary(
+                "Allow rules no longer exist: put the bot on Full access and add a refuse rule for what it must never run. Delete these when you no longer need them.",
+                theme,
+            ))
+            .into_any_element()
+        });
         let kind = |kind: ButtonKind| if live { kind } else { ButtonKind::Disabled };
         let add = div()
             .flex()
@@ -2034,24 +2049,16 @@ impl Workspace {
                         ui::button("rule-add-refuse", "Always refuse", kind(ButtonKind::Raised), theme)
                             .when(live, |button| {
                                 button.on_click(cx.listener(|this, _, _, cx| {
-                                    this.add_typed_rule(RuleKind::Refuse, cx);
-                                }))
-                            }),
-                    )
-                    .child(
-                        ui::button("rule-add-allow", "Always allow", kind(ButtonKind::Raised), theme)
-                            .when(live, |button| {
-                                button.on_click(cx.listener(|this, _, _, cx| {
-                                    this.add_typed_rule(RuleKind::Allow, cx);
+                                    this.add_typed_rule(cx);
                                 }))
                             }),
                     ),
             )
             .child(secondary(
-                "A refuse rule declines the command at once, on every level. An allow rule lets it run without asking when it runs in the bot's folder.",
+                "A refuse rule declines the command at once, on every level, whatever folder it runs in.",
                 theme,
             ));
-        vec![
+        let mut page = vec![
             group("Built in", rows_card(built_in, theme), theme)
                 .child(secondary(
                     "Crow Bot refuses these for every bot, on every level. They cannot be changed.",
@@ -2059,8 +2066,10 @@ impl Workspace {
                 ))
                 .into_any_element(),
             group("Rules of this bot", own, theme).into_any_element(),
-            group("Add a rule", add, theme).into_any_element(),
-        ]
+        ];
+        page.extend(retired);
+        page.push(group("Add a rule", add, theme).into_any_element());
+        page
     }
 
     /// A row with a switch at its trailing edge, which `toggle` flips.

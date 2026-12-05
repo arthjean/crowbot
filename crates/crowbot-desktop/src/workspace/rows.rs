@@ -5,8 +5,8 @@ use chrono::{DateTime, Datelike, Local, TimeZone};
 use crowbot_protocol::{
     ApprovalDecision, ApprovalReason, CheckpointMoment, FailureCause, GoalCheckOutcome, GoalEnd,
     GoalPause, LeftCause, LeftFile, MemoryAuthor, MemoryChange, MemoryChangeKind, MemoryOperation,
-    ProviderState, RoutineChangeKind, RoutinePause, RuleKind, SkillAuthor, SkillChange,
-    SkillChangeKind, TurnOrigin, TurnRefusal,
+    ProviderState, RoutineChangeKind, RoutinePause, SkillAuthor, SkillChange, SkillChangeKind,
+    TurnOrigin, TurnRefusal,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Hsla, Role, SharedString,
@@ -1072,9 +1072,9 @@ impl Workspace {
                     })
                 }))
         });
-        // A rule of the command answers this request and the next ones. The
-        // daemon offers none for a request that is opaque or cut, and an
-        // allow rule only where it would answer the request.
+        // A refuse rule of the command answers this request and the next
+        // ones. The daemon offers none for a request that is opaque or cut;
+        // allow rules are retired, so none is offered.
         let rules = approval
             .id
             .clone()
@@ -1096,15 +1096,6 @@ impl Workspace {
                     theme,
                 )
                 .debug_selector(move || format!("always-refuse-rule-{key}"));
-                let allow = ui::button(
-                    "always-allow-rule",
-                    "Always allow this command",
-                    kind,
-                    theme,
-                )
-                .debug_selector(move || format!("always-allow-rule-{key}"));
-                let (refuse_id, refuse_command) = (id.clone(), command.clone());
-                let allowable = command.allowable;
                 div()
                     .debug_selector(move || format!("approval-rules-{key}"))
                     .flex()
@@ -1126,37 +1117,15 @@ impl Workspace {
                                     .child(shown),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap(space::S2)
-                            .child(refuse.when(!sending, |refuse| {
-                                refuse.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.rule_from_request(
-                                        refuse_id.clone(),
-                                        RuleKind::Refuse,
-                                        refuse_command.clone(),
-                                    );
-                                    this.focus_composer(window, cx);
-                                    cx.notify();
-                                }))
+                    .child(div().flex().flex_wrap().justify_end().gap(space::S2).child(
+                        refuse.when(!sending, |refuse| {
+                            refuse.on_click(cx.listener(move |this, _, window, cx| {
+                                this.refuse_rule_from_request(id.clone(), command.clone());
+                                this.focus_composer(window, cx);
+                                cx.notify();
                             }))
-                            .children(allowable.then(|| {
-                                allow.when(!sending, |allow| {
-                                    allow.on_click(cx.listener(move |this, _, window, cx| {
-                                        this.rule_from_request(
-                                            id.clone(),
-                                            RuleKind::Allow,
-                                            command.clone(),
-                                        );
-                                        this.focus_composer(window, cx);
-                                        cx.notify();
-                                    }))
-                                })
-                            })),
-                    )
+                        }),
+                    ))
             });
         let heading = if waiting {
             "The bot asks for your approval"

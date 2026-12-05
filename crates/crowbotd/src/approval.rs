@@ -1,8 +1,9 @@
 //! What answers an approval request without a person (`AGENTS.md`, "What
 //! answers an approval without a person"): the built-in floors, then the
-//! bot's rules (refuse before allow), then the bot's level. A daemon tool,
-//! the third source, is answered where the agent's request is read
-//! (`provider/acp.rs`).
+//! bot's refuse rules, then the bot's level. A daemon tool, the third
+//! source, is answered where the agent's request is read
+//! (`provider/acp.rs`). Allow rules are retired: a stored one is listed and
+//! never read here (TD8 of `tasks/prd-crow-bot-autonomy-by-default.md`).
 //!
 //! A request whose target was cut is never allowed, by any source and by
 //! no person: nobody could read it in full.
@@ -11,7 +12,7 @@ pub mod command;
 pub mod floors;
 pub mod script;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crowbot_protocol::{
     ApprovalReason, ApprovalRule, PermissionLevel, RULE_ARGUMENT_BYTES, RULE_ARGUMENTS,
@@ -19,7 +20,7 @@ use crowbot_protocol::{
 };
 
 use self::command::{Parsed, Simple};
-use self::floors::{Floors, Layer, Verdict, holds, mentions, program_name};
+use self::floors::{Floors, Layer, Verdict, mentions, program_name};
 
 /// What an agent asked to be allowed, as the daemon reads it.
 #[derive(Debug, Clone, Default)]
@@ -62,7 +63,7 @@ pub enum Answer {
     Wait,
 }
 
-/// The answer to a request, from the four sources in their order. A
+/// The answer to a request, from the sources in their order. A
 /// `standing` the daemon could not read is `None`: the request then waits,
 /// unless a floor refuses it.
 pub fn answer(request: &Request, standing: Option<&Standing>, floors: &Floors) -> Answer {
@@ -75,9 +76,6 @@ pub fn answer(request: &Request, standing: Option<&Standing>, floors: &Floors) -
     };
     if request.cut || reading.held || request.person {
         return Answer::Wait;
-    }
-    if let Some(rule) = reading.allow_rule(request, standing) {
-        return Answer::Allow(ApprovalReason::Rule { id: rule });
     }
     match standing.level {
         PermissionLevel::FullAccess => Answer::Allow(ApprovalReason::PermissionLevel),
@@ -97,8 +95,9 @@ pub fn refusal(
 
 /// The command a person may make a rule of, from a request that waits: the
 /// one simple command the daemon read in it, within what a rule holds. A
-/// request that is cut, opaque, or not a command offers none. An allow rule
-/// of it is offered only when it would answer the request.
+/// request that is cut, opaque, or not a command offers none. It is offered
+/// as a refuse rule only: allow rules are retired, so it is never
+/// `allowable`.
 pub fn rule_command(
     request: &Request,
     standing: Option<&Standing>,
@@ -107,27 +106,16 @@ pub fn rule_command(
     if request.cut || request.person || !request.command {
         return None;
     }
-    let mut reading = Reading::of(request, standing, floors);
-    let Parsed::Simple(simple) = &reading.parsed else {
+    let Parsed::Simple(simple) = Reading::of(request, standing, floors).parsed else {
         return None;
     };
     if !storable(&simple.program, &simple.args) {
         return None;
     }
-    let simple = simple.clone();
-    let refused = reading.refusal(floors, standing).is_some();
-    let allowable = !refused
-        && !reading.held
-        && standing.is_some_and(|standing| {
-            request
-                .folder
-                .as_deref()
-                .is_some_and(|folder| inside(folder, &standing.folder))
-        });
     Some(RuleCommand {
         program: simple.program,
         args: simple.args,
-        allowable,
+        allowable: false,
     })
 }
 
@@ -229,31 +217,6 @@ impl Reading {
         }
         None
     }
-
-    fn allow_rule(&self, request: &Request, standing: &Standing) -> Option<i64> {
-        let Parsed::Simple(simple) = &self.parsed else {
-            return None;
-        };
-        // The folder the command runs in must be named by the agent, and
-        // be inside the bot's folder.
-        let folder = request.folder.as_deref()?;
-        if !inside(folder, &standing.folder) {
-            return None;
-        }
-        standing
-            .rules
-            .iter()
-            .filter(|rule| rule.kind == RuleKind::Allow)
-            .find(|rule| allows(rule, simple))
-            .map(|rule| rule.id)
-    }
-}
-
-/// An allow rule matches the program as written, and arguments that start
-/// with the rule's: `./cargo` is not `cargo`, and `git push` is not
-/// `git status`.
-fn allows(rule: &ApprovalRule, simple: &Simple) -> bool {
-    simple.program == rule.program && simple.args.starts_with(&rule.args)
 }
 
 /// A refuse rule matches the program by its name, from any folder, and the
@@ -272,20 +235,12 @@ fn refuses(rule: &ApprovalRule, simple: &Simple) -> bool {
     wanted.peek().is_none()
 }
 
-/// Whether `folder` is the bot's folder or inside it, read on the disk
-/// when both exist, so that a link does not lead out of it.
-fn inside(folder: &Path, bot_folder: &Path) -> bool {
-    match (folder.canonicalize(), bot_folder.canonicalize()) {
-        (Ok(folder), Ok(bot_folder)) => holds(&bot_folder, &folder),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::approval::floors::Kept;
     use crowbot_protocol::scratch::Scratch;
+    use std::path::Path;
 
     fn rule(id: i64, kind: RuleKind, program: &str, args: &[&str]) -> ApprovalRule {
         ApprovalRule {
@@ -295,6 +250,7 @@ mod tests {
             program: program.to_owned(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             created_at_ms: 0,
+            retired: kind == RuleKind::Allow,
         }
     }
 
@@ -383,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_is_read_for_the_floors_and_a_command_list_never_matches_an_allow_rule() {
+    fn an_edit_is_read_for_the_floors_and_an_allow_rule_answers_nothing() {
         let scratch = Scratch::new("approval-edits");
         let bot = scratch.path().join("bot");
         std::fs::create_dir_all(&bot).unwrap();
@@ -418,11 +374,11 @@ mod tests {
             answer(&edit(Vec::new()), Some(&full), &floors),
             Answer::Wait
         );
-        // A list is read by the floors, never by an allow rule.
+        // A stored allow rule answers nothing: the level does.
         let in_bot = Some(bot.as_path());
         assert_eq!(
             answer(&command("cargo test", in_bot), Some(&full), &floors),
-            Answer::Allow(ApprovalReason::Rule { id: 1 })
+            Answer::Allow(ApprovalReason::PermissionLevel)
         );
         assert_eq!(
             answer(
@@ -464,12 +420,13 @@ mod tests {
         };
         let offer =
             |text: &str| rule_command(&command(text, Some(&bot)), Some(&standing), &floors());
+        // Offered as a refuse rule only, even in the bot's folder.
         assert_eq!(
             offer("cargo test"),
             Some(RuleCommand {
                 program: "cargo".to_owned(),
                 args: vec!["test".to_owned()],
-                allowable: true,
+                allowable: false,
             })
         );
         // A program with a space in it, or none at all, is not a rule the
@@ -507,13 +464,15 @@ mod tests {
         let answer =
             |request: &Request, standing: &Standing| answer(request, Some(standing), &floors());
         let in_bot = Some(bot.as_path());
+        // A stored allow rule is retired: on Ask first a request it matches
+        // waits for a person.
         assert_eq!(
             answer(&command("git status --short", in_bot), &ask),
-            Answer::Allow(ApprovalReason::Rule { id: 1 })
+            Answer::Wait
         );
         assert_eq!(
             answer(&command("cargo test", Some(&bot.join("sub"))), &ask),
-            Answer::Allow(ApprovalReason::Rule { id: 2 })
+            Answer::Wait
         );
         assert_eq!(answer(&command("git push", in_bot), &ask), Answer::Wait);
         assert_eq!(answer(&command("./git status", in_bot), &ask), Answer::Wait);
@@ -533,7 +492,7 @@ mod tests {
         let mut cut = command("git status", in_bot);
         cut.cut = true;
         assert_eq!(answer(&cut, &ask), Answer::Wait);
-        // Refuse wins over allow, and needs no folder.
+        // A refuse rule needs no folder.
         assert_eq!(
             answer(&command("cargo test --release", in_bot), &ask),
             Answer::Decline(ApprovalReason::Rule { id: 3 })

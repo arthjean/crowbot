@@ -6,7 +6,8 @@
 //! continuations) and gives up on everything a shell would compute or
 //! combine (pipes, lists, redirections, substitutions, expansions, globs,
 //! subshells, here-documents, `eval`). Giving up is the safe answer: an
-//! opaque command matches no allow rule.
+//! opaque command is offered as no rule, and a refuse rule's program named
+//! in it makes the request wait.
 
 /// A command as the daemon can match it.
 #[derive(Debug, Clone, PartialEq, Eq)]

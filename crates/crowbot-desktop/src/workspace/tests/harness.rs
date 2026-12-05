@@ -924,11 +924,22 @@ fn the_rules_page_lists_the_built_in_refusals_read_only_and_the_bots_rules_edita
         program: "git".to_owned(),
         args: vec!["push".to_owned()],
         created_at_ms: NOON,
+        retired: false,
+    };
+    // An allow rule stored before allow rules were retired.
+    let old = ApprovalRule {
+        id: 5,
+        bot_id: BOT,
+        kind: RuleKind::Allow,
+        program: "cargo".to_owned(),
+        args: vec!["test".to_owned()],
+        created_at_ms: NOON,
+        retired: true,
     };
     daemon.tell(
         ServerMessage::ApprovalRules {
             bot_id: BOT,
-            rules: vec![push],
+            rules: vec![push.clone(), old.clone()],
             built_in: built_in.clone(),
         },
         cx,
@@ -937,6 +948,41 @@ fn the_rules_page_lists_the_built_in_refusals_read_only_and_the_bots_rules_edita
     assert!(shown(cx, "rules-built-in-1"));
     assert!(!shown(cx, "rules-empty"));
     assert!(shown(cx, "rule-3"));
+    // The retired rule shows apart, under its own heading, with a delete.
+    assert!(shown(cx, "rules-retired"));
+    assert!(shown(cx, "rule-5"));
+    assert!(shown(cx, "rule-delete-5"));
+    // Adding a rule offers refuse only.
+    assert!(shown(cx, "rule-add-refuse"));
+    assert!(!shown(cx, "rule-add-allow"));
+
+    // A delete the daemon refuses shows its message over the unchanged list.
+    click(cx, "rule-delete-5");
+    assert_eq!(
+        daemon.sent(),
+        [ClientMessage::DeleteApprovalRule { rule_id: 5 }]
+    );
+    let message = "rule 5 does not exist";
+    daemon.tell(
+        ServerMessage::Error {
+            message: message.to_owned(),
+        },
+        cx,
+    );
+    assert!(shown(cx, "page-refusal"));
+    assert_eq!(refusal(&workspace, cx).as_deref(), Some(message));
+    assert!(shown(cx, "rule-5"));
+    assert!(shown(cx, "rule-3"));
+    daemon.tell(
+        ServerMessage::ApprovalRules {
+            bot_id: BOT,
+            rules: vec![push],
+            built_in: built_in.clone(),
+        },
+        cx,
+    );
+    assert!(!shown(cx, "rules-retired"));
+
     click(cx, "rule-delete-3");
     assert_eq!(
         daemon.sent(),
@@ -957,13 +1003,13 @@ fn the_rules_page_lists_the_built_in_refusals_read_only_and_the_bots_rules_edita
 
     click(cx, "rule-command");
     cx.simulate_input("cargo   test --locked");
-    click(cx, "rule-add-allow");
+    click(cx, "rule-add-refuse");
     assert_eq!(
         daemon.sent(),
         [ClientMessage::AddApprovalRule {
             bot_id: BOT,
             rule: RuleDraft {
-                kind: RuleKind::Allow,
+                kind: RuleKind::Refuse,
                 program: "cargo".to_owned(),
                 args: vec!["test".to_owned(), "--locked".to_owned()],
             },
@@ -972,10 +1018,11 @@ fn the_rules_page_lists_the_built_in_refusals_read_only_and_the_bots_rules_edita
     let added = ApprovalRule {
         id: 4,
         bot_id: BOT,
-        kind: RuleKind::Allow,
+        kind: RuleKind::Refuse,
         program: "cargo".to_owned(),
         args: vec!["test".to_owned(), "--locked".to_owned()],
         created_at_ms: NOON,
+        retired: false,
     };
     daemon.tell(
         ServerMessage::ApprovalRules {
@@ -1042,6 +1089,8 @@ fn a_rule_made_from_a_waiting_request_is_created_and_answers_it(cx: &mut TestApp
     let (workspace, mut daemon, cx) = open(cx);
     daemon.connect(two_bots(), cx);
     click(cx, "bot-1");
+    // Even a command a daemon calls allowable offers no allow rule: allow
+    // rules are retired.
     let cargo = RuleCommand {
         program: "cargo".to_owned(),
         args: vec!["test".to_owned()],
@@ -1050,14 +1099,15 @@ fn a_rule_made_from_a_waiting_request_is_created_and_answers_it(cx: &mut TestApp
     opened_with(&daemon, waiting_request(Some(cargo), false), cx);
     let card = approval_key(&workspace, cx);
     assert!(shown(cx, named("approval-rules", card)));
+    assert!(!shown(cx, named("always-allow-rule", card)));
     daemon.sent();
-    click(cx, named("always-allow-rule", card));
+    click(cx, named("always-refuse-rule", card));
     assert_eq!(
         daemon.sent(),
         [ClientMessage::AddApprovalRule {
             bot_id: BOT,
             rule: RuleDraft {
-                kind: RuleKind::Allow,
+                kind: RuleKind::Refuse,
                 program: "cargo".to_owned(),
                 args: vec!["test".to_owned()],
             },
@@ -1075,7 +1125,7 @@ fn a_rule_made_from_a_waiting_request_is_created_and_answers_it(cx: &mut TestApp
                 id: Some("approval-1".to_owned()),
                 tool_call_id: "tool".to_owned(),
                 title: Some("cargo test".to_owned()),
-                decision: crowbot_protocol::ApprovalDecision::Allowed,
+                decision: crowbot_protocol::ApprovalDecision::Declined,
                 reason: Some(ApprovalReason::Rule { id: 9 }),
             },
             at_ms: NOON + 5_000,
@@ -1085,11 +1135,11 @@ fn a_rule_made_from_a_waiting_request_is_created_and_answers_it(cx: &mut TestApp
     assert!(shown(cx, named("approval-outcome", card)));
     assert!(!shown(cx, named("approval-rules", card)));
 
-    // A refuse rule is made the same way.
+    // So is the refuse rule of a command a daemon does not call allowable.
     let push = RuleCommand {
         program: "git".to_owned(),
         args: vec!["push".to_owned()],
-        allowable: true,
+        allowable: false,
     };
     opened_with(&daemon, waiting_request(Some(push), false), cx);
     let card = approval_key(&workspace, cx);
@@ -1109,7 +1159,7 @@ fn a_rule_made_from_a_waiting_request_is_created_and_answers_it(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn an_opaque_or_cut_request_offers_no_allow_rule(cx: &mut TestAppContext) {
+fn an_opaque_or_cut_request_offers_no_rule(cx: &mut TestAppContext) {
     let (workspace, mut daemon, cx) = open(cx);
     daemon.connect(two_bots(), cx);
     click(cx, "bot-1");
@@ -1131,7 +1181,7 @@ fn an_opaque_or_cut_request_offers_no_allow_rule(cx: &mut TestAppContext) {
     assert!(shown(cx, named("approval-cut", card)));
     assert!(!shown(cx, named("always-allow-rule", card)));
 
-    // Where an allow rule would not answer it, only the refusal is offered.
+    // A simple command offers the refusal only.
     let elsewhere = RuleCommand {
         allowable: false,
         ..cargo

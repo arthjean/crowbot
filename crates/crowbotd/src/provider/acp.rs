@@ -74,12 +74,12 @@ pub struct AgentProfile {
 }
 
 /// Where an agent names the folder of a command it asks to run, in a field
-/// the agent sets and the model does not write. An allow rule applies only
-/// to a command whose folder is named (decision D3).
+/// the agent sets and the model does not write. The floors read a relative
+/// path from it as well as from the bot's folder; allow rules, which once
+/// needed it (decision D3), are retired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandFolder {
-    /// The agent names none: no allow rule applies to its commands. No
-    /// provider names one in its request (`docs/harness-providers.md`, A9).
+    /// The agent names none. No provider names one in its request (`docs/harness-providers.md`, A9).
     Unnamed,
     /// `rawInput.cwd` of the request: the form a custom agent, started with
     /// `--agent`, uses.

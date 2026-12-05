@@ -726,9 +726,12 @@ a header of 39 that holds, in this order, a 28 slot, the title centered in
   Delete (Danger), which a dialog confirms (5.9).
 - Approval rules: Built in lists the daemon's refusals, each with a 14
   lock, in `text::SM` `text_secondary`, and no control. Rules of this bot
-  lists each rule's kind pill, its command in mono, and a 24 delete button.
-  Add a rule is a field and the Raised buttons Always refuse and Always
-  allow.
+  lists each refuse rule's kind pill, its command in mono, and a 24 delete
+  button. Allow rules, no longer applied, shown only when the daemon lists a
+  retired rule, lists each with a neutral Allow pill (`text_secondary` on
+  `badge`), its command in mono `text_muted`, and a 24 delete button, then a
+  note that tells to use Full access with refuse rules. Add a rule is a field
+  and the Raised button Always refuse.
 - Switches: Daily limit is a row with a 96 field (`layout::PANEL_NUMBER_FIELD`);
   Crow Bot may start is a row per origin with a switch at its trailing
   edge; Goals holds the verification reminder.
@@ -746,9 +749,8 @@ a header of 39 that holds, in this order, a 28 slot, the title centered in
   daemon counted, in the computer's time zone.
 - A waiting approval whose command the daemon read adds, under its
   buttons, "For this bot, every time it runs" and the command in mono,
-  then Always refuse this command and, only where an allow rule would
-  answer the request, Always allow this command (Raised). An opaque or cut
-  request offers neither.
+  then Always refuse this command (Raised). Allow rules are retired, so no
+  Always allow is offered. An opaque or cut request offers none.
 
 ### 5.15 Application icon (`identity.rs`, files in `resources/linux`)
 

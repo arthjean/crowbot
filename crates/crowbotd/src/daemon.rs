@@ -19,7 +19,7 @@ use crowbot_protocol::{
     BOT_MODEL_LENGTH as MODEL_LENGTH, BOT_NAME_LENGTH, BOT_TITLE_LENGTH as TITLE_LENGTH, BotDraft,
     BotPatch, BotState, BotSummary, ConversationSummary, DaemonInfo, MemoryChange, MemoryOperation,
     MemoryScope, PROTOCOL_VERSION, PermissionLevel, Preferences, PreferencesPatch,
-    ProposalDecision, RULE_ARGUMENT_BYTES, RULE_ARGUMENTS, RULE_PROGRAM_BYTES, RuleDraft,
+    ProposalDecision, RULE_ARGUMENT_BYTES, RULE_ARGUMENTS, RULE_PROGRAM_BYTES, RuleDraft, RuleKind,
     SIDEBAR_WIDTH_LIMIT, ServerMessage, SkillAuthor, SkillChangeKind, SkillState, SkillStateChange,
     TOOL_CALL_LIMIT_MAX, mascot_at,
 };
@@ -41,6 +41,9 @@ use crate::tools::Registry;
 pub const CUSTOM_PROVIDER: &str = "custom";
 
 const SLUG_LENGTH: usize = 48;
+/// The refusal of an `AddApprovalRule` of kind allow (TD8 of
+/// `tasks/prd-crow-bot-autonomy-by-default.md`).
+pub const ALLOW_RULES_RETIRED: &str = "Allow rules no longer exist: put the bot on Full access and add a refuse rule for what it must never run.";
 /// The file of the data folder whose presence pauses the daemon's own turns,
 /// at start and across restarts.
 pub const PAUSED_FILE: &str = "PAUSED";
@@ -685,10 +688,14 @@ impl Daemon {
         })
     }
 
-    /// Stores a rule a person gave a bot, and tells every attached client.
-    /// It applies from the next request on, and each request that waits is
-    /// answered again with it.
+    /// Stores a refuse rule a person gave a bot, and tells every attached
+    /// client. It applies from the next request on, and each request that
+    /// waits is answered again with it. An allow rule is refused: allow
+    /// rules are retired (TD8 of `tasks/prd-crow-bot-autonomy-by-default.md`).
     pub fn add_approval_rule(&self, bot_id: i64, draft: RuleDraft) -> Result<i64, Refusal> {
+        if draft.kind == RuleKind::Allow {
+            return Err(Refusal::Other(ALLOW_RULES_RETIRED.to_owned()));
+        }
         let draft = checked_rule(draft)?;
         let id = self
             .store

@@ -169,7 +169,10 @@ open, still present on `main` at `76d282ae2e` on 2026-12-02).
 
 So no provider puts the folder of a command in its permission request, and
 Claude runs a command in a folder an earlier command chose. Under decision D3
-no allow rule applies to a command on any of the three until that changes.
+no allow rule applied to a command on any of the three, so allow rules are
+retired (TD8 of `tasks/prd-crow-bot-autonomy-by-default.md`): the daemon no
+longer reads them, and Full access with refuse rules says "allow everything
+but this" on every provider.
 
 ## A10: the command field of a permission request
 
@@ -185,8 +188,8 @@ A10 there).
 
 The daemon reads the field as a string, or as a list of arguments that it
 quotes back (`argv_field` in `provider/acp.rs`), and the floors read each
-command of the script (`approval/script.rs`); an allow rule still matches
-one simple command only.
+command of the script (`approval/script.rs`); a rule is offered for one
+simple command only.
 
 ## A11: the context size after a compaction
 
@@ -292,10 +295,10 @@ homes, as every session's does.
 - A daemon tool whose effect is `Read` declares `readOnlyHint`, so ChatGPT
   calls it without a request.
 - No profile names the folder of a command (`CommandFolder::Unnamed` in
-  `provider/acp.rs`), so an allow rule of a bot never answers a command on
-  these three providers; refuse rules and floors need no folder and apply
-  to all of them (EP-003). A later run that finds the folder in a request
-  of a provider changes that provider's profile, with the field it reads.
+  `provider/acp.rs`), so an allow rule of a bot never answered a command on
+  these three providers, and allow rules are now retired (TD8 of
+  `tasks/prd-crow-bot-autonomy-by-default.md`); refuse rules and floors need
+  no folder and apply to all of them (EP-003).
 - The floors read the target of an edit where A3 found it: every path of
   the request's `locations` and of `rawInput` (`file_path`, `path`,
   `abs_path`, `notebook_path`, the source and destination fields of a move,

@@ -11,9 +11,10 @@ pub const RULE_ARGUMENT_BYTES: usize = 1_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleKind {
-    /// Declined at once, on any level. A refuse rule wins over an allow rule.
+    /// Declined at once, on any level.
     Refuse,
-    /// Allowed once without a person, when the command runs in the bot's folder.
+    /// Retired: no request is answered by it, and the daemon refuses a new
+    /// one. Stored ones stay readable and deletable, so this kind stays.
     Allow,
 }
 
@@ -27,6 +28,10 @@ pub struct ApprovalRule {
     pub program: String,
     pub args: Vec<String>,
     pub created_at_ms: i64,
+    /// The rule no longer applies: every allow rule, which the daemon
+    /// keeps as its owner's data but never reads.
+    #[serde(default)]
+    pub retired: bool,
 }
 
 /// The one simple command the daemon read in a request that waits, which a
@@ -37,9 +42,9 @@ pub struct RuleCommand {
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Whether an allow rule of this command would answer the request: the
-    /// agent named the folder it runs in, and that folder is inside the
-    /// bot's. A refuse rule of it always would.
+    /// Whether an allow rule of this command would answer the request.
+    /// Allow rules are retired, so the daemon sends false; the field stays
+    /// so stored events keep reading. A refuse rule of it always would.
     #[serde(default)]
     pub allowable: bool,
 }
