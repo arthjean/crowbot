@@ -17,10 +17,10 @@
     {
       "id": "EP-002",
       "title": "The bot schedules and delegates on its own",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "stories_total": 3,
-      "stories_done": 0
+      "stories_done": 3
     },
     {
       "id": "EP-003",
@@ -113,36 +113,36 @@
       "id": "US-006",
       "title": "`schedule` is answered by the level",
       "epic": "EP-002",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
     },
     {
       "id": "US-007",
       "title": "`delegate` is answered by the level",
       "epic": "EP-002",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P0",
       "blocked_by": [],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
     },
     {
       "id": "US-008",
       "title": "A changed guard script is answered by the level",
       "epic": "EP-002",
-      "status": "TODO",
+      "status": "DONE",
       "priority": "P1",
       "blocked_by": [
         "US-006"
       ],
-      "started_at": null,
-      "completed_at": null,
-      "reviewed_at": null
+      "started_at": "2026-12-05",
+      "completed_at": "2026-12-05",
+      "reviewed_at": "2026-12-05"
     },
     {
       "id": "US-009",

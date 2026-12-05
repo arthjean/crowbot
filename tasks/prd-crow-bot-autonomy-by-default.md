@@ -8,6 +8,8 @@
 | 1.0 | 2026-12-05 | Arthur Jean | Initial draft, from the Direction section of AGENTS.md (decided 2026-12-04) |
 | 1.1 | 2026-12-05 | Arthur Jean | EP-001 implemented. Departures: `schedule` and `delegate` keep turning their switch on, and their requests keep the line that says so (without the daily limit), until US-006 and US-007 (TD4); `RoutinePause::NoDailyLimit` documented as no longer emitted; daemon tests that must not see a daemon-started turn call `Client::quiet` (every switch off but retries) besides naming Ask first; `PROTOCOL_VERSION` not bumped, since no type's shape changed |
 | 1.2 | 2026-12-05 | Arthur Jean | EP-001 reviewed and certified DONE. Fixed: the floors test of `tests/daemon/approvals.rs` had lost its `#[cfg(unix)]` to the new US-001 test, which would have run it on Windows |
+| 1.3 | 2026-12-05 | Arthur Jean | EP-002 implemented. `Mutation::for_level` raises the request of `schedule` and `delegate` with `person: false`; `Store::change_routine` lost its `switch_on` argument and `create_delegation` turns no switch on. Departures: the guard script line of a `schedule` request leaves out "(TD5)", a PRD reference; the client's notices of `RoutineChanged` (created, changed) and `DelegationStarted` no longer say "You allowed", since the level may have allowed them ("The routine X was created.", "This conversation delegated to X"); on Full access a routine whose stored hash moved while the script was read (a concurrent `schedule` change) ends its run `NotStarted` instead of recording over it (`Store::record_script_hash` writes only over the hash it read); `PROTOCOL_VERSION` is 22 |
+| 1.4 | 2026-12-05 | Arthur Jean | EP-002 reviewed and certified DONE. Fixed: the pause text of a changed guard script said "since you approved it" (client) and "since a person approved it" (daemon), though a Full access bot's script may never have been approved by a person; both now say "since it was recorded"; `Daemon::delegation_started` no longer sends both bots' settings, which no delegation changes any more; doc comments that still said a person allowed every routine or delegation updated |
 
 ## Problem Statement
 
@@ -227,20 +229,20 @@ A new bot runs on Full access with every switch on and no limit required; existi
 **Dependencies:** None
 
 **Acceptance Criteria:**
-- [ ] Given a Full access bot whose Routine switch is on, when it calls `schedule` to create a routine, then the routine is stored with no client answering and the request is resolved with `ApprovalReason::PermissionLevel`
-- [ ] Given an Ask first bot, when it calls `schedule` to create a routine, then an approval request waits for a person
-- [ ] Given that waiting request, when a client reads it, then its text holds today's lines of `approval_text` (`routines.rs:457-545`) for the kind, the zone, the next three occurrences, the skills, the scan warning, the state, and the prompt
-- [ ] Given that waiting request, when a client reads it, then it holds neither the line that the bot has no daily limit nor the line that allowing it lets Crow Bot start routines
-- [ ] Given a call with a guard script, when its request is built, then the script line ends "a script whose content changes stops the routine on Ask first and is recorded again on Full access (TD5). The hash covers this file alone, not the files it reads or runs."
-- [ ] Given an Ask first bot whose `schedule` request a person declines, when the answer arrives, then no routine is stored and the agent's result says it was declined
-- [ ] Given a bot whose Routine switch a person turned off, when it calls `schedule` to create or change a routine, then the call fails before any request with TD4's Routine text
-- [ ] Given a bot whose Routine switch is off, when it calls `schedule` with a change that only pauses a routine, then the call fails before any request with TD4's Routine text
-- [ ] Given a bot whose Routine switch is off, when it calls `schedule` to list its routines, then the list is returned
-- [ ] Given an allowed `schedule` call, when the routine is stored, then the bot's switches are unchanged
-- [ ] Given a routine with no next occurrence, when its `schedule` call is allowed, then it is stored paused, as today
-- [ ] Given a session's tool list, when a client or test reads the `schedule` description, then it holds TD4's sentence on Full access and Ask first and no sentence saying the user must allow the call
-- [ ] Given an allowed `schedule` call, when the agent gets its result, then the result begins with "Done:" and does not contain "The user allowed"
-- [ ] Given a session of kind `Routine`, when its tool list is built, then it still lists no `schedule`
+- [x] Given a Full access bot whose Routine switch is on, when it calls `schedule` to create a routine, then the routine is stored with no client answering and the request is resolved with `ApprovalReason::PermissionLevel`
+- [x] Given an Ask first bot, when it calls `schedule` to create a routine, then an approval request waits for a person
+- [x] Given that waiting request, when a client reads it, then its text holds today's lines of `approval_text` (`routines.rs:457-545`) for the kind, the zone, the next three occurrences, the skills, the scan warning, the state, and the prompt
+- [x] Given that waiting request, when a client reads it, then it holds neither the line that the bot has no daily limit nor the line that allowing it lets Crow Bot start routines
+- [x] Given a call with a guard script, when its request is built, then the script line ends "a script whose content changes stops the routine on Ask first and is recorded again on Full access (TD5). The hash covers this file alone, not the files it reads or runs." *(1.3: the shown text leaves out "(TD5)", a reference to this PRD)*
+- [x] Given an Ask first bot whose `schedule` request a person declines, when the answer arrives, then no routine is stored and the agent's result says it was declined
+- [x] Given a bot whose Routine switch a person turned off, when it calls `schedule` to create or change a routine, then the call fails before any request with TD4's Routine text
+- [x] Given a bot whose Routine switch is off, when it calls `schedule` with a change that only pauses a routine, then the call fails before any request with TD4's Routine text
+- [x] Given a bot whose Routine switch is off, when it calls `schedule` to list its routines, then the list is returned
+- [x] Given an allowed `schedule` call, when the routine is stored, then the bot's switches are unchanged
+- [x] Given a routine with no next occurrence, when its `schedule` call is allowed, then it is stored paused, as today
+- [x] Given a session's tool list, when a client or test reads the `schedule` description, then it holds TD4's sentence on Full access and Ask first and no sentence saying the user must allow the call
+- [x] Given an allowed `schedule` call, when the agent gets its result, then the result begins with "Done:" and does not contain "The user allowed"
+- [x] Given a session of kind `Routine`, when its tool list is built, then it still lists no `schedule`
 
 #### US-007: `delegate` is answered by the level
 **Description:** As a bot owner, I want my bot to hand part of a task to another bot on its own so that delegation needs no click from me.
@@ -249,17 +251,17 @@ A new bot runs on Full access with every switch on and no limit required; existi
 **Dependencies:** None
 
 **Acceptance Criteria:**
-- [ ] Given a Full access bot and a target bot whose Delegation switches are on, when it calls `delegate`, then the child conversation is created and its goal queued with no client answering
-- [ ] Given an Ask first bot, when it calls `delegate`, then an approval request waits for a person
-- [ ] Given that waiting request, when a client reads it, then its text holds today's lines of `approval_text` (`delegation.rs:371-403`) for the target bot, its folder and level, the schema, the scan warning, the context, and the goal
-- [ ] Given that waiting request, when a client reads it, then it holds no line that allowing it lets Crow Bot start delegated turns
-- [ ] Given a bot or a target whose Delegation switch a person turned off, when the bot calls `delegate`, then the call fails before any request with TD4's Delegation text naming that bot
-- [ ] Given a delegated conversation, when it calls `delegate`, then the call fails before any request on `DELEGATION_DEPTH`, as today
-- [ ] Given a conversation with `RUNNING_CHILDREN` delegations running, when it calls `delegate`, then the call fails before any request, as today
-- [ ] Given an allowed delegation, when it starts, then neither bot's switches change
-- [ ] Given a Full access bot delegating to an Ask first bot, when the child's agent sends a gated request, then it waits for a person
-- [ ] Given a session's tool list, when a client or test reads the `delegate` description, then it holds TD4's sentence on Full access and Ask first and no sentence saying the user must allow the call
-- [ ] Given an allowed delegation, when the agent gets its result, then the result begins with "Done:" and does not contain "The user allowed"
+- [x] Given a Full access bot and a target bot whose Delegation switches are on, when it calls `delegate`, then the child conversation is created and its goal queued with no client answering
+- [x] Given an Ask first bot, when it calls `delegate`, then an approval request waits for a person
+- [x] Given that waiting request, when a client reads it, then its text holds today's lines of `approval_text` (`delegation.rs:371-403`) for the target bot, its folder and level, the schema, the scan warning, the context, and the goal
+- [x] Given that waiting request, when a client reads it, then it holds no line that allowing it lets Crow Bot start delegated turns
+- [x] Given a bot or a target whose Delegation switch a person turned off, when the bot calls `delegate`, then the call fails before any request with TD4's Delegation text naming that bot
+- [x] Given a delegated conversation, when it calls `delegate`, then the call fails before any request on `DELEGATION_DEPTH`, as today
+- [x] Given a conversation with `RUNNING_CHILDREN` delegations running, when it calls `delegate`, then the call fails before any request, as today
+- [x] Given an allowed delegation, when it starts, then neither bot's switches change
+- [x] Given a Full access bot delegating to an Ask first bot, when the child's agent sends a gated request, then it waits for a person
+- [x] Given a session's tool list, when a client or test reads the `delegate` description, then it holds TD4's sentence on Full access and Ask first and no sentence saying the user must allow the call
+- [x] Given an allowed delegation, when the agent gets its result, then the result begins with "Done:" and does not contain "The user allowed"
 
 #### US-008: A changed guard script is answered by the level
 **Description:** As a bot owner, I want a Full access bot that edits its routine's guard script to keep the routine running so that improving a script does not silently stop the routine.
@@ -268,14 +270,14 @@ A new bot runs on Full access with every switch on and no limit required; existi
 **Dependencies:** Blocked by US-006
 
 **Acceptance Criteria:**
-- [ ] Given a Full access bot's routine whose script content changed since its hash was recorded, when an occurrence runs, then the routine's stored hash becomes the new SHA-256
-- [ ] Given that occurrence, when it runs, then the routine's conversation records `Event::RoutineScriptRecorded` with the routine's id, `previous_hash` the hash stored before, and `hash` the new one (TD5)
-- [ ] Given that recorded script, when the run continues, then the script runs and its output is handled as for an unchanged script
-- [ ] Given an Ask first bot's routine whose script content changed, when an occurrence runs, then the script does not run, the run is `NotStarted`, and the routine pauses with `RoutinePause::ScriptChanged`, as today
-- [ ] Given a Full access bot's routine whose script file is missing, when an occurrence runs, then the run records the script's failure as today and no hash is stored
-- [ ] Given a stored `RoutineScriptRecorded` event, when the client's transcript renders it, then its row says the guard script changed and was recorded, and shows the first 12 characters of each hash
-- [ ] `PROTOCOL_VERSION` is one more than before this story
-- [ ] AGENTS.md's Direction item on `schedule` and `delegate` is removed, and the routines, delegation, and "A daemon tool declares one effect" passages say both are answered by the level, that no tool turns a switch on, and how a changed script is handled
+- [x] Given a Full access bot's routine whose script content changed since its hash was recorded, when an occurrence runs, then the routine's stored hash becomes the new SHA-256
+- [x] Given that occurrence, when it runs, then the routine's conversation records `Event::RoutineScriptRecorded` with the routine's id, `previous_hash` the hash stored before, and `hash` the new one (TD5)
+- [x] Given that recorded script, when the run continues, then the script runs and its output is handled as for an unchanged script
+- [x] Given an Ask first bot's routine whose script content changed, when an occurrence runs, then the script does not run, the run is `NotStarted`, and the routine pauses with `RoutinePause::ScriptChanged`, as today
+- [x] Given a Full access bot's routine whose script file is missing, when an occurrence runs, then the run records the script's failure as today and no hash is stored
+- [x] Given a stored `RoutineScriptRecorded` event, when the client's transcript renders it, then its row says the guard script changed and was recorded, and shows the first 12 characters of each hash
+- [x] `PROTOCOL_VERSION` is one more than before this story
+- [x] AGENTS.md's Direction item on `schedule` and `delegate` is removed, and the routines, delegation, and "A daemon tool declares one effect" passages say both are answered by the level, that no tool turns a switch on, and how a changed script is handled
 
 ---
 
